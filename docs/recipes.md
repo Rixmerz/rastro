@@ -56,7 +56,8 @@ keep running in the browser.
 Say how many pages to follow:
 
 ```yaml
-- capture: { request: "GET /api/rows* 2xx", json: rows, pages: 5, as: rows }
+- capture: { request: "GET /api/rows* 2xx", json: rows, pages: 5 }
+  as: rows
 ```
 
 The browser and HTTP return the same rows, and a list that was cut says so.
