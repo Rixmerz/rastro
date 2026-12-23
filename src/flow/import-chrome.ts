@@ -177,7 +177,7 @@ export function importChromeRecording(json: unknown): ChromeImport {
           const value = isCredentialField(target)
             ? names.claim(paramNameFrom(target.label ?? target.name ?? target.id ?? /name=["']?([\w-]+)/.exec(target.css ?? '')?.[1]), 'secret', target.css ?? target.name ?? '', { secret: true })
             : raw.value;
-          push(isDropdown(target) ? { select: target, value } : { fill: target, value });
+          push(isDropdown(target) ? { select: target, value, by: 'value' } : { fill: target, value });
         }
         break;
       case 'keyDown':

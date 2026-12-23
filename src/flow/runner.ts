@@ -458,7 +458,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
             if (kind === 'fill' && !(await locator.evaluate((el) => el instanceof HTMLSelectElement))) await locator.fill(value, { timeout });
             else if (kind === 'type') await locator.pressSequentially(value, { timeout });
             else {
-              await chooseOption(locator, value, timeout);
+              await (raw['by'] === 'value' ? locator.selectOption({ value }, { timeout }) : chooseOption(locator, value, timeout));
             }
           },
         });

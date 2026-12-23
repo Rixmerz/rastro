@@ -288,7 +288,7 @@ function emitStep(step: FlowStep, indent: string, out: Emitter): string[] {
     case 'upload':
       return action(`${on()}.setInputFiles(${value()})`);
     case 'select':
-      return action(`${out.use('choose')}(${on()}, ${value()})`);
+      return action(raw['by'] === 'value' ? `${on()}.selectOption({ value: ${value()} })` : `${out.use('choose')}(${on()}, ${value()})`);
     case 'press': {
       const key = valueExprFor(raw['press'] as string);
       const target = raw['target'] as Target | undefined;

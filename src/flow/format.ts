@@ -60,7 +60,8 @@ export type FlowStep = StepBase &
     | { uncheck: Target; expect?: Expect }
     | { fill: Target; value: string; expect?: Expect }
     | { type: Target; value: string; expect?: Expect }
-    | { select: Target; value: string; expect?: Expect }
+    /** The option goes by its text; `by: value` says it is the option's value (what a DevTools recording keeps). */
+    | { select: Target; value: string; by?: 'value'; expect?: Expect }
     | { upload: Target; value: string; expect?: Expect }
     | { press: string; target?: Target; expect?: Expect }
     | { wait: { text?: string; url?: string; ms?: number } }
@@ -359,10 +360,23 @@ function detectKind(obj: Record<string, unknown>, path: string): StepKind {
   return present[0]!;
 }
 
+/** Fields a step takes besides its kind, `id` and `note`. */
+const STEP_FIELDS: Record<StepKind, readonly string[]> = {
+  open: ['expect'], goto: ['expect'], back: ['expect'], forward: ['expect'], reload: ['expect'],
+  click: ['expect'], dblclick: ['expect'], hover: ['expect'], check: ['expect'], uncheck: ['expect'],
+  fill: ['value', 'expect'], type: ['value', 'expect'], select: ['value', 'by', 'expect'], upload: ['value', 'expect'],
+  press: ['target', 'expect'], wait: [], assert: [], if: ['then', 'else'], read: ['as'], capture: ['as'],
+};
+
 function parseStep(raw: unknown, path: string): FlowStep {
   const obj = requireObject(raw, path);
   const kind = detectKind(obj, path);
   const stepPath = `${path}.${kind}`;
+
+  // A misspelt `expect` would be a check that never runs.
+  const fields = STEP_FIELDS[kind];
+  const unknown = Object.keys(obj).find((key) => key !== kind && key !== 'id' && key !== 'note' && key !== 'as' && !fields.includes(key));
+  if (unknown !== undefined) throw new Error(`${path}: a ${kind} step has no ${unknown} (it takes ${[...fields, 'id', 'note'].join(', ')})`);
 
   let step: FlowStep;
   switch (kind) {
@@ -404,6 +418,10 @@ function parseStep(raw: unknown, path: string): FlowStep {
       break;
     case 'select':
       step = { select: parseTarget(obj['select'], stepPath), value: parseStringValue(obj['value'], `${path}.value`) };
+      if (obj['by'] !== undefined) {
+        if (obj['by'] !== 'value') throw new Error(`${path}.by: expected value`);
+        step.by = 'value';
+      }
       break;
     case 'upload':
       step = { upload: parseTarget(obj['upload'], stepPath), value: parseStringValue(obj['value'], `${path}.value`) };
@@ -523,7 +541,7 @@ export function parseFlow(text: string): Flow {
 // ---------------------------------------------------------------------------
 
 // Keys other than the kind key itself, in the order they should appear.
-const REST_KEY_ORDER = ['target', 'value', 'then', 'else', 'expect', 'as', 'id', 'note'] as const;
+const REST_KEY_ORDER = ['target', 'value', 'by', 'then', 'else', 'expect', 'as', 'id', 'note'] as const;
 
 function orderStep(step: FlowStep): Record<string, unknown> {
   const raw = step as unknown as Record<string, unknown>;
