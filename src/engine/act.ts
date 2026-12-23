@@ -6,6 +6,7 @@ import { basename } from 'node:path';
 import type { Locator, Page } from 'playwright-core';
 import { z } from 'zod';
 import { ACT_KINDS, type ActKind } from '../core/act-kinds.ts';
+import { cancelled } from './deadline.ts';
 import { RastroError, type LocatorBundle } from '../core/types.ts';
 import { quote } from '../format/text.ts';
 import { captureBundle } from '../perception/locators.ts';
@@ -153,19 +154,26 @@ async function selectOptions(locator: Locator, values: string[], who: string, re
 /** How long to insist before looking at why it does not work. */
 const PROBE_MS = 4000;
 
+/** How long, and the signal that stops it when the client goes away. */
+interface Limits {
+  timeout: number;
+  signal?: AbortSignal;
+}
+
 /**
  * Runs `press` for a while and, if something is plainly in the way, gives up
  * then: a layer that has been covering the button for four seconds is not an
  * animation. Never repeats an action that may have gone through.
  */
-async function insist(press: (timeout: number) => Promise<unknown>, timeout: number): Promise<void> {
+async function insist(press: (limits: Limits) => Promise<unknown>, { timeout, signal }: Limits): Promise<void> {
   const probe = Math.min(PROBE_MS, timeout);
+  const within = (ms: number): Limits => ({ timeout: ms, ...(signal === undefined ? {} : { signal }) });
   try {
-    await press(probe);
+    await press(within(probe));
   } catch (err) {
     if (probe >= timeout || !/Timeout \d+ms exceeded/.test(err instanceof Error ? err.message : '')) throw err;
     if (blockerOf(err) !== undefined || wasPerformed(err)) throw err;
-    await press(timeout - probe);
+    await press(within(timeout - probe));
   }
 }
 
@@ -275,7 +283,7 @@ function sayScroll(out: ScrollOutcome, step: ScrollStep): string {
 
 const SCROLL_UNTIL_MS = 40_000;
 
-async function scroll(page: Page, locator: Locator | undefined, params: ActParams, timeout: number): Promise<string> {
+async function scroll(page: Page, locator: Locator | undefined, params: ActParams, { timeout, signal }: Limits): Promise<string> {
   if (params.value === undefined && params.until === undefined && locator !== undefined) {
     const before = await locator.evaluate((el: Element) => el.getBoundingClientRect().top);
     await locator.scrollIntoViewIfNeeded({ timeout });
@@ -299,6 +307,7 @@ async function scroll(page: Page, locator: Locator | undefined, params: ActParam
   let turns = 0;
   let stuck = 0;
   for (;;) {
+    if (signal?.aborted) throw cancelled();
     if (await pageShows(page, params.until)) {
       await page.getByText(params.until).filter({ visible: true }).first().scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => undefined);
       return `${quote(params.until)} is there after ${String(turns)} ${turns === 1 ? 'screen' : 'screens'}`;
@@ -324,7 +333,8 @@ async function scroll(page: Page, locator: Locator | undefined, params: ActParam
 /** How long a button may take to open the file chooser. */
 const CHOOSER_MS = 3000;
 
-async function upload(page: Page, locator: Locator, files: string[], who: string, timeout: number): Promise<void> {
+async function upload(page: Page, locator: Locator, files: string[], who: string, limits: Limits): Promise<void> {
+  const { timeout } = limits;
   for (const file of files) {
     let isFile = false;
     try {
@@ -344,7 +354,7 @@ async function upload(page: Page, locator: Locator, files: string[], who: string
     return;
   }
   const chooserOpened = page.waitForEvent('filechooser', { timeout: CHOOSER_MS + timeout }).catch(() => null);
-  await insist((t) => locator.click({ timeout: t }), timeout);
+  await insist((t) => locator.click(t), limits);
   const chooser = await Promise.race([chooserOpened, new Promise<null>((r) => setTimeout(() => r(null), CHOOSER_MS))]);
   if (chooser === null) throw new RastroError(`${who} is not a file field and pressing it opened no file chooser`, 'rastro view --find file, or upload to the field itself');
   if (files.length > 1 && !chooser.isMultiple()) several();
@@ -362,6 +372,7 @@ export interface PerformInput {
   assertUploadAllowed: (path: string) => void;
   secret: boolean;
   timeout: number;
+  signal?: AbortSignal;
 }
 
 export interface Performed {
@@ -380,6 +391,7 @@ export function targetLabel(params: Pick<ActParams, 'ref' | 'text'>): string {
 
 export async function performAct(input: PerformInput): Promise<Performed> {
   const { page, params, timeout } = input;
+  const limits: Limits = { timeout, ...(input.signal === undefined ? {} : { signal: input.signal }) };
   const locator = input.locator as Locator;
   const ref = targetLabel(params);
   const values = params.values ?? (params.value === undefined ? [] : [params.value]);
@@ -400,7 +412,7 @@ export async function performAct(input: PerformInput): Promise<Performed> {
         return Promise.resolve(chooser ? `it opens a file chooser: rastro upload ${ref} <file>` : undefined);
       };
       try {
-        await insist((t) => (params.kind === 'click' ? locator.click({ ...options, timeout: t }) : locator.dblclick({ ...options, timeout: t })), timeout);
+        await insist((t) => (params.kind === 'click' ? locator.click({ ...options, ...t }) : locator.dblclick({ ...options, ...t })), limits);
       } catch (err) {
         const field = plain && /covered|hidden|offscreen/.test(blockerOf(err) ?? '') ? await describeField(locator).catch(() => undefined) : undefined;
         if (!(field && (field.type === 'checkbox' || field.type === 'radio') && (await pressLabel(locator, 2000)))) {
@@ -414,7 +426,7 @@ export async function performAct(input: PerformInput): Promise<Performed> {
     case 'clear': {
       const value = params.kind === 'clear' ? '' : first;
       assertFillable(await describeField(locator, timeout), ref, ref, value);
-      await insist((t) => locator.fill(value, { timeout: t }), timeout);
+      await insist((t) => locator.fill(value, t), limits);
       return { after: () => echo(locator, value, input.secret) };
     }
     case 'type':
@@ -430,11 +442,11 @@ export async function performAct(input: PerformInput): Promise<Performed> {
           // Number, email and date fields have no caret to move.
         }
       }, undefined, { timeout });
-      await insist((t) => locator.pressSequentially(first, { timeout: t }), timeout);
+      await insist((t) => locator.pressSequentially(first, t), limits);
       return { after: () => echo(locator, undefined, input.secret, first) };
     case 'press':
       if (input.locator === undefined) await page.keyboard.press(first);
-      else await insist((t) => locator.press(first, { timeout: t }), timeout);
+      else await insist((t) => locator.press(first, t), limits);
       return {};
     case 'select':
       await selectOptions(locator, values, ref, ref, timeout);
@@ -448,13 +460,13 @@ export async function performAct(input: PerformInput): Promise<Performed> {
       };
     }
     case 'hover':
-      await insist((t) => locator.hover({ timeout: t }), timeout);
+      await insist((t) => locator.hover(t), limits);
       return {};
     case 'scroll':
-      return { note: await scroll(page, input.locator, params, timeout) };
+      return { note: await scroll(page, input.locator, params, limits) };
     case 'upload':
       for (const file of values) input.assertUploadAllowed(file);
-      await upload(page, locator, values, ref, timeout);
+      await upload(page, locator, values, ref, limits);
       return { note: `attached ${values.map((f) => quote(basename(f), 60)).join(', ')}` };
     case 'drag': {
       const target = /^(?:(?:f\d+)?e|x)\d+$/.test(params.to!) ? await input.resolve(params.to!) : await locateByText(page, params.to!, 'drag');
@@ -465,7 +477,7 @@ export async function performAct(input: PerformInput): Promise<Performed> {
           return `${String(Math.round(box.x + scrollX))},${String(Math.round(box.y + scrollY))}`;
         }, undefined, { timeout: 1000 }).catch(() => '');
       const before = await where();
-      await insist((t) => locator.dragTo(target, { timeout: t }), timeout);
+      await insist((t) => locator.dragTo(target, t), limits);
       return { ...(to ? { to } : {}), after: async () => ((await where()) === before ? `${ref} did not move` : 'moved') };
     }
   }

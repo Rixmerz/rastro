@@ -383,6 +383,8 @@ const COMMANDS: Record<string, string> = {
   profiles: 'profile-cli.test.ts',
   profile: 'profile-cli.test.ts',
   mcp: 'mcp.test.ts',
+  gc: 'cli.test.ts',
+  purge: 'cli.test.ts',
 };
 
 test('every command leads to a tested method or has a test of its own', () => {

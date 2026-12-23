@@ -6,7 +6,8 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import { ensurePrivateDir } from '../core/paths.ts';
+import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
+import { loadProxy, proxyUrl, sessionFetch } from '../core/proxy.ts';
 import { Frontier, type FloodItem } from './frontier.ts';
 import { HostLimiter, parseRetryAfter, realClock, type Clock } from './rate.ts';
 import { denyReason, denyUrl, hostOf, isExternal, parseRobots } from './policy.ts';
@@ -82,9 +83,9 @@ export function readMap(dir: string): FloodMap {
   return JSON.parse(readFileSync(file, 'utf8')) as FloodMap;
 }
 
-async function defaultFetchText(url: string): Promise<string | undefined> {
+async function defaultFetchText(url: string, session: string): Promise<string | undefined> {
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(5_000), redirect: 'follow' });
+    const res = await sessionFetch(sessionPaths(session))(url, { signal: AbortSignal.timeout(5_000), redirect: 'follow' });
     // RFC 9309: 4xx means no rules; 5xx or no answer means do not crawl.
     if (res.status >= 500) return 'User-agent: *\nDisallow: /\n';
     if (!res.ok) return undefined;
@@ -178,7 +179,7 @@ class Flood {
     this.deps = deps;
     this.clock = deps.clock ?? realClock;
     this.log = deps.log ?? (() => {});
-    this.fetchText = deps.fetchText ?? defaultFetchText;
+    this.fetchText = deps.fetchText ?? ((url) => defaultFetchText(url, opts.session));
     this.limiter = new HostLimiter({ rate: opts.rate, concurrency: opts.concurrency }, this.clock);
     this.deadline = this.clock.now() + opts.timeMs;
     const workers = Array.from({ length: opts.workers }, (_, i) => workerName(opts.name, i + 1));
@@ -522,6 +523,9 @@ class Flood {
   private async openWorker(w: Worker): Promise<void> {
     const open: Record<string, unknown> = { allowWrite: [], dialogs: 'dismiss', timeoutMs: Math.max(this.opts.actionTimeoutMs, 15_000) };
     if (this.opts.quietMs !== undefined) open.quietMs = this.opts.quietMs;
+    // The workers reach the site the way the session they start from does.
+    const proxy = loadProxy(sessionPaths(this.opts.session));
+    if (proxy) open.proxy = proxyUrl(proxy);
     await this.deps.call(w.name, 'open', open);
     await this.deps.call(w.name, 'floodImport', { state: this.seedState });
     delete w.current;
@@ -883,8 +887,10 @@ class Flood {
       const res = await this.deps.call(this.opts.session, 'floodExport', { site: hostOf(this.opts.url) }, { spawn: false, timeoutMs: 15_000 });
       this.seedState = res.data as SeedState;
       this.map.seed.seeded = this.seedState.cookies.length > 0 || this.seedState.origins.length > 0;
-    } catch {
-      this.log(`session ${this.opts.session} is not running: workers start logged out`);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const why = code === 'ENOENT' || code === 'ECONNREFUSED' || /no browser open/.test(String(err)) ? 'is not running' : `could not hand over its login (${(err instanceof Error ? err.message : String(err)).split('\n')[0]!})`;
+      this.log(`session ${this.opts.session} ${why}: workers start logged out`);
     }
 
     this.workers = this.map.workers.map((name) => ({ name }));

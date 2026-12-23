@@ -83,6 +83,9 @@ function merge(all: EffectSummary[]): EffectSummary {
     tabsOpened: join((s) => s.tabsOpened),
     downloads: join((s) => s.downloads),
     blockedWrites: join((s) => s.blockedWrites),
+    otherWrites: join((s) => s.otherWrites),
+    wsSent: join((s) => s.wsSent),
+    writes: all.flatMap((s) => s.writes ?? []),
   };
 }
 

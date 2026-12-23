@@ -20,8 +20,8 @@ Each event SHALL be classified as `attributed` to exactly one action, `backgroun
 - **THEN** `/api/do` is attributed to the click and the polling requests inside its window are background
 
 #### Scenario: Redirect chain
-- **WHEN** a form post answers 302 to `/panel`
-- **THEN** the post, the redirect and the `/panel` document request are attributed to the same action
+- **WHEN** a form post answers 302 to `/dashboard`
+- **THEN** the post, the redirect and the `/dashboard` document request are attributed to the same action
 
 #### Scenario: Nothing is dropped
 - **WHEN** an event cannot be classified

@@ -103,16 +103,49 @@ function stddev(values: number[], avg: number): number {
   return Math.sqrt(variance);
 }
 
+/** When each action really touched the page, on the session clock. */
+export interface ActionClock {
+  starts: ReadonlyMap<number, number>;
+  /** The current action's own start; absent when classifying late requests. */
+  start?: number;
+}
+
+/** Past requests grouped by (method, template), so that asking whether one
+ * recurs does not walk the whole history once per request. */
+class Recurrences {
+  private readonly byKey = new Map<string, RequestRecord[]>();
+
+  constructor(history: RequestRecord[]) {
+    for (const req of history) {
+      const key = Recurrences.key(req);
+      const group = this.byKey.get(key);
+      if (group) group.push(req);
+      else this.byKey.set(key, [req]);
+    }
+    for (const group of this.byKey.values()) group.sort((a, b) => a.t - b.t);
+  }
+
+  static key(req: RequestRecord): string {
+    return `${req.method} ${urlTemplate(req.url)}`;
+  }
+
+  of(req: RequestRecord): RequestRecord[] {
+    return this.byKey.get(Recurrences.key(req)) ?? [];
+  }
+}
+
 /**
- * True when `req`'s (method, urlTemplate) recurred at least 3 times in
- * `history` before t0 with regular spacing: coefficient of variation of the
- * consecutive-occurrence intervals < 0.35, and the last occurrence within 3x
- * the mean interval before t0.
+ * True when `seen`, the earlier requests like this one, are the page's own
+ * polling: at least 3 of them with regular spacing (coefficient of variation
+ * below 0.35), the last one within 3x the mean interval before t0, and not
+ * explained by the agent's own rhythm.
+ *
+ * An agent clicks at a steady pace too, so regular spacing alone proves
+ * nothing. When every repetition already belongs to an action, what tells the
+ * two apart is whose clock they follow: a click's own request lands at a
+ * near-constant delay after it, a loop of the page anywhere in its cycle.
  */
-function isPollingRecurrence(req: RequestRecord, history: RequestRecord[], t0: number, clock?: ActionClock): boolean {
-  const template = urlTemplate(req.url);
-  const same = (h: RequestRecord): boolean => h.method === req.method && urlTemplate(h.url) === template;
-  const seen = history.filter(same).sort((a, b) => a.t - b.t);
+function isPollingRecurrence(seen: RequestRecord[], sinceStart: number | undefined, t0: number, clock?: ActionClock): boolean {
   const occurrences = (clock ? seen : seen.filter((h) => h.actionId === null)).map((h) => h.t);
   if (occurrences.length < 3) return false;
 
@@ -122,27 +155,21 @@ function isPollingRecurrence(req: RequestRecord, history: RequestRecord[], t0: n
   }
   const avgInterval = mean(intervals);
   if (avgInterval <= 0) return false;
-  const cv = stddev(intervals, avgInterval) / avgInterval;
-  if (cv >= 0.35) return false;
-
-  const last = occurrences[occurrences.length - 1]!;
-  if (t0 - last > 3 * avgInterval) return false;
+  if (stddev(intervals, avgInterval) / avgInterval >= 0.35) return false;
+  if (t0 - occurrences[occurrences.length - 1]! > 3 * avgInterval) return false;
   if (!clock || seen.some((h) => h.actionId === null)) return true;
-  // Every repetition belongs to an action. Which clock do they keep: a constant delay after each action, or a beat of their own?
+
+  // One delay per action: that of its first request of this kind.
   const delays = new Map<number, number>();
   for (const h of seen) {
     const start = clock.starts.get(h.actionId!);
     if (start !== undefined && !delays.has(h.actionId!)) delays.set(h.actionId!, h.t - start);
   }
-  if (clock.start !== undefined) delays.set(-1, Math.min(...clock.inWindow.filter(same).map((h) => h.t)) - clock.start);
-  if (delays.size < 2) return true;
   const values = [...delays.values()];
-  // A click's own request lands at a near-constant delay after it; a loop of the page lands anywhere in the cycle.
+  if (sinceStart !== undefined) values.push(sinceStart);
+  if (values.length < 2) return true;
   return stddev(values, mean(values)) > 0.15 * avgInterval + 10;
 }
-
-/** When each action really touched the page; `start` is the current one's, absent when no new action has begun. */
-export interface ActionClock { starts: ReadonlyMap<number, number>; start?: number; inWindow: RequestRecord[] }
 
 function hostOf(url: string): string | undefined {
   try {
@@ -152,7 +179,7 @@ function hostOf(url: string): string | undefined {
   }
 }
 
-function isBackgroundRequest(req: RequestRecord, history: RequestRecord[], t0: number, clock?: ActionClock): boolean {
+function isBackgroundRequest(req: RequestRecord, polling: (req: RequestRecord) => boolean): boolean {
   if (BACKGROUND_RESOURCE_TYPES.has(req.resourceType)) return true;
   const host = hostOf(req.url);
   if (host && isAnalyticsHost(host)) return true;
@@ -161,7 +188,7 @@ function isBackgroundRequest(req: RequestRecord, history: RequestRecord[], t0: n
   // `no effects` and a routine would call the retry safe.
   if (!READ_METHODS.has(req.method.toUpperCase())) return false;
   if (req.initiator.stackHasInterval || req.initiator.selfScheduling) return true;
-  return isPollingRecurrence(req, history, t0, clock);
+  return polling(req);
 }
 
 const ATTRIBUTED_INITIATOR_TYPES = new Set(['parser', 'script', 'preload', 'redirect', 'preflight', 'signedExchange']);
@@ -179,6 +206,23 @@ export function attributeRequests(
   clock?: ActionClock,
 ): Map<string, EventBucket> {
   const buckets = new Map<string, EventBucket>();
+  // Built only if some request needs it: most windows hold none that do.
+  let past: Recurrences | undefined;
+  let firstOfKind: Map<string, number> | undefined;
+  const polling = (req: RequestRecord): boolean => {
+    past ??= new Recurrences(history);
+    const seen = past.of(req);
+    if (seen.length === 0) return false;
+    if (clock?.start !== undefined && firstOfKind === undefined) {
+      firstOfKind = new Map();
+      for (const r of inWindow) {
+        const key = Recurrences.key(r);
+        firstOfKind.set(key, Math.min(firstOfKind.get(key) ?? Infinity, r.t));
+      }
+    }
+    const first = firstOfKind?.get(Recurrences.key(req));
+    return isPollingRecurrence(seen, first === undefined ? undefined : first - clock!.start!, action.t0, clock);
+  };
   // The action-tab navigation document is the one case background/inheritance
   // must never override (spec: "always attributed"); everything else in the
   // second pass is free to be revised.
@@ -196,7 +240,7 @@ export function attributeRequests(
       continue;
     }
 
-    if (isBackgroundRequest(req, history, action.t0, clock)) {
+    if (isBackgroundRequest(req, polling)) {
       buckets.set(req.id, 'background');
       continue;
     }
@@ -264,6 +308,7 @@ const ATTRIBUTED_IF_IN_SCOPE: ReadonlySet<EventType> = new Set([
   'cookie_diff',
   'storage_diff',
   'blocked_write',
+  'ws_open',
   'ws_sent',
   'write_sent',
   'blocked_state',

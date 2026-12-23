@@ -13,7 +13,7 @@ AI agents that browse today either receive the whole accessibility tree or DOM o
 - Autonomous policies: dialogs, popups, downloads, timeouts, crash recovery, CAPTCHA/2FA detection as a blocked state.
 - Write guard blocking non-idempotent requests to hosts outside a per-session allowlist; secret masking; page text marked as untrusted.
 - Human recording mode and a YAML flow format: run, resume from a step, continue recording, conditions, export to a Playwright test, import from Chrome DevTools Recorder JSON.
-- MCP server wrapping the same daemon, and a Claude Code plugin (skill, `navegador` subagent, MCP config).
+- MCP server wrapping the same daemon, and a Claude Code plugin (skill, `browser` subagent, MCP config).
 
 ## Capabilities
 
