@@ -28,9 +28,10 @@ afterAll(async () => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
-function cli(args: string[], env: NodeJS.ProcessEnv = {}): Promise<{ stdout: string; stderr: string; code: number | null }> {
+function cli(args: string[], env: NodeJS.ProcessEnv = {}, input?: string): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [BIN, '-s', SESSION, ...args], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [BIN, '-s', SESSION, ...args], { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.end(input);
     let [stdout, stderr] = ['', ''];
     child.stdout.on('data', (c: Buffer) => (stdout += c.toString()));
     child.stderr.on('data', (c: Buffer) => (stderr += c.toString()));
@@ -45,6 +46,9 @@ const UNDERSTOOD: [string[], string, Record<string, unknown>][] = [
   [['fill', 'e1=Ana', 'e2=a=b', '--submit', 'e9'], 'fillForm', { fields: [{ ref: 'e1', value: 'Ana' }, { ref: 'e2', value: 'a=b' }], submit: 'e9' }],
   [['fill', 'e3=Spa', 'e3=Crib', '--press', 'Enter'], 'fillForm', { fields: [{ ref: 'e3', values: ['Spa', 'Crib'] }], press: 'Enter' }],
   [['fill', 'e1', 'x', '--press', 'Enter'], 'fillForm', { fields: [{ ref: 'e1', value: 'x' }], press: 'Enter' }],
+  [['fill', 'e12', '--from', 'secret:shop'], 'act', { kind: 'fill', ref: 'e12', from: 'secret:shop' }],
+  [['type', '--text', 'Code', '--from', 'secret:shop'], 'act', { kind: 'type', text: 'Code', from: 'secret:shop' }],
+  [['fill', 'e12', '--from', 'secret:shop', '--submit', 'e9'], 'fillForm', { fields: [{ ref: 'e12', from: 'secret:shop' }], submit: 'e9' }],
   [['fill', 'e12', '-5'], 'act', { kind: 'fill', ref: 'e12', value: '-5' }],
   [['clear', 'x3'], 'act', { kind: 'clear', ref: 'x3' }],
   [['press', 'Control+k'], 'act', { kind: 'press', value: 'Control+k' }],
@@ -76,6 +80,9 @@ const REFUSED: [string[], RegExp][] = [
   [['fill', 'e12', 'Ana', 'María'], /fill takes one value \(got 2\): quote it/],
   [['fill', 'e12'], /fill needs a value; to empty the field: rastro clear e12/],
   [['fill', 'e1=Ana', 'María'], /expected ref=value, got "María"/],
+  [['fill', 'e12', 'x', '--from', 'secret:shop'], /only one of them/],
+  [['fill', 'e1=x', '--from', 'secret:shop'], /fill one field/],
+  [['type', 'e12', '--from', 'secret:shop', '--stdin'], /not both/],
   [['click'], /missing ref/],
   [['click', 'e5', 'e6'], /click takes one ref \(got "e6" too\)/],
   [['press', 'e5'], /missing key/],
@@ -104,6 +111,13 @@ describe('command line', () => {
     expect(stderr).toMatch(message);
     expect(stdout).toBe('');
     expect(code).toBe(2);
+  });
+
+  test('a secret comes through a pipe, and one on the command line gets a warning', async () => {
+    const { stdout, stderr } = await cli(['fill', 'e12', '--stdin', '--json'], {}, 'p4ss word\n');
+    expect((JSON.parse(stdout) as { data: { params: unknown } }).data.params).toMatchObject({ ref: 'e12', value: 'p4ss word', secret: true });
+    expect(stderr).toBe('');
+    expect((await cli(['fill', 'e12', 'p4ss', '--secret'])).stderr).toContain('warning: a value on the command line');
   });
 
   test('a geolocation and a user reach open as they were given', async () => {

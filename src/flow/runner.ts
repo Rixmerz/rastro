@@ -18,14 +18,19 @@ import { quote } from '../format/text.ts';
 import type { Session } from '../engine/session.ts';
 import { maskDeep, type SecretRegistry } from '../security/redact.ts';
 import { playwrightError } from '../perception/pw-error.ts';
-import { parseSecretRef, secretGet } from '../security/vault.ts';
+import type { Policy } from '../security/policy.ts';
+import type { VaultUse } from '../security/secret-use.ts';
+import { enterSecret } from '../engine/secret-entry.ts';
 import type { RunActionInput } from '../engine/engine.ts';
+import { assertSecretsInFields, referencedParams, resolveParamValues, vaultUses, type RunValues } from './params.ts';
 
 /** The slice of `EngineCore` the runner needs; `EngineCore` satisfies this
  * structurally, so callers pass `{ core: engineCoreInstance }` directly. */
 export interface FlowRunnerCore {
   readonly session: Session | undefined;
   readonly secrets: SecretRegistry;
+  /** Where stored secrets may go, among other limits. */
+  readonly policy: Policy;
   readonly store: { requests(q: { actionId?: number; since?: number }): RequestRecord[] };
   readonly timeoutMs: number;
   /** Time limit and cancellation for a Playwright call. */
@@ -119,14 +124,6 @@ function targetLabel(target: Target): string {
   return target.label ?? target.name ?? target.text ?? target.placeholder ?? target.testId ?? '';
 }
 
-// Mirrors format.ts's PARAM_PLACEHOLDER; kept local since that one isn't
-// exported (it's an implementation detail of `substitute`).
-const PARAM_REF = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
-
-function referencedParams(raw: string): string[] {
-  return [...raw.matchAll(PARAM_REF)].map((m) => m[1]!);
-}
-
 /** Fields with a pass of their own: `value` and the URLs track secrets, a branch is substituted when it runs. */
 const OWN_PASS = new Set(['value', 'open', 'goto', 'then', 'else']);
 
@@ -156,69 +153,10 @@ function checkReferences(steps: FlowStep[], values: Record<string, string>, firs
   steps.forEach((step, i) => { if (i >= first) visit(step, i + 1); });
 }
 
-/**
- * Resolves the flow's parameters, including `secret:<name>` references against
- * the keyring. This runs inside the daemon on purpose: had the CLI resolved
- * them, the value would have to travel as an RPC parameter and would show up in
- * the argv of anything spawned in between. A missing entry throws here, before
- * the first step, rather than half-way through a login.
- */
-function buildParamValues(
-  flow: Flow,
-  provided: Record<string, string> | undefined,
-  secrets: SecretRegistry,
-): Record<string, string> {
-  const values: Record<string, string> = {};
-  const fromKeyring = (name: string, ref: string): string => {
-    const value = fromVault(name, ref);
-    // Anything out of the keyring is a secret whether or not the flow said so.
-    // The declaration has to be created when it is missing, not just updated:
-    // `--param pw=secret:x` against a flow that never declared `pw` would
-    // otherwise be recorded with secret=false, and the ActionRecord keeps the
-    // raw value — the registry masks output, not storage.
-    flow.params ??= {};
-    (flow.params[name] ??= {}).secret = true;
-    secrets.add(value);
-    return value;
-  };
-  for (const [name, def] of Object.entries(flow.params ?? {})) {
-    if (def.from !== undefined) values[name] = fromKeyring(name, def.from);
-    else if (def.default !== undefined) values[name] = def.default;
-  }
-  for (const [name, raw] of Object.entries(provided ?? {})) {
-    values[name] = parseSecretRef(raw) === null ? raw : fromKeyring(name, raw);
-  }
-  return values;
-}
-
-function fromVault(param: string, ref: string): string {
-  const entry = parseSecretRef(ref);
-  if (entry === null) throw new RastroError(`param ${param}: "${ref}" is not a secret reference`, 'use secret:<name>');
-  const value = secretGet(entry);
-  if (value === null) {
-    throw new RastroError(`param ${param}: no secret «${entry}» in the keyring`, `store it: rastro secret set ${entry}`);
-  }
-  return value;
-}
-
-/** Substitutes `raw`'s params and, if any referenced param is `secret`,
- * registers its resolved value with the secret registry and reports the
- * value as secret so the recorded action masks it. */
-function resolveValue(
-  raw: string,
-  flow: Flow,
-  paramValues: Record<string, string>,
-  secrets: SecretRegistry,
-): { value: string; secret: boolean } {
-  const names = referencedParams(raw);
-  const secret = names.some((n) => flow.params?.[n]?.secret === true);
-  const value = substitute(raw, paramValues);
-  if (secret) {
-    for (const name of names) {
-      if (flow.params?.[name]?.secret && paramValues[name] !== undefined) secrets.add(paramValues[name]);
-    }
-  }
-  return { value, secret };
+/** Substitutes `raw`'s params, and says which stored secrets went in and
+ * whether the recorded action has to mask the result. */
+function resolveValue(raw: string, { values, secret, vault }: RunValues): { value: string; secret: boolean; uses: VaultUse[] } {
+  return { value: substitute(raw, values), secret: referencedParams(raw).some((name) => secret.has(name)), uses: vaultUses(raw, vault) };
 }
 
 /** How long an expected request may still take after the action itself went quiet. */
@@ -258,7 +196,7 @@ async function checkExpect(core: FlowRunnerCore, expect: Expect, requests: Reque
 interface RunCtx {
   core: FlowRunnerCore;
   flow: Flow;
-  paramValues: Record<string, string>;
+  run: RunValues;
   lines: string[];
   reqRef: { current: RequestRecord[] };
   countRef: { count: number };
@@ -337,7 +275,7 @@ async function runCapture(ctx: RunCtx, step: FlowStep, label: string): Promise<S
 async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label: string): Promise<StepOutcome> {
   const raw = step as unknown as Record<string, unknown>;
   const expect = raw['expect'] as Expect | undefined;
-  const { core, flow, paramValues, lines, reqRef } = ctx;
+  const { core, run, lines, reqRef } = ctx;
 
   try {
     let result: RpcResult;
@@ -346,7 +284,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     switch (kind) {
       case 'open':
       case 'goto': {
-        const target = substitute(raw[kind] as string, paramValues);
+        const target = substitute(raw[kind] as string, run.values);
         // A flow is a script the caller chose to run, not an agent probing an
         // unfamiliar site: allow writes to the host it opens, the same way
         // `rastro open --allow-write` would for an interactive session.
@@ -413,7 +351,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
       }
       case 'upload': {
         const target = raw['upload'] as Target;
-        const { value } = resolveValue(raw['value'] as string, flow, paramValues, core.secrets);
+        const { value } = resolveValue(raw['value'] as string, run);
         core.assertUploadAllowed(value);
         result = await core.runAction({
           kind: 'upload',
@@ -432,7 +370,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
       case 'type':
       case 'select': {
         const target = raw[kind] as Target;
-        const { value, secret } = resolveValue(raw['value'] as string, flow, paramValues, core.secrets);
+        const { value, secret, uses } = resolveValue(raw['value'] as string, run);
         result = await core.runAction({
           kind,
           source: 'flow',
@@ -443,7 +381,9 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           perform: async (page) => {
             const locator = await resolve(page, target);
             const limits = core.limits();
-            if (kind === 'fill') await locator.fill(value, limits);
+            if (uses.length > 0) {
+              for (const note of await enterSecret(locator, { kind, value, uses }, core.policy, limits)) if (!lines.includes(note)) lines.push(note);
+            } else if (kind === 'fill') await locator.fill(value, limits);
             else if (kind === 'type') await locator.pressSequentially(value, limits);
             else {
               // A recording keeps the option's text, which can also be another option's value: the text wins.
@@ -559,7 +499,7 @@ async function runSteps(
   startIndex: number,
 ): Promise<{ ok: true } | { ok: false; failLabel: string; message: string }> {
   for (let i = startIndex; i < steps.length; i++) {
-    const step = substituteStep(steps[i]!, ctx.paramValues);
+    const step = substituteStep(steps[i]!, ctx.run.values);
     const label = labelPrefix ? `${labelPrefix}.${i + 1}` : `${i + 1}`;
     const kind = stepKind(step);
     ctx.countRef.count++;
@@ -591,10 +531,12 @@ export async function runFlow(
   flow: Flow,
   opts: RunFlowOpts,
 ): Promise<RunFlowResult> {
+  const run = resolveParamValues(flow, opts.params);
+  for (const name of run.secret) if (run.values[name] !== undefined) ctxIn.core.secrets.add(run.values[name]);
   const ctx: RunCtx = {
     core: ctxIn.core,
     flow,
-    paramValues: buildParamValues(flow, opts.params, ctxIn.core.secrets),
+    run,
     lines: [],
     reqRef: { current: [] },
     countRef: { count: 0 },
@@ -603,7 +545,8 @@ export async function runFlow(
   };
 
   const startIndex = (opts.from ?? 1) - 1;
-  checkReferences(flow.steps, ctx.paramValues, startIndex);
+  checkReferences(flow.steps, run.values, startIndex);
+  assertSecretsInFields(flow.steps.slice(startIndex), run.vault);
   const outcome = await runSteps(ctx, flow.steps, undefined, startIndex);
 
   if (!outcome.ok) {

@@ -3,8 +3,9 @@
 // flow. Runs in the daemon, the only place that holds the raw trace and the
 // secret registry the credential check needs.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
+import { writePrivateFile } from '../core/files.ts';
 import type { ActionRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
 import { parseFlow, stepKind, substitute, type CaptureSpec, type Condition, type Expect, type Flow, type FlowStep } from '../flow/format.ts';
@@ -19,6 +20,7 @@ import { contentHash } from '../routines/state.ts';
 import { isWriteMethod } from '../security/rules.ts';
 import type { EngineCore } from './engine.ts';
 import { keepPrevious } from './flows.ts';
+import { assertRaw } from '../store/at-rest.ts';
 import { bodyReader, runTraffic, sessionCookies, type RunRange } from './link-run.ts';
 import { runRoutineInBrowser } from './routine-run.ts';
 
@@ -115,6 +117,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   const range = await runToLink(core, input, flow, provided);
   const { first, last } = range;
   const run = runTraffic(core, range);
+  run?.requests.forEach(assertRaw);
   if (!run) throw new RastroError(`no actions #${first}-#${last} in this session`, 'check rastro history for the run to link');
   for (const name of secret) core.secrets.add(values[name]!);
 
@@ -133,7 +136,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
       body,
       params: values,
       callerParams,
-      secretParams: secret,
+      secretParams: [...secret],
       uploads: uploadParams(flow.steps, values),
       uploadContent: (param) => (values[param] !== undefined && existsSync(values[param]) ? readFileSync(values[param]) : undefined),
       cookies,
@@ -159,7 +162,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   const out = recipePathFor(input.file);
   const written = stringifyRecipe(recipe);
   const kept = keepPrevious(out, written);
-  writeFileSync(out, written, { mode: 0o600 });
+  writePrivateFile(out, written, { replace: true });
   const hash = contentHash(written);
   recordLinkRun(hash, Object.fromEntries(callerParams.map((name) => [name, values[name] ?? ''])));
   await core.exportCookieJar(recipeHosts(recipe));

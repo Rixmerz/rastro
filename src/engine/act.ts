@@ -9,6 +9,7 @@ import { ACT_KINDS, type ActKind } from '../core/act-kinds.ts';
 import { cancelled } from './deadline.ts';
 import { RastroError, type LocatorBundle } from '../core/types.ts';
 import { quote } from '../format/text.ts';
+import { parseSecretRef } from '../security/vault.ts';
 import { captureBundle } from '../perception/locators.ts';
 import { blockerOf, wasPerformed } from './action-error.ts';
 import { pageShows } from './wait.ts';
@@ -33,9 +34,18 @@ export const ActParamsSchema = z.object({
   button: z.enum(['left', 'right', 'middle']).optional(),
   modifiers: z.array(z.enum(['Alt', 'Control', 'Meta', 'Shift'])).optional(),
   secret: z.boolean().optional(),
+  /** `secret:<name>`: what to type comes from the keyring, and the agent never sees it. */
+  from: z.string().optional(),
   ...DialogParams,
 });
 export type ActParams = z.infer<typeof ActParamsSchema>;
+
+/** The entry `from` names. A plain text there would be a password in the clear. */
+export function storedEntry(from: string): string {
+  const entry = parseSecretRef(from);
+  if (entry === null) throw new RastroError('`from` takes secret:<name>', 'rastro secret list says which there are');
+  return entry;
+}
 
 const NEEDS_VALUE: Partial<Record<ActKind, string>> = {
   fill: 'a value',
@@ -54,6 +64,12 @@ export function checkActParams(p: ActParams): void {
   if (p.ref !== undefined && p.text !== undefined) fail('takes a ref or a text, not both');
   if (p.ref === undefined && p.text === undefined && p.kind !== 'press' && p.kind !== 'scroll') fail('needs a target', 'a ref from rastro view, or the exact text on it');
   const value = NEEDS_VALUE[p.kind];
+  if (p.from !== undefined) {
+    if (p.kind !== 'fill' && p.kind !== 'type') fail('takes no stored secret', 'fill and type do');
+    if (p.value !== undefined || p.values !== undefined) fail('takes a value or `from`, not both');
+    storedEntry(p.from);
+    return;
+  }
   if (value !== undefined && p.value === undefined && p.values === undefined) {
     fail(`needs ${value}`, p.kind === 'fill' ? `to empty the field: rastro clear ${p.ref ?? '<ref>'}` : undefined);
   }
@@ -371,6 +387,8 @@ export interface PerformInput {
   resolve: (ref: string) => Promise<Locator>;
   assertUploadAllowed: (path: string) => void;
   secret: boolean;
+  /** Types a stored secret instead of a value, once it has checked where. */
+  enter?: (kind: 'fill' | 'type', limits: Limits) => Promise<void>;
   timeout: number;
   signal?: AbortSignal;
 }
@@ -426,7 +444,8 @@ export async function performAct(input: PerformInput): Promise<Performed> {
     case 'clear': {
       const value = params.kind === 'clear' ? '' : first;
       assertFillable(await describeField(locator, timeout), ref, ref, value);
-      await insist((t) => locator.fill(value, t), limits);
+      if (input.enter) await input.enter('fill', limits);
+      else await insist((t) => locator.fill(value, t), limits);
       return { after: () => echo(locator, value, input.secret) };
     }
     case 'type':
@@ -442,7 +461,8 @@ export async function performAct(input: PerformInput): Promise<Performed> {
           // Number, email and date fields have no caret to move.
         }
       }, undefined, { timeout });
-      await insist((t) => locator.pressSequentially(first, t), limits);
+      if (input.enter) await input.enter('type', limits);
+      else await insist((t) => locator.pressSequentially(first, t), limits);
       return { after: () => echo(locator, undefined, input.secret, first) };
     case 'press':
       if (input.locator === undefined) await page.keyboard.press(first);

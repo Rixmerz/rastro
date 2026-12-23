@@ -98,9 +98,9 @@ export const USAGE: Record<string, string> = {
   read: 'rastro read [region|ref] [--find text] [--max n]',
   act: 'rastro act <ref> <click|dblclick|fill|clear|type|press|select|check|uncheck|hover|scroll|upload|drag> [value] (same as rastro <kind> <ref> [value])',
   click: 'rastro click <ref>|--text "exact text" [--button right|middle] [--modifiers Control,Shift] [--dialog accept|dismiss] [--dialog-text t]',
-  fill: 'rastro fill <ref>|--text label <value> [--secret] | rastro fill <ref>=<value> <ref>=<value>... [--submit ref | --press Enter] [--secret] [--dialog accept|dismiss]',
+  fill: 'rastro fill <ref>|--text label <value>|--from secret:name|--stdin [--submit ref | --press Enter] | rastro fill <ref>=<value> <ref>=<value>... [--submit ref | --press Enter] [--secret] [--dialog accept|dismiss]',
   clear: 'rastro clear <ref>',
-  type: 'rastro type <ref> <text> [--secret]',
+  type: 'rastro type <ref> <text>|--from secret:name|--stdin [--secret]',
   press: 'rastro press [ref] <key> (Enter, Escape, Control+k...)',
   select: 'rastro select <ref> <option> [option...]',
   check: 'rastro check <ref>',
@@ -133,7 +133,7 @@ export const USAGE: Record<string, string> = {
   'record start': 'rastro record start [url] [--continue flow.yaml --at n]',
   'record stop': 'rastro record stop [--save name|file]',
   kill: 'rastro [-s name] kill [--force]',
-  secret: 'rastro secret set <name> | rastro secret list | rastro secret rm <name>',
+  secret: 'rastro secret set <name> [--host h1,h2] [--stdin] | rastro secret bind <name> --host h1,h2 | rastro secret list | rastro secret rm <name>',
   'flow save': 'rastro flow save <name|file> [--from id] [--to id] [--name n]',
   'flow run': 'rastro flow run <name|file> [--from n] [--param k=v ...]',
   'flow export': 'rastro flow export <name|file> [--out path] [--playwright]',
@@ -158,7 +158,7 @@ export const USAGE: Record<string, string> = {
   gc: 'rastro gc [--older-than 30d] [--max-size mb] [--dry-run]',
   purge: 'rastro purge <session> --yes',
   status: 'rastro status',
-  close: 'rastro close',
+  close: 'rastro close [--keep-raw]',
   mcp: 'rastro mcp [--routines tools|catalog|off] [--routines-only] [--allow-write h1,h2] [--allow-hosts h1,h2] [--allow-upload dir,dir] [--allow-file dir,dir] [--allow-profile browser[:profile],...] [--http [--host 127.0.0.1] [--port 7713]]',
 };
 
@@ -176,7 +176,7 @@ commands:
   record start|stop, flow save|run|link|emit|export|import
   routine list|show|trust|run
   flood <url>, flood status|show|resume|stop|rm|list
-  secret set|list|rm
+  secret set|bind|list|rm
   profiles, profile [show|use]
   status, close, kill, gc, purge, mcp
 

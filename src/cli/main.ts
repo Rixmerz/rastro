@@ -2,7 +2,7 @@
 // CLI entry point. Parses argv, calls the daemon, and applies the output
 // contract (text vs --json, >4 KB spills to a file).
 
-import { writeFileSync, chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { ACT_KINDS } from '../core/act-kinds.ts';
 import { RastroError } from '../core/types.ts';
@@ -14,8 +14,9 @@ import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, 
 import type { EmitLang } from '../link/emit.ts';
 import type { EngineChoice } from '../routines/dispatch.ts';
 import type { McpLimits } from '../mcp/limits.ts';
+import { writePrivateFile } from '../core/files.ts';
 import { secretGet, secretList, secretRemove, secretSet } from '../security/vault.ts';
-import { readSecretInteractively, requirePerson } from './prompt.ts';
+import { readPiped, readSecretInteractively, requirePerson } from './prompt.ts';
 import {
   UsageError,
   USAGE,
@@ -32,6 +33,7 @@ import { atMost, dispatchAct, dispatchDialog, dispatchDrag, dispatchFill, dispat
 import { VERSION } from '../version.ts';
 
 const MAX_INLINE_BYTES = 4096;
+const CLOSE_MS = 120_000;
 
 /** What only `flow` and `routine` commands need. They bring the YAML and
  * schema libraries, half of the start-up time of a plain `click`. */
@@ -49,6 +51,7 @@ async function loadRoutineModules() {
 let routines: Awaited<ReturnType<typeof loadRoutineModules>>;
 /** Loaded only by the commands that ask it here: the daemon applies it to the rest. */
 let policy: typeof import('../security/policy.ts');
+let secretUse: typeof import('../security/secret-use.ts');
 
 /** Version of the `--json` envelope. Bumped when its shape, or the shape of a
  * command's `data`, changes in a way a parser would notice. */
@@ -539,7 +542,7 @@ function emitFlow(args: string[], json: boolean): void {
   const recipe = link.recipe!;
   const { params } = routines.parseFlow(readFileSync(flowFile, 'utf8'));
   const out = str(values.out) === undefined ? join(dirname(link.file), routines.clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
-  writeFileSync(out, routines.emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified, ...(params ? { params } : {}) }), { mode: 0o600 });
+  writePrivateFile(out, routines.emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified, ...(params ? { params } : {}) }), { replace: true });
 
   const env = Object.values(routines.envVars(recipe));
   const paginated = recipe.requests.filter((r) => r.paginate).map((r) => r.id);
@@ -586,11 +589,26 @@ function printResult(session: string, command: string, json: boolean, result: { 
   ensurePrivateDir(paths.out);
   const fileName = `${command}-${new Date().toISOString().replace(/:/g, '-')}.txt`;
   const filePath = join(paths.out, fileName);
-  writeFileSync(filePath, result.text, { mode: 0o600 });
-  chmodSync(filePath, 0o600);
+  writePrivateFile(filePath, result.text, { replace: true });
   const lines = result.text.split('\n');
   console.log(`output written to ${filePath} (${lines.length} lines)`);
   console.log(lines.slice(0, 20).join('\n'));
+}
+
+/** Closes the browser, and cleans the trace even of a session that ended by
+ * itself: one that was killed or went idle still holds its credentials. */
+async function closeSession(session: string, keepRaw: boolean | undefined): Promise<{ text: string; data: unknown }> {
+  try {
+    // Cleaning a long trace takes longer than closing a browser.
+    return await call(session, 'close', { keepRaw }, { spawn: false, timeoutMs: CLOSE_MS });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ECONNREFUSED') throw err;
+    const { closeTrace } = await import('../store/at-rest.ts');
+    const { text, data } = closeTrace(sessionPaths(session), keepRaw === undefined ? {} : { keepRaw });
+    const rest = text.replace(/^closed/, '');
+    return { text: `session ${session} is not running${rest}`, data: { session, running: false, ...(data as object) } };
+  }
 }
 
 /**
@@ -701,42 +719,64 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
  * `secret:` parameter, which is why there is no plain `get` here.
  */
 function runSecret(args: string[], json: boolean): void {
-  const [sub, name, extra] = args;
-  const reveal = args.includes('--reveal');
+  const { values, positionals } = sub(args, { host: { type: 'string' }, stdin: { type: 'boolean' }, reveal: { type: 'boolean' } });
+  const [action, name, extra] = positionals;
+  const reveal = values.reveal === true;
+  const hosts = splitList(str(values.host));
 
-  if (sub === 'list') {
+  if (action === 'list') {
     const names = secretList();
     if (json) printJson(names);
-    else console.log(names.join('\n'));
+    else {
+      for (const entry of names) {
+        const bound = secretUse.boundHosts(entry);
+        console.log(bound === undefined ? entry : `${entry} · only for ${bound.join(', ')}`);
+      }
+    }
     return;
   }
 
-  if (sub === undefined || name === undefined) {
+  if (action === undefined || name === undefined) {
     throw new RastroError(`usage: ${USAGE.secret ?? 'rastro secret set|list|rm <name>'}`);
   }
 
-  if (sub === 'set') {
+  if (action === 'set') {
     // A value on the command line would land in shell history and in any
     // agent transcript, which is the whole thing this command exists to avoid.
-    if (extra !== undefined && !extra.startsWith('--')) {
+    if (extra !== undefined) {
       throw new RastroError('the value cannot be passed as an argument', `run: rastro secret set ${name}`);
     }
+    if (hosts) secretUse.assertSites(hosts);
     // Asked for only when there is somewhere to keep it.
     secretGet(name);
-    secretSet(name, readSecretInteractively(`value for ${name}`, ['secret', 'set', name]));
-    if (json) printJson({ name, stored: true });
-    else console.log(`stored ${name}`);
+    secretSet(name, values.stdin === true ? readPiped() : readSecretInteractively(`value for ${name}`, ['secret', 'set', name, ...(hosts ? ['--host', hosts.join(',')] : [])]));
+    if (hosts) secretUse.bindSecret(name, hosts);
+    const bound = secretUse.boundHosts(name);
+    if (json) printJson({ name, stored: true, hosts: bound ?? null });
+    else console.log(bound ? `stored ${name} · only for ${bound.join(', ')}` : `stored ${name} · not tied to a site: rastro secret bind ${name} --host <site>`);
     return;
   }
 
-  if (sub === 'rm') {
+  if (action === 'bind') {
+    if (!hosts || extra !== undefined) throw new UsageError(`bind needs the sites it is for\nusage: ${USAGE.secret!}`);
+    secretUse.assertSites(hosts);
+    if (secretGet(name) === null) throw new RastroError(`no secret ${name}`, `rastro secret set ${name} --host ${hosts.join(',')}`);
+    const before = secretUse.boundHosts(name);
+    requirePerson(`tie ${name} to ${hosts.join(', ')}`, before ? [`until now: ${before.join(', ')}`] : []);
+    secretUse.bindSecret(name, hosts);
+    if (json) printJson({ name, hosts });
+    else console.log(`${name} · only for ${hosts.join(', ')}`);
+    return;
+  }
+
+  if (action === 'rm') {
     const removed = secretRemove(name);
     if (json) printJson({ name, removed });
     else console.log(removed ? `removed ${name}` : `no secret ${name}`);
     return;
   }
 
-  if (sub === 'get') {
+  if (action === 'get') {
     if (!reveal) throw new RastroError('refusing to print a secret', 'add --reveal if you really mean it (human use only)');
     policy.assertMethodAllowed(policy.loadPolicy(), 'secret', { reveal });
     const value = secretGet(name);
@@ -746,7 +786,7 @@ function runSecret(args: string[], json: boolean): void {
     return;
   }
 
-  throw new RastroError(`unknown secret subcommand "${sub}"`, USAGE.secret);
+  throw new RastroError(`unknown secret subcommand "${action}"`, USAGE.secret);
 }
 
 /** `flow --help` has no usage line of its own: the ones of its subcommands. */
@@ -797,6 +837,7 @@ async function main(): Promise<void> {
   }
 
   if (command === 'secret' || command === 'approve' || command === 'deny') policy = await import('../security/policy.ts');
+  if (command === 'secret') secretUse = await import('../security/secret-use.ts');
 
   if (command === 'secret') {
     try {
@@ -863,15 +904,11 @@ async function main(): Promise<void> {
 
   if (command === 'close') {
     try {
-      const result = await call(session, 'close', {}, { spawn: false });
-      printResult(session, command, json, result);
+      const { values, positionals } = sub(args, { 'keep-raw': { type: 'boolean' } });
+      atMost(positionals, 0, 'close');
+      const keepRaw = bool(values['keep-raw']);
+      printResult(session, command, json, await closeSession(session, keepRaw));
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ECONNREFUSED') {
-        if (json) printJson({ session, running: false });
-        else console.log(`session ${session} is not running`);
-        return;
-      }
       process.exitCode = printError(err, json);
     }
     return;

@@ -78,7 +78,8 @@ export const workerProcesses: WorkerProcesses = {
   async dispose(name) {
     const pid = daemonPid(name);
     if (pid !== undefined) {
-      await call(name, 'close', {}, { spawn: false, timeoutMs: 8_000 }).catch(() => undefined);
+      // The map cites these traces, bodies included: they stay, without credentials.
+      await call(name, 'close', { bodies: 'mask' }, { spawn: false, timeoutMs: 60_000 }).catch(() => undefined);
       if (!(await gone(pid, 4_000))) await terminate(pid);
     }
     deleteProfile(name);

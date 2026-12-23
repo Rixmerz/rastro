@@ -690,7 +690,7 @@ export function actionsToFlow(
           // isn't a valid identifier — parseFlow's PARAM_NAME_RE would then
           // reject the very flow this just generated.
           const paramName = (slug && !/^[0-9]/.test(slug) ? slug : slug ? `p_${slug}` : '') || `secret${++secretCounter}`;
-          params[paramName] = { secret: true };
+          params[paramName] = action.vault === undefined ? { secret: true } : { secret: true, from: `secret:${action.vault}` };
           value = `{{${paramName}}}`;
         }
         step = withValue(action.kind, action.target, value, expect);

@@ -3,7 +3,8 @@
 // Set-Cookie updates. Seeded from the browser session's cookies and saved with
 // mode 0600, since what it holds is a logged-in session.
 
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { writePrivateFile } from '../core/files.ts';
 
 export interface JarCookie {
   name: string;
@@ -95,10 +96,7 @@ export class CookieJar {
   }
 
   save(file: string): void {
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.cookies.filter((c) => !c.transient)), { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, file);
+    writePrivateFile(file, JSON.stringify(this.cookies.filter((c) => !c.transient)), { replace: true });
   }
 
   private live(now: number): JarCookie[] {

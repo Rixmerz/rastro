@@ -94,6 +94,8 @@ export interface RequestRecord {
   bodySize?: number;
   /** Why there is no stored body, when there should be one. */
   bodyMissing?: string;
+  /** Its session was closed: what was a credential is `•••` here, for good. */
+  sealed?: boolean;
   mimeType?: string;
   /** What the browser negotiated, as CDP spells it: `http/1.1`, `h2`, `h3`. */
   protocol?: string;
@@ -226,6 +228,8 @@ export interface ActionRecord {
   targetName?: string;
   /** Stored masked when secret is true. */
   value?: string;
+  /** The stored secret that was typed (`secret:<name>` without the prefix). */
+  vault?: string;
   /** Several options of a multiple select, or several files. */
   values?: string[];
   /** Drop target of a `drag`. */

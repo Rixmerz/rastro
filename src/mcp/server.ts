@@ -2,13 +2,14 @@
 // Streamable HTTP, see http.ts), for agents that speak MCP instead of the CLI.
 
 import { extname, basename, join } from 'node:path';
-import { writeFileSync, chmodSync, watch, type FSWatcher } from 'node:fs';
+import { watch, type FSWatcher } from 'node:fs';
 import { z } from 'zod';
 import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { isLoopback, resolveToken, startHttpServer } from './http.ts';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { call } from '../daemon/client.ts';
+import { writePrivateFile } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import { VERSION } from '../version.ts';
@@ -96,8 +97,7 @@ function spillToFile(session: string, tool: string, text: string): string {
   ensurePrivateDir(paths.out);
   const fileName = `${tool}-${new Date().toISOString().replace(/:/g, '-')}.txt`;
   const filePath = join(paths.out, fileName);
-  writeFileSync(filePath, text, { mode: 0o600 });
-  chmodSync(filePath, 0o600);
+  writePrivateFile(filePath, text, { replace: true });
   return filePath;
 }
 
@@ -258,8 +258,8 @@ export function createMcpServer(
   register(
     'rastro_act',
     'Performs an action (click, fill, type, etc.) on an element referenced by ref.',
-    { ref: z.string(), kind: z.enum(ACT_KINDS), value: z.string().optional(), secret: z.boolean().optional() },
-    (a) => ({ method: 'act', params: { ref: a.ref, kind: a.kind, value: a.value, secret: a.secret } }),
+    { ref: z.string(), kind: z.enum(ACT_KINDS), value: z.string().optional(), secret: z.boolean().optional(), from: z.string().optional().describe('For fill and type: secret:<name>, a value the person stored; it is typed without being shown to you.') },
+    (a) => ({ method: 'act', params: { ref: a.ref, kind: a.kind, value: a.value, secret: a.secret, from: a.from } }),
   );
 
   register(

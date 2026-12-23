@@ -25,6 +25,7 @@ import { ensureSessionDirs, sessionPaths, type SessionPaths } from '../core/path
 import { describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
 import { TraceStore } from '../store/db.ts';
 import { BodyStore } from '../store/bodies.ts';
+import { assertRaw, closeTrace } from '../store/at-rest.ts';
 import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskDeep, maskHeaders, maskText, maskUrlSecrets } from '../security/redact.ts';
 import { playwrightError } from '../perception/pw-error.ts';
 import { writePrivateFile } from '../core/files.ts';
@@ -55,7 +56,9 @@ import {
 import { toHar } from '../export/har.ts';
 import { toPerfetto } from '../export/perfetto.ts';
 import { Session, type DialogAnswer, type SeenDialog, type TabRecord } from './session.ts';
-import { ActParamsSchema, checkActParams, locateByText, performAct, targetLabel, type ActParams } from './act.ts';
+import { ActParamsSchema, checkActParams, locateByText, performAct, storedEntry, targetLabel, type ActParams } from './act.ts';
+import { enterSecret } from './secret-entry.ts';
+import { assertSecretFor } from '../security/secret-use.ts';
 import { explainActionError } from './action-error.ts';
 import { formatSize, reserveFile } from './downloads.ts';
 import { fillForm, FillFormSchema, runSteps, StepsSchema, type ActOutcome } from './form.ts';
@@ -170,6 +173,7 @@ const ReadParamsSchema = z.object({
   find: z.string().optional(),
   max: z.number().int().positive().optional(),
 });
+const CloseParamsSchema = z.object({ keepRaw: z.boolean().optional(), bodies: z.enum(['remove', 'mask']).optional() });
 const ReplayParamsSchema = z.object({ id: z.string(), yes: z.boolean().optional() });
 
 function parse<T>(schema: z.ZodType<T>, params: Record<string, unknown>): T {
@@ -326,7 +330,7 @@ export interface RunActionInput {
   /** How to answer the questions it opens; the session's policy otherwise. */
   dialog?: DialogAnswer;
   /** Kept with the action so that a flow can repeat it. */
-  record?: Pick<ActionRecord, 'values' | 'button' | 'modifiers' | 'until'>;
+  record?: Pick<ActionRecord, 'values' | 'button' | 'modifiers' | 'until' | 'vault'>;
   /** The next action follows at once: wait for the page to react, not for silence. */
   quick?: boolean;
   /** How the caller named the target, for error messages. */
@@ -760,8 +764,8 @@ export class EngineCore implements Engine {
       if (colon < 1) throw new RastroError('--http-auth takes user:password', 'or user:secret:<name> for one stored with rastro secret set');
       const given = params.httpAuth.slice(colon + 1);
       const stored = parseSecretRef(given);
-      const password = stored === null ? given : secretGet(stored);
-      if (password === null) throw new RastroError(`no secret ${stored!}`, `rastro secret set ${stored!}`);
+      if (stored !== null) assertSecretFor({ entry: stored, declared: false }, at, this.policy);
+      const password = stored === null ? given : this.storedSecret(stored);
       this.secrets.add(password);
       this.session!.setHttpAuth({ username: params.httpAuth.slice(0, colon), password, origin: new URL(at).origin });
     }
@@ -1394,8 +1398,10 @@ export class EngineCore implements Engine {
 
   private async runAct(given: ActParams, quick: boolean): Promise<RpcResult> {
     // `press - Enter`: the page itself, wherever the focus is.
-    const params: ActParams = given.ref === '-' ? { ...given, ref: undefined } : given;
-    checkActParams(params);
+    const asked: ActParams = given.ref === '-' ? { ...given, ref: undefined } : given;
+    checkActParams(asked);
+    const entry = asked.from === undefined ? undefined : storedEntry(asked.from);
+    const params: ActParams = entry === undefined ? asked : { ...asked, value: this.storedSecret(entry), secret: true };
     const label = params.ref ?? (params.text === undefined ? undefined : targetLabel(params));
     const input: RunActionInput = {
       // Emptying a field is filling it with nothing, for a flow as well.
@@ -1410,6 +1416,7 @@ export class EngineCore implements Engine {
         ...(params.button ? { button: params.button } : {}),
         ...(params.modifiers ? { modifiers: params.modifiers } : {}),
         ...(params.until ? { until: params.until } : {}),
+        ...(entry === undefined ? {} : { vault: entry }),
       },
       ...(label === undefined ? {} : { label }),
       ...answerOf(params),
@@ -1443,6 +1450,11 @@ export class EngineCore implements Engine {
             this.assertUploadAllowed(path);
           },
           secret: ctx.secret,
+          ...(entry === undefined || locator === undefined ? {} : {
+            enter: async (kind, limits) => {
+              await enterSecret(locator, { kind, value: params.value!, uses: [{ entry, declared: false }] }, this.policy, limits);
+            },
+          }),
           ...this.limits(this.call?.timeoutMs ?? this.config.actionTimeoutMs),
         });
         if (done.note !== undefined) ctx.note = done.note;
@@ -1451,6 +1463,14 @@ export class EngineCore implements Engine {
       },
     };
     return this.runAction(input);
+  }
+
+  /** A value of the keyring, known from here on to everything that masks. */
+  private storedSecret(entry: string): string {
+    const value = secretGet(entry);
+    if (value === null) throw new RastroError(`no secret ${entry}`, `store it: rastro secret set ${entry}`);
+    this.secrets.add(value);
+    return value;
   }
 
   /** Several fields, and the button that sends them, in one call. */
@@ -1681,6 +1701,7 @@ export class EngineCore implements Engine {
     if (!rec) throw new RastroError(`no request ${params.id}`, 'rastro trace --url <part of the address> finds it');
     const reveal = params.reveal ?? false;
 
+    if (reveal && rec.sealed) assertRaw(rec);
     if (params.curl) {
       return { text: toCurl(rec, reveal, this.secrets), data: this.maskData(rec, reveal) };
     }
@@ -1843,6 +1864,7 @@ export class EngineCore implements Engine {
     }
     const rec = this.store.getRequest(params.id);
     if (!rec) throw new RastroError(`no request ${params.id}`);
+    assertRaw(rec);
     const session = this.requireSession();
 
     return this.runAction({
@@ -2045,9 +2067,10 @@ export class EngineCore implements Engine {
     return { text: `session ${open ? 'open' : 'closed'}${open ? ` · ${data.url}` : ''}`, data };
   }
 
-  async close(): Promise<RpcResult> {
+  async close(rawParams: Record<string, unknown> = {}): Promise<RpcResult> {
+    const params = parse(CloseParamsSchema, rawParams);
     await this.shutdown();
-    return { text: 'closed', data: null };
+    return closeTrace(this.paths, params);
   }
 
   async recordStart(rawParams: Record<string, unknown>): Promise<RpcResult> {

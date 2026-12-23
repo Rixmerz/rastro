@@ -5,8 +5,9 @@
 // pre-resolved locator bundle from the in-page capture script instead of a
 // `ref`.
 
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { writePrivateFile } from '../core/files.ts';
 import { ensurePrivateDir } from '../core/paths.ts';
 import { basename } from 'node:path';
 import { z } from 'zod';
@@ -112,7 +113,7 @@ async function pageReaches(frame: Frame): Promise<boolean> {
 /** Overwriting someone's edits leaves them no way back: the previous text stays next to the new one. */
 export function keepPrevious(file: string, next: string): string | undefined {
   if (!existsSync(file) || readFileSync(file, 'utf8') === next) return undefined;
-  copyFileSync(file, `${file}.bak`);
+  writePrivateFile(`${file}.bak`, readFileSync(file), { replace: true });
   return `the previous version is in ${file}.bak`;
 }
 
@@ -229,7 +230,7 @@ export class FlowController {
     let savedPath: string | undefined;
     if (params.save) {
       ensurePrivateDir(dirname(params.save));
-      writeFileSync(params.save, stringifyFlow(flow), { mode: 0o600 });
+      writePrivateFile(params.save, stringifyFlow(flow), { replace: true });
       savedPath = params.save;
     }
 
@@ -380,7 +381,7 @@ export class FlowController {
     const flow = actionsToFlow(name, actions, attributedByAction(this.core, actions));
     ensurePrivateDir(dirname(params.file));
     const kept = keepPrevious(params.file, stringifyFlow(flow));
-    writeFileSync(params.file, stringifyFlow(flow), { mode: 0o600 });
+    writePrivateFile(params.file, stringifyFlow(flow), { replace: true });
     return { text: `saved ${flow.steps.length} steps to ${params.file}${kept ? `\n${kept}` : ''}`, data: { file: params.file, steps: flow.steps.length } };
   }
 
@@ -415,7 +416,7 @@ export class FlowController {
     const code = flowToPlaywright(flow);
     const out = params.out ?? `${params.file.replace(/\.ya?ml$/i, '')}.spec.ts`;
     ensurePrivateDir(dirname(out));
-    writeFileSync(out, code, { mode: 0o600 });
+    writePrivateFile(out, code, { replace: true });
     return { text: out, data: { file: out }, files: [out] };
   }
 
@@ -425,7 +426,7 @@ export class FlowController {
     let skipped: string[] = [];
     const flow = importChromeRecording(json, (types) => (skipped = types));
     ensurePrivateDir(dirname(params.out));
-    writeFileSync(params.out, stringifyFlow(flow), { mode: 0o600 });
+    writePrivateFile(params.out, stringifyFlow(flow), { replace: true });
     const notes = [
       ...(skipped.length > 0 ? [`warning: ${skipped.length} steps have no equivalent and were left out: ${[...new Set(skipped)].join(', ')}`] : []),
       ...(flow.params ? [`secret params to pass at run time: ${Object.keys(flow.params).join(', ')}`] : []),
