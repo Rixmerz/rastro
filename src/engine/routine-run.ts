@@ -13,11 +13,12 @@ import { RastroError } from '../core/types.ts';
 import { resolveFlowRef } from '../core/paths.ts';
 import { navigationHosts, parseFlow, type Flow } from '../flow/format.ts';
 import { evaluateCondition, runFlow, type RunFlowResult } from '../flow/runner.ts';
-import { validateRoutineParams } from '../routines/params.ts';
+import { resolveRunValues, validateRoutineParams } from '../routines/params.ts';
 import { contentHash, isVerified, markVerified, recordRun } from '../routines/state.ts';
 import { bareOf, isWriteMethod, type RoutineResult, type WriteRecord } from '../routines/result.ts';
 import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
 import type { EngineCore } from './engine.ts';
+import { checkRecipe } from './link-run.ts';
 
 function expandHome(path: string): string {
   if (path.startsWith('~/')) return join(homedir(), path.slice(2));
@@ -151,12 +152,17 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
   }
 
   const lastAction = core.store.lastAction()?.id ?? 0;
+  const finished = core.now();
   const writes = writesOf(core, firstAction);
+  let recipe: string | undefined;
   if (run.ok) {
     markVerified(hash, input.file);
     // A good browser run refreshes the jar the HTTP replay of this flow uses.
     const recipeFile = recipePathFor(input.file);
-    if (existsSync(recipeFile)) await core.exportCookieJar(recipeFileHosts(recipeFile));
+    if (existsSync(recipeFile)) {
+      await core.exportCookieJar(recipeFileHosts(recipeFile));
+      if (lastAction >= attemptFirst) recipe = await checkRecipe(core, input.file, text, flow, resolveRunValues(flow, input.params ?? {}).values, { first: attemptFirst, last: lastAction, finished });
+    }
   }
 
   const result: RoutineResult = {
@@ -168,6 +174,7 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
     verified: run.ok || isVerified(hash),
   };
   if (run.ok && tool.effect !== 'read' && writes.length === 0) result.wroteNothing = true;
+  if (recipe) result.recipe = recipe;
   if (run.outputs) result.outputs = run.outputs;
   const finalUrl = currentUrl(core);
   if (finalUrl) result.finalUrl = finalUrl;

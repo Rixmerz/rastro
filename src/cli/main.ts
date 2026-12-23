@@ -35,13 +35,14 @@ const MAX_INLINE_BYTES = 4096;
 /** What only `flow` and `routine` commands need. They bring the YAML and
  * schema libraries, half of the start-up time of a plain `click`. */
 async function loadRoutineModules() {
-  const [registry, emit, dispatcher, state] = await Promise.all([
+  const [registry, emit, dispatcher, state, format] = await Promise.all([
     import('../routines/registry.ts'),
     import('../link/emit.ts'),
     import('../routines/dispatch.ts'),
     import('../routines/state.ts'),
+    import('../flow/format.ts'),
   ]);
-  return { ...registry, ...emit, ...dispatcher, ...state };
+  return { ...registry, ...emit, ...dispatcher, ...state, ...format };
 }
 let routines: Awaited<ReturnType<typeof loadRoutineModules>>;
 
@@ -499,8 +500,9 @@ function emitFlow(args: string[], json: boolean): void {
   if (link.state === 'invalid') throw new RastroError(`the recipe cannot be read: ${link.error ?? ''}`, `fix ${link.file} or link again`);
   if (link.state === 'stale') throw new RastroError('the recipe is stale: the flow changed since it was linked', 'run flow link again, then emit');
   const recipe = link.recipe!;
+  const { params } = routines.parseFlow(readFileSync(flowFile, 'utf8'));
   const out = str(values.out) === undefined ? join(dirname(link.file), routines.clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
-  writeFileSync(out, routines.emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified }), { mode: 0o600 });
+  writeFileSync(out, routines.emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified, ...(params ? { params } : {}) }), { mode: 0o600 });
 
   const env = Object.values(routines.envVars(recipe));
   const paginated = recipe.requests.filter((r) => r.paginate).map((r) => r.id);
@@ -513,7 +515,7 @@ function emitFlow(args: string[], json: boolean): void {
   if (env.length > 0) lines.push(`from the environment (keyring params): ${env.join(', ')}`);
   if (paginated.length > 0) lines.push(`follows pages: ${paginated.join(', ')}`);
   lines.push('session: pass a Cookie header (--cookie / $COOKIE) or a Rastro cookies.json (--cookie-file / $RASTRO_COOKIES)');
-  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run: rastro routine run ${recipe.flow} --engine http`);
+  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run the routine in the browser with other values`);
   for (const w of recipe.warnings ?? []) lines.push(`link warning: ${w}`);
   console.log(lines.join('\n'));
 }
