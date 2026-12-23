@@ -511,7 +511,11 @@ export class EngineCore implements Engine {
     await this.attachPromises.get(page);
     let where = '';
     if (url !== undefined && /^https?:/.test(url)) {
+      this.adoptLate();
+      const since = this.now();
       const back = await page.goto(url, { ...this.limits(PAGE_READ_MS), waitUntil: 'domcontentloaded' }).then(() => true, () => false);
+      // This load is Rastro's own, not something the last action caused.
+      for (const r of this.store.requests({ since })) if (r.bucket === null) this.store.setRequestAttribution(r.id, null, 'unattributed');
       where = back ? ` · back at ${shortUrl(url)}, without what was typed on it` : ` · ${shortUrl(url)} did not load again`;
     }
     this.notices.push(`recovered: ${what}${where}`);
