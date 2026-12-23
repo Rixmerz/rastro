@@ -78,6 +78,27 @@ const PAGES: Record<string, PageOf> = {
       n.onchange = () => post('/w/name', { value: n.value }); n.onkeydown = (e) => { if (e.key === 'Enter') post('/w/enter', { value: n.value }); };
       s.onchange = () => post('/w/select', { value: s.value }); u.onchange = () => post('/w/file', { name: u.files[0].name });
     </script>`),
+  '/gadgets': () => html(`<h1>Gadgets</h1>
+    <button id="del">Delete</button><button id="ren">Rename</button><a href="/submit" target="_blank">Other tab</a>
+    <button id="menu">Menu</button><button id="busy">Load</button><a href="/report.csv" download>Report</a>
+    <label>Sizes <select multiple id="z"><option>small</option><option>medium</option><option>large</option></select></label>
+    <label>Files <input type="file" id="many" multiple></label><button id="pickfile">Attach</button><input type="file" id="hiddenfile" hidden>
+    <div draggable="true" id="card" title="Card" style="width: 80px">Card</div><div id="bin" title="Bin" style="width: 80px; height: 40px">Bin</div>
+    <p id="state"></p>
+    <div id="panel" style="height: 90px; overflow: auto"></div>
+    <script>
+      del.onclick = () => post('/g/delete', { yes: String(confirm('Sure?')) });
+      ren.onclick = () => post('/g/rename', { name: String(prompt('New name')) });
+      menu.oncontextmenu = (e) => { e.preventDefault(); post('/g/menu', { ctrl: String(e.ctrlKey) }); };
+      busy.onclick = () => { state.textContent = 'Working'; setTimeout(() => { state.textContent = ''; }, 700); };
+      z.onchange = () => post('/g/sizes', { all: [...z.selectedOptions].map((o) => o.value).join('+') });
+      many.onchange = () => post('/g/files', { all: [...many.files].map((f) => f.name).join('+') });
+      pickfile.onclick = () => hiddenfile.click(); hiddenfile.onchange = () => post('/g/attach', { name: hiddenfile.files[0].name });
+      card.ondragstart = (e) => e.dataTransfer.setData('text/plain', 'card'); bin.ondragover = (e) => e.preventDefault();
+      bin.ondrop = (e) => { e.preventDefault(); post('/g/drop', { what: e.dataTransfer.getData('text/plain') }); };
+      let n = 0; const more = () => { for (let i = 0; i < 20; i++) { const b = document.createElement('button'); const id = ++n; b.textContent = 'Line ' + id; b.style.display = 'block'; b.onclick = () => post('/g/line', { id: String(id) }); panel.append(b); } };
+      more(); panel.onscroll = () => { if (n < 60 && panel.scrollTop + panel.clientHeight > panel.scrollHeight - 5) more(); };
+    </script>`),
   '/items': () => html(`<h1>Items</h1><p id="out"></p><script>fetch('/api/items?op=list').then((r) => r.json()).then((d) => { out.textContent = d.items.length + ' items'; })</script>`),
 };
 
@@ -114,6 +135,7 @@ export async function startFlowsSite(): Promise<FlowsSite> {
       if (url.pathname === '/attach') return void res.writeHead(303, { location: '/home' }).end();
       return void res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
     }
+    if (url.pathname === '/report.csv') return void res.writeHead(200, { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename=report.csv' }).end('a,b');
     if (url.pathname === '/slow') return void setTimeout(() => res.end('ok'), Number(url.searchParams.get('ms')));
     if (url.pathname === '/api/items') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ items: [{ id: 1, name: 'one' }, { id: 2, name: 'two' }] }));
     const page = /^\/notes\/\d+$/.test(url.pathname) ? (): string => html('<h1>Note saved</h1>') : PAGES[url.pathname];

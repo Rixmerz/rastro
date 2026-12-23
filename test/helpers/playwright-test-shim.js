@@ -20,6 +20,7 @@ async function until(what, check) {
 export function expect(actual) {
   return {
     toBeVisible: () => until(`${actual} to be visible`, () => actual.isVisible()),
+    toBeHidden: () => until(`${actual} to be hidden`, async () => !(await actual.isVisible())),
     toHaveURL: (re) => until(`url ${re}, got ${actual.url()}`, () => re.test(actual.url())),
   };
 }

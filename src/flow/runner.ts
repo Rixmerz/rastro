@@ -8,10 +8,13 @@
 import type { Locator, Page } from 'playwright-core';
 import type { EffectSummary, RequestRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import type { CaptureSpec, Condition, Expect, Flow, FlowStep, ReadSpec, StepKind, Target } from './format.ts';
-import { matchesRequestPattern, parseRequestPattern, referencedParams, stepKind, substitute, visitStepTexts } from './format.ts';
+import type { CaptureSpec, Condition, DialogStep, Expect, Flow, FlowStep, Modifier, MouseButton, ReadSpec, StepKind, Target, WaitSpec } from './format.ts';
+import { INTO_VIEW, matchesRequestPattern, parseRequestPattern, referencedParams, stepKind, substitute, visitStepTexts } from './format.ts';
 import { plainWords } from './credentials.ts';
 import { toNavigableUrl } from '../core/target.ts';
+import type { ActKind } from '../core/act-kinds.ts';
+import { performAct } from '../engine/act.ts';
+import { pageShows } from '../engine/wait.ts';
 import { resolveBundle } from '../perception/locators.ts';
 import { readText } from '../perception/read.ts';
 import { project, selectJson } from './json-path.ts';
@@ -35,6 +38,8 @@ export interface FlowRunnerCore {
   readBody(hash: string): Buffer | null;
   open(params: Record<string, unknown>): Promise<RpcResult>;
   runAction(input: RunActionInput): Promise<RpcResult>;
+  /** `rastro wait`, for what only the engine sees. */
+  wait(params: Record<string, unknown>): Promise<RpcResult>;
   /** The upload sandbox, shared with `act` rather than reimplemented: one rule
    * in one place is how the symlink case stays covered in both. */
   assertUploadAllowed(filePath: string): void;
@@ -118,7 +123,7 @@ function targetLabel(target: Target): string {
 }
 
 /** Fields with a pass of their own: `value` and the URLs track secrets, a branch is substituted when it runs. */
-const OWN_PASS = new Set(['value', 'open', 'goto', 'then', 'else']);
+const OWN_PASS = new Set(['value', 'values', 'press', 'dialog', 'open', 'goto', 'then', 'else']);
 
 function substituteDeep(node: unknown, values: Record<string, string>): unknown {
   if (typeof node === 'string') return substitute(node, values);
@@ -150,8 +155,9 @@ function checkReferences(steps: FlowStep[], values: Record<string, string>, firs
 function checkUploads(core: FlowRunnerCore, steps: FlowStep[], values: Record<string, string>, first: number): { step: number; message: string } | undefined {
   const problem = (step: FlowStep): string | undefined => {
     const raw = step as unknown as Record<string, unknown>;
-    if (typeof raw['value'] === 'string' && 'upload' in raw) {
-      const file = substitute(raw['value'], values);
+    const files = 'upload' in raw ? ((raw['values'] as string[] | undefined) ?? [raw['value'] as string]) : [];
+    for (const given of files) {
+      const file = substitute(given, values);
       try {
         core.assertUploadAllowed(file);
       } catch (err) {
@@ -283,6 +289,8 @@ interface RunCtx {
   countRef: { count: number };
   outputs: Record<string, unknown>;
   onStep?: RunFlowOpts['onStep'];
+  /** Tabs that were open before the run, but for the one it starts in. */
+  foreignTabs: Set<string>;
   /** Session time the run started: a capture only looks at what came after. */
   startedAt: number;
 }
@@ -357,13 +365,18 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
   try {
     let result: RpcResult;
     const before = core.now();
+    const { dialog } = raw as { dialog?: DialogStep };
+    const answer: RunActionInput['dialog'] = dialog === undefined ? undefined
+      : typeof dialog === 'string' ? { action: dialog }
+      : { action: 'accept', text: resolveValue(dialog.accept, flow, paramValues, core.secrets).value };
+    const act = (input: RunActionInput): Promise<RpcResult> => core.runAction(answer ? { ...input, dialog: answer } : input);
 
     switch (kind) {
       case 'open':
       case 'goto': {
         const { value, secret } = resolveValue(raw[kind] as string, flow, paramValues, core.secrets);
         const url = toNavigableUrl(value);
-        result = await core.runAction({
+        result = await act({
           kind,
           source: 'flow',
           value: url,
@@ -375,7 +388,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
         break;
       }
       case 'back':
-        result = await core.runAction({
+        result = await act({
           kind: 'back',
           source: 'flow',
           perform: async (page) => {
@@ -384,7 +397,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
         });
         break;
       case 'forward':
-        result = await core.runAction({
+        result = await act({
           kind: 'forward',
           source: 'flow',
           perform: async (page) => {
@@ -393,7 +406,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
         });
         break;
       case 'reload':
-        result = await core.runAction({
+        result = await act({
           kind: 'reload',
           source: 'flow',
           perform: async (page) => {
@@ -405,88 +418,16 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
       case 'dblclick':
       case 'hover':
       case 'check':
-      case 'uncheck': {
-        const target = raw[kind] as Target;
-        result = await core.runAction({
-          kind,
-          source: 'flow',
-          target,
-          targetName: targetLabel(target),
-          perform: async (page) => {
-            const locator = await resolve(core, page, target);
-            const timeout = core.timeoutMs;
-            if (kind === 'click') await locator.click({ timeout });
-            else if (kind === 'dblclick') await locator.dblclick({ timeout });
-            else if (kind === 'hover') await locator.hover({ timeout });
-            else await setChecked(locator, kind === 'check', timeout);
-          },
-        });
-        break;
-      }
-      case 'upload': {
-        const target = raw['upload'] as Target;
-        const { value } = resolveValue(raw['value'] as string, flow, paramValues, core.secrets);
-        core.assertUploadAllowed(value);
-        result = await core.runAction({
-          kind: 'upload',
-          source: 'flow',
-          target,
-          targetName: targetLabel(target),
-          value,
-          perform: async (page) => {
-            const locator = await resolve(core, page, target);
-            await locator.setInputFiles(value, { timeout: core.timeoutMs });
-          },
-        });
-        break;
-      }
+      case 'uncheck':
       case 'fill':
       case 'type':
-      case 'select': {
-        const target = raw[kind] as Target;
-        const { value, secret } = resolveValue(raw['value'] as string, flow, paramValues, core.secrets);
-        result = await core.runAction({
-          kind,
-          source: 'flow',
-          target,
-          targetName: targetLabel(target),
-          value,
-          secret,
-          perform: async (page) => {
-            const locator = await resolve(core, page, target);
-            const timeout = core.timeoutMs;
-            if (kind === 'fill' && !(await locator.evaluate((el) => el instanceof HTMLSelectElement))) await locator.fill(value, { timeout });
-            else if (kind === 'type') await locator.pressSequentially(value, { timeout });
-            else {
-              await (raw['by'] === 'value' ? locator.selectOption({ value }, { timeout }) : chooseOption(locator, value, timeout));
-            }
-          },
-        });
+      case 'select':
+      case 'upload':
+      case 'press':
+      case 'scroll':
+      case 'drag':
+        result = await act(actInput(ctx, raw, kind));
         break;
-      }
-      case 'press': {
-        const key = raw['press'] as string;
-        const target = raw['target'] as Target | undefined;
-        const input: RunActionInput = {
-          kind: 'press',
-          source: 'flow',
-          value: key,
-          perform: async (page) => {
-            if (target) {
-              const locator = await resolve(core, page, target);
-              await locator.press(key, { timeout: core.timeoutMs });
-            } else {
-              await page.keyboard.press(key);
-            }
-          },
-        };
-        if (target) {
-          input.target = target;
-          input.targetName = targetLabel(target);
-        }
-        result = await core.runAction(input);
-        break;
-      }
       default:
         return { ok: true };
     }
@@ -521,30 +462,102 @@ function typesCode(steps: FlowStep[]): boolean {
   });
 }
 
-/** A styled checkbox hides the real one, and what a person presses is its label. */
-async function setChecked(locator: Locator, checked: boolean, timeout: number): Promise<void> {
-  const hidden = !(await locator.isVisible());
-  const label = hidden ? await locator.evaluateHandle((el) => Array.from((el as HTMLInputElement).labels ?? []).find((l) => l.getClientRects().length > 0) ?? null) : undefined;
-  const pressable = label?.asElement();
-  if (!pressable) return locator.setChecked(checked, { timeout });
-  if ((await locator.isChecked()) !== checked) await pressable.click({ timeout });
+/** The action of a step that touches the page: it is performed by what `rastro act` uses. */
+function actInput(ctx: RunCtx, raw: Record<string, unknown>, kind: ActKind & StepKind): RunActionInput {
+  const { core, flow, paramValues } = ctx;
+  const target = (kind === 'press' || kind === 'scroll' ? raw['target'] : raw[kind]) as Target | undefined;
+  const to = raw['to'] as Target | undefined;
+  const { value: single, values: list, button, modifiers, until } = raw as { value?: string; values?: string[]; button?: MouseButton; modifiers?: Modifier[]; until?: string };
+  const given =
+    kind === 'press' ? [raw['press'] as string]
+    : kind === 'scroll' ? (raw['scroll'] === INTO_VIEW ? [] : [raw['scroll'] as string])
+    : (list ?? (single === undefined ? [] : [single]));
+  const resolved = given.map((v) => resolveValue(v, flow, paramValues, core.secrets));
+  const values = resolved.map((v) => v.value);
+  const secret = resolved.some((v) => v.secret);
+  if (kind === 'upload') for (const file of values) core.assertUploadAllowed(file);
+  const several = values.length > 1;
+
+  return {
+    kind,
+    source: 'flow',
+    ...(target ? { target, targetName: targetLabel(target) } : {}),
+    ...(values.length === 1 ? { value: values[0]! } : {}),
+    secret,
+    record: {
+      ...(several ? { values: secret ? values.map(() => '•••') : values } : {}),
+      ...(button ? { button } : {}),
+      ...(modifiers ? { modifiers } : {}),
+      ...(until === undefined ? {} : { until }),
+    },
+    perform: async (page, action) => {
+      const locator = target ? await resolve(core, page, target) : undefined;
+      if (raw['by'] === 'value') {
+        await locator!.selectOption(values.map((value) => ({ value })), { timeout: core.timeoutMs });
+        return;
+      }
+      // A flow written by hand, or imported, may not know that a field is a dropdown.
+      const dropdown = kind === 'fill' && (await locator!.evaluate((el) => el instanceof HTMLSelectElement));
+      const done = await performAct({
+        page,
+        locator,
+        params: {
+          kind: dropdown ? 'select' : kind,
+          ...(target ? { ref: quote(targetLabel(target), 60) } : {}),
+          ...(several ? { values } : values.length === 1 ? { value: values[0]! } : {}),
+          button, modifiers, until,
+          ...(to ? { to: DROP_REF } : {}),
+        },
+        resolve: () => resolve(core, page, to!),
+        assertUploadAllowed: (path) => {
+          core.assertUploadAllowed(path);
+        },
+        secret,
+        timeout: core.timeoutMs,
+      });
+      if (done.note !== undefined) action.note = done.note;
+      if (done.after) action.after = done.after;
+      if (done.to) action.to = done.to;
+    },
+  };
 }
 
-/** A recording keeps the option's text, which can also be another option's value: the text wins. */
-async function chooseOption(locator: Locator, value: string, timeout: number): Promise<void> {
-  const options = await locator.evaluate((el) => (el instanceof HTMLSelectElement ? Array.from(el.options, (o) => ({ value: o.value, text: o.text.trim() })) : null), undefined, { timeout });
-  if (options && !options.some((o) => o.text === value.trim() || o.value === value)) {
-    throw new RastroError(`no option ${quote(value)} · there is ${options.slice(0, 8).map((o) => quote(o.text, 40)).join(', ')}`);
+/** `performAct` takes the end of a drag as a ref: this one stands for the step's `to`. */
+const DROP_REF = 'e0';
+
+/** Goes on in another tab of the run: the newest one at the address, once it is there. */
+async function runTab(ctx: RunCtx, step: FlowStep, label: string): Promise<StepOutcome> {
+  const { url } = (step as unknown as { tab: { url: string } }).tab;
+  const { core } = ctx;
+  requirePage(core);
+  const at = (address: string): boolean => URL.canParse(address) && matchesUrlPattern(new URL(address).pathname, url);
+  for (const deadline = Date.now() + core.timeoutMs; ; await new Promise((r) => setTimeout(r, 100))) {
+    // A tab that was open before is somebody's: the run has no business in it.
+    const mine = core.session!.allTabs().filter((t) => !ctx.foreignTabs.has(t.id));
+    const tab = mine.findLast((t) => at(t.page.url()));
+    if (tab) {
+      core.session!.activeTabId = tab.id;
+      ctx.lines.push(`[${label}] tab ${tab.id} at ${url}`);
+      return { ok: true };
+    }
+    if (Date.now() >= deadline || core.stopReason !== undefined) return { ok: false, message: `no tab at ${url} · open: ${mine.map((t) => quote(t.page.url(), 80)).join(', ')}` };
   }
-  await locator.selectOption(options?.some((o) => o.text === value.trim()) ? { label: value.trim() } : value, { timeout });
 }
 
 async function runWait(ctx: RunCtx, step: FlowStep, label: string): Promise<StepOutcome> {
-  const wait = (step as unknown as Record<string, unknown>)['wait'] as { text?: string; url?: string; ms?: number };
+  const wait = (step as unknown as Record<string, unknown>)['wait'] as WaitSpec;
   try {
     if (wait.text !== undefined) {
       await waitForText(requirePage(ctx.core), wait.text, ctx.core.timeoutMs);
     }
+    if (wait.gone !== undefined) {
+      const deadline = Date.now() + ctx.core.timeoutMs;
+      while (await pageShows(requirePage(ctx.core), wait.gone)) {
+        if (Date.now() >= deadline) throw new Error(`text ${quote(wait.gone)} is still on the page`);
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    }
+    if (wait.download) await ctx.core.wait({ download: true, timeoutMs: ctx.core.timeoutMs });
     if (wait.url !== undefined) {
       await waitForUrlPattern(requirePage(ctx.core), wait.url, ctx.core.timeoutMs);
     }
@@ -559,11 +572,9 @@ async function runWait(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
 }
 
 async function waitForText(page: Page, text: string, timeout: number): Promise<void> {
-  try {
-    // The first match can be a hidden copy (a closed menu, a template).
-    await page.getByText(text).filter({ visible: true }).first().waitFor({ state: 'visible', timeout });
-  } catch {
-    throw new Error(`text ${quote(text)} is not on the page`);
+  for (const deadline = Date.now() + timeout; ; await new Promise((r) => setTimeout(r, 60))) {
+    if (await pageShows(page, text)) return;
+    if (Date.now() >= deadline) throw new Error(`text ${quote(text)} is not on the page`);
   }
 }
 
@@ -627,6 +638,7 @@ async function runSteps(ctx: RunCtx, steps: FlowStep[], labelPrefix: string | un
 
     let outcome =
       kind === 'wait' ? await runWait(ctx, step, label)
+      : kind === 'tab' ? await runTab(ctx, step, label)
       : kind === 'assert' ? await runAssert(ctx, step, label)
       : kind === 'read' ? await runRead(ctx, step, label)
       : kind === 'capture' ? await runCapture(ctx, step, label)
@@ -692,6 +704,7 @@ export async function runFlow(
     countRef: { count: 0 },
     outputs: {},
     startedAt: core.now(),
+    foreignTabs: new Set(core.session?.allTabs().map((t) => t.id).filter((id) => id !== core.session!.activeTabId)),
     ...(opts.onStep ? { onStep: opts.onStep } : {}),
   };
 

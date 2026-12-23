@@ -66,11 +66,25 @@ const ROWS: Record<StepKind, Row> = {
   select: { steps: '- select: { label: Colour }\n  value: blue', sends: ['/w/select blue'] },
   upload: { steps: '- upload: { label: File }\n  value: "{{file}}"', sends: ['/w/file a.txt'] },
   press: { steps: '- fill: { label: Name }\n  value: x\n- press: Enter', sends: ['/w/enter x', '/w/name x'] },
-  wait: { page: '/items', steps: '- wait: { text: 2 items }\n- wait: { url: /item* }\n- wait: { ms: 10 }' },
+  drag: { page: '/gadgets', steps: '- drag: { text: Card }\n  to: { text: Bin }', sends: ['/g/drop card'] },
+  scroll: { page: '/gadgets', steps: '- scroll: down\n  target: { text: Line 1 }\n  until: Line 45\n- scroll: 0%\n  target: { text: Line 1 }\n- scroll: into view\n  target: { text: Line 30 }\n- click: { text: Line 45 }', sends: ['/g/line 45'] },
+  tab: { page: '/gadgets', steps: '- click: { role: link, name: Other tab }\n- tab: { url: /submit }\n- click: { role: button, name: Publish }\n- tab: { url: /gadgets }\n- assert: { text: Gadgets }', sends: ['/submit '] },
+  wait: { page: '/gadgets', steps: '- click: { role: button, name: Load }\n- wait: { gone: Working }\n- click: { role: link, name: Report }\n- wait: { download: true }\n- wait: { text: Gadgets }\n- wait: { url: /gad* }\n- wait: { ms: 10 }' },
   assert: { steps: '- click: { role: button, name: Press }\n- assert: { text: Widgets, url: /widgets, request: POST /w/click 200 }', sends: ['/w/click'] },
   if: { steps: '- if: { text: Widgets, url: "/wid*" }\n  then:\n    - click: { role: button, name: Press }\n  else:\n    - goto: "{{site}}/home"', sends: ['/w/click'] },
   read: { page: '/home', steps: '- read: { target: { role: heading, name: Welcome } }\n  as: title', outputs: { title: 'Welcome' } },
   capture: { page: '/items', steps: '- capture: { request: "GET /api/items?op=* 200", json: "items", fields: { n: name } }\n  as: names', outputs: { names: [{ n: 'one' }, { n: 'two' }] } },
+};
+
+// Fields a step can also carry, each where leaving it out sends something else.
+const FIELDS: Record<string, Row> = {
+  'dialog accept': { page: '/gadgets', steps: '- click: { role: button, name: Delete }\n  dialog: accept', sends: ['/g/delete true'] },
+  'dialog dismiss, also when nothing is said': { page: '/gadgets', steps: '- click: { role: button, name: Delete }\n  dialog: dismiss\n- click: { role: button, name: Delete }', sends: ['/g/delete false', '/g/delete false'] },
+  'dialog with a text': { page: '/gadgets', steps: '- click: { role: button, name: Rename }\n  dialog: { accept: "{{who}}" }', sends: ['/g/rename Ann'] },
+  'button and modifiers': { page: '/gadgets', steps: '- click: { role: button, name: Menu }\n  button: right\n  modifiers: [Control]', sends: ['/g/menu true'] },
+  'several options': { page: '/gadgets', steps: '- select: { label: Sizes }\n  values: [small, large]', sends: ['/g/sizes small+large'] },
+  'several files': { page: '/gadgets', steps: '- upload: { label: Files }\n  values: ["{{file}}", "{{file}}"]', sends: ['/g/files a.txt+a.txt'] },
+  'a button that opens the file chooser': { page: '/gadgets', steps: '- upload: { role: button, name: Attach }\n  value: "{{file}}"', sends: ['/g/attach a.txt'] },
 };
 
 const params = (): Record<string, string> => ({ site: site.origin, who: 'Ann', file: join(home, 'files', 'a.txt') });
@@ -92,7 +106,7 @@ test('every kind of step has a row', () => {
   for (const [kind, row] of Object.entries(ROWS)) expect(row.steps, `the row of ${kind} does not use it`).toMatch(new RegExp(`^\\s*- ${kind}: `, 'm'));
 });
 
-describe.each(Object.entries(ROWS))('%s', (_kind, row) => {
+describe.each(Object.entries({ ...ROWS, ...FIELDS }))('%s', (_kind, row) => {
   test('flow run', async () => {
     const run = await runText(flowText(row));
     expect(run.ok, run.text).toBe(true);
@@ -130,6 +144,9 @@ const FALSE_ONES: [string, string, string][] = [
   ['assert url', '- assert: { text: Widgets, url: /other }', 'expected url /other, got /widgets'],
   ['assert request', '- click: { role: button, name: Press }\n- assert: { text: Widgets, url: /widgets, request: POST /w/other 200 }', 'expected POST /w/other 200, got no matching request'],
   ['wait text', '- wait: { text: Nowhere }', 'text «Nowhere» is not on the page'],
+  ['wait gone', '- wait: { gone: Widgets }', 'text «Widgets» is still on the page'],
+  ['wait download', '- wait: { download: true }', 'no download started'],
+  ['tab', '- tab: { url: /other }', 'no tab at /other'],
   ['wait url', '- wait: { url: /other }', 'timed out waiting for url /other'],
   ['expect url', '- click: { role: button, name: Press }\n  expect: { url: /other }', 'expected url /other, got /widgets'],
   ['expect requests', '- click: { role: button, name: Press }\n  expect: { requests: ["POST /w/click 5xx"] }', 'expected POST /w/click 5xx, got 200'],
@@ -196,4 +213,32 @@ steps:
     expect(missing.ok).toBe(false);
     expect(missing.output).toContain('set the environment variable FLOW_PATH');
   });
+});
+
+test('what an agent did with these actions is saved and does the same again', async () => {
+  await engine.open({ url: `${site.origin}/gadgets` });
+  const from = ((await engine.act({ kind: 'drag', text: 'Card', to: 'Bin' })).data as { action: number }).action;
+  await engine.act({ kind: 'click', text: 'Rename', dialog: 'accept', dialogText: 'Zoe' });
+  await engine.act({ kind: 'click', text: 'Menu', button: 'right', modifiers: ['Control'] });
+  await engine.act({ kind: 'select', text: 'Sizes', values: ['small', 'large'] });
+  await engine.act({ kind: 'upload', text: 'Files', values: [params()['file']!, params()['file']!] });
+  await engine.act({ kind: 'scroll', text: 'Line 1', until: 'Line 45' });
+  await engine.act({ kind: 'click', text: 'Line 45' });
+  await engine.act({ kind: 'click', text: 'Other tab' });
+  const { tabs } = (await engine.tabs({})).data as { tabs: { id: string; url: string }[] };
+  const other = tabs.find((t) => t.url.endsWith('/submit'))!.id;
+  await engine.tabs({ select: other });
+  const { action: to } = (await engine.act({ kind: 'click', text: 'Publish' })).data as { action: number };
+  const sent = said(site.writes());
+  expect(sent).toEqual(['/g/drop card', '/g/rename Zoe', '/g/menu true', '/g/sizes small+large', '/g/files a.txt+a.txt', '/g/line 45', '/submit ']);
+  await engine.tabs({ close: other });
+  await engine.open({ url: `${site.origin}/gadgets` });
+  site.clear();
+
+  const saved = await engine.flowSave({ name: 'gadgets', from, to });
+  const text = readFileSync((saved.data as { file: string }).file, 'utf8');
+  const run = await engine.flowRun({ file: (saved.data as { file: string }).file, params: { file: params()['file']!, file2: params()['file']! } });
+  expect((run.data as { ok: boolean }).ok, `${run.text}\n${text}`).toBe(true);
+  expect(said(site.writes())).toEqual(sent);
+  expect(text).not.toContain(home);
 });

@@ -1,8 +1,8 @@
 // Turns a Flow into a @playwright/test spec file. Pure string generation:
 // no filesystem access, no Playwright import.
 
-import type { CaptureSpec, Condition, Expect, Flow, FlowStep, ReadSpec, Target } from './format.ts';
-import { parseRequestPattern, stepKind, type StepKind } from './format.ts';
+import type { CaptureSpec, Condition, DialogStep, Expect, Flow, FlowStep, ReadSpec, Target, WaitSpec } from './format.ts';
+import { INTO_VIEW, parseRequestPattern, stepKind, type StepKind } from './format.ts';
 import { paramsOfFlow } from '../routines/params.ts';
 import { frameAddress } from '../perception/describe-element.ts';
 
@@ -65,9 +65,53 @@ async function onRow(found: Locator, row: string): Promise<Locator> {
   }
 }`,
   choose: `/** An option goes by its text, and by its value when no text matches. */
-async function choose(select: Locator, option: string): Promise<void> {
+async function choose(select: Locator, ...options: string[]): Promise<void> {
   const texts = await select.evaluate((el) => Array.from((el as HTMLSelectElement).options, (o) => o.text.trim()));
-  await select.selectOption(texts.includes(option.trim()) ? { label: option.trim() } : option);
+  await select.selectOption(options.map((o) => (texts.includes(o.trim()) ? { label: o.trim() } : { value: o })));
+}`,
+  attach: `/** A file field takes the files; anything else opens a file chooser when pressed. */
+async function attach(page: Page, field: Locator, ...files: string[]): Promise<void> {
+  if (await field.evaluate((el) => el instanceof HTMLInputElement && el.type === 'file')) return field.setInputFiles(files);
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), field.click()]);
+  await chooser.setFiles(files);
+}`,
+  answering: `/** Answers the questions (confirm, prompt, leave page) that \`act\` opens. */
+async function answering<T>(page: Page, answer: boolean | string, act: () => Promise<T>): Promise<T> {
+  const reply = (d: Dialog): Promise<void> => (answer === false ? d.dismiss() : d.accept(answer === true ? undefined : answer));
+  page.on('dialog', reply);
+  try {
+    return await act();
+  } finally {
+    page.off('dialog', reply);
+  }
+}`,
+  tabAt: `/** The newest tab at an address, once it is open. */
+async function tabAt(page: Page, address: RegExp): Promise<Page> {
+  const at = (p: Page): boolean => address.test(p.url());
+  await expect.poll(() => page.context().pages().some(at)).toBe(true);
+  return page.context().pages().findLast(at)!;
+}`,
+  scroll: `/** Moves the page, or the panel \`from\` is in: one screen, to an end or to a percentage; again and again if there is a text to find. */
+async function scroll(page: Page, from: Locator, to: string, until?: string): Promise<void> {
+  const move = (): Promise<void> => from.evaluate((el, to) => {
+    const across = to === 'left' || to === 'right';
+    const root = document.scrollingElement ?? document.documentElement;
+    const room = (n: Element): number => (across ? n.scrollWidth - n.clientWidth : n.scrollHeight - n.clientHeight);
+    const scrolls = (n: Element): boolean => room(n) > 1 && (n === root || /auto|scroll|overlay/.test(across ? getComputedStyle(n).overflowX : getComputedStyle(n).overflowY));
+    let box: Element | null = el;
+    while (box && (box === root || box === document.body || !scrolls(box))) box = box.parentElement;
+    const inside = Array.from(el.querySelectorAll('*')).filter(scrolls).sort((a, b) => b.clientHeight * b.clientWidth - a.clientHeight * a.clientWidth)[0];
+    box ??= (el === document.body && scrolls(root) ? root : inside) ?? root;
+    const at = across ? box.scrollLeft : box.scrollTop;
+    const screen = 0.9 * (across ? box.clientWidth : box.clientHeight);
+    const next = to.endsWith('%') ? (room(box) * parseFloat(to)) / 100 : to === 'top' ? 0 : to === 'bottom' ? room(box) : to === 'up' || to === 'left' ? at - screen : at + screen;
+    box.scrollTo({ [across ? 'left' : 'top']: next, behavior: 'instant' });
+  }, to);
+  if (until === undefined) return move();
+  for (const end = Date.now() + 40_000; !(await page.getByText(until).filter({ visible: true }).first().isVisible()); await new Promise((r) => setTimeout(r, 100))) {
+    if (Date.now() > end) throw new Error(\`scrolled without finding \${until}\`);
+    await move();
+  }
 }`,
   tick: `/** A styled checkbox hides the real one: then its label is what gets pressed. */
 async function tick(box: Locator, on: boolean): Promise<void> {
@@ -97,9 +141,12 @@ class Emitter {
   private responses = 0;
   /** Some step looks back at the responses: each action marks where its own begin. */
   readonly keepsResponses: boolean;
+  /** Some step waits for a download, counted the same way. */
+  readonly keepsDownloads: boolean;
 
-  constructor(keepsResponses: boolean) {
+  constructor(keepsResponses: boolean, keepsDownloads = false) {
     this.keepsResponses = keepsResponses;
+    this.keepsDownloads = keepsDownloads;
   }
 
   use(helper: Helper): Helper {
@@ -187,6 +234,7 @@ function emitActionLines(indent: string, actionExpr: string, expect: Expect | un
   const requests = expect?.requests ?? [];
 
   if (out.keepsResponses) lines.push(`${indent}mark = responses.length;`);
+  if (out.keepsDownloads) lines.push(`${indent}downloaded = downloads.length;`);
   if (requests.length > 0) {
     lines.push(`${indent}const [${requests.map(() => out.nextResponse()).join(', ')}] = await Promise.all([`);
     for (const pattern of requests) lines.push(`${indent}  page.waitForResponse((r) => ${responseTest(pattern, out)}),`);
@@ -200,12 +248,20 @@ function emitActionLines(indent: string, actionExpr: string, expect: Expect | un
   return lines;
 }
 
+/** Playwright dismisses what nobody answers, as a flow does. */
+function answered(expr: string, dialog: DialogStep | undefined, out: Emitter): string {
+  if (dialog === undefined || dialog === 'dismiss') return expr;
+  return `${out.use('answering')}(page, ${dialog === 'accept' ? 'true' : valueExprFor(dialog.accept)}, async () => ${expr})`;
+}
+
 /** A page often keeps a hidden copy of a text (a closed menu, a template): only what can be seen counts. */
 const visibleText = (text: string): string => `page.getByText(${valueExprFor(text)}).filter({ visible: true }).first()`;
 
-function emitWait(indent: string, wait: { text?: string; url?: string; ms?: number }, out: Emitter): string[] {
+function emitWait(indent: string, wait: WaitSpec, out: Emitter): string[] {
   const lines: string[] = [];
   if (wait.text !== undefined) lines.push(`${indent}await expect(${visibleText(wait.text)}).toBeVisible();`);
+  if (wait.gone !== undefined) lines.push(`${indent}await expect(${visibleText(wait.gone)}).toBeHidden();`);
+  if (wait.download) lines.push(`${indent}await expect.poll(() => downloads.length > downloaded).toBe(true);`, `${indent}await downloads.at(-1)!.path();`);
   if (wait.url !== undefined) lines.push(`${indent}await page.waitForURL(${urlRegExp(wait.url, out)});`);
   if (wait.ms !== undefined) lines.push(`${indent}await page.waitForTimeout(${wait.ms});`);
   return lines;
@@ -266,9 +322,10 @@ function emitCapture(indent: string, name: string, spec: CaptureSpec, out: Emitt
 function emitStep(step: FlowStep, indent: string, out: Emitter): string[] {
   const kind = stepKind(step);
   const raw = step as unknown as Record<string, unknown>;
-  const action = (expr: string): string[] => emitActionLines(indent, expr, raw['expect'] as Expect | undefined, out);
+  const action = (expr: string): string[] => emitActionLines(indent, answered(expr, raw['dialog'] as DialogStep | undefined, out), raw['expect'] as Expect | undefined, out);
   const on = (): string => bundleToLocator(kind === 'select' ? { ...(raw[kind] as Target), tag: 'select' } : (raw[kind] as Target), out);
   const value = (): string => valueExprFor(raw['value'] as string);
+  const values = (): string[] => ((raw['values'] as string[] | undefined) ?? [raw['value'] as string]).map(valueExprFor);
 
   switch (kind) {
     case 'open':
@@ -281,9 +338,22 @@ function emitStep(step: FlowStep, indent: string, out: Emitter): string[] {
     case 'reload':
       return action('page.reload()');
     case 'click':
-    case 'dblclick':
+    case 'dblclick': {
+      const { button, modifiers } = raw as { button?: string; modifiers?: string[] };
+      return action(`${on()}.${kind}(${button || modifiers ? JSON.stringify({ button, modifiers }) : ''})`);
+    }
     case 'hover':
-      return action(`${on()}.${kind}()`);
+      return action(`${on()}.hover()`);
+    case 'drag':
+      return action(`${on()}.dragTo(${bundleToLocator(raw['to'] as Target, out)})`);
+    case 'scroll': {
+      const { scroll, target, until } = raw as { scroll: string; target?: Target; until?: string };
+      const from = target ? bundleToLocator(target, out) : `page.locator('body')`;
+      if (scroll === INTO_VIEW) return action(`${from}.scrollIntoViewIfNeeded()`);
+      return action(`${out.use('scroll')}(page, ${from}, ${JSON.stringify(scroll)}${until === undefined ? '' : `, ${valueExprFor(until)}`})`);
+    }
+    case 'tab':
+      return [`${indent}page = await ${out.use('tabAt')}(page, ${urlRegExp((raw['tab'] as { url: string }).url, out)});`];
     case 'check':
     case 'uncheck':
       return action(`${out.use('tick')}(${on()}, ${kind === 'check'})`);
@@ -292,16 +362,16 @@ function emitStep(step: FlowStep, indent: string, out: Emitter): string[] {
     case 'type':
       return action(`${on()}.pressSequentially(${value()})`);
     case 'upload':
-      return action(`${on()}.setInputFiles(${value()})`);
+      return action(`${out.use('attach')}(page, ${on()}, ${values().join(', ')})`);
     case 'select':
-      return action(raw['by'] === 'value' ? `${on()}.selectOption({ value: ${value()} })` : `${out.use('choose')}(${on()}, ${value()})`);
+      return action(raw['by'] === 'value' ? `${on()}.selectOption([${values().map((v) => `{ value: ${v} }`).join(', ')}])` : `${out.use('choose')}(${on()}, ${values().join(', ')})`);
     case 'press': {
       const key = valueExprFor(raw['press'] as string);
       const target = raw['target'] as Target | undefined;
       return action(target ? `${bundleToLocator(target, out)}.press(${key})` : `page.keyboard.press(${key})`);
     }
     case 'wait':
-      return emitWait(indent, raw['wait'] as { text?: string; url?: string; ms?: number }, out);
+      return emitWait(indent, raw['wait'] as WaitSpec, out);
     case 'assert':
       return emitAssert(indent, raw['assert'] as Condition, out);
     case 'if':
@@ -356,11 +426,14 @@ export function flowToPlaywright(flow: Flow): string {
     const raw = step as unknown as { assert?: Condition; if?: Condition; capture?: CaptureSpec };
     return raw.capture !== undefined || (raw.assert ?? raw.if)?.request !== undefined;
   });
-  const out = new Emitter(looksBack);
+  const downloads = [...allSteps(flow.steps)].some((step) => (step as { wait?: WaitSpec }).wait?.download === true);
+  const out = new Emitter(looksBack, downloads);
   const steps = emitSteps(flow.steps, '  ', out);
   const helpers = [...out.helpers].map((h) => HELPERS[h]);
 
-  const types = ['Frame', 'Locator', 'Page', 'Response'].filter((t) => helpers.some((h) => new RegExp(`: (?:Promise<)?${t}\\b`).test(h)) || (t === 'Response' && looksBack));
+  const types = ['Dialog', 'Download', 'Frame', 'Locator', 'Page', 'Response'].filter(
+    (t) => helpers.some((h) => new RegExp(`: (?:Promise<)?${t}\\b`).test(h)) || (t === 'Response' && looksBack) || (downloads && (t === 'Download' || t === 'Page')),
+  );
   const lines: string[] = [`import { test, expect } from '@playwright/test';`];
   if (types.length > 0) lines.push(`import type { ${types.join(', ')} } from '@playwright/test';`);
   lines.push('');
@@ -379,6 +452,9 @@ export function flowToPlaywright(flow: Flow): string {
   }
   if (looksBack) {
     lines.push('  const responses: Response[] = [];', '  let mark = 0;', "  page.context().on('response', (r) => responses.push(r));");
+  }
+  if (downloads) {
+    lines.push('  const downloads: Download[] = [];', '  let downloaded = 0;', "  const watch = (p: Page): unknown => p.on('download', (d) => downloads.push(d));", '  watch(page);', "  page.context().on('page', watch);");
   }
   lines.push(...steps, '});', '');
 
