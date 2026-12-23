@@ -114,6 +114,13 @@ export function parseRules(entries: readonly string[], flag: string): Rule[] {
   });
 }
 
+/** The sites a stored secret belongs to: a login page is a site, not a method or a path. */
+export function parseSecretHosts(entries: readonly string[], flag: string): void {
+  for (const [i, rule] of parseRules(entries, flag).entries()) {
+    if (rule.method !== undefined || rule.path !== undefined) throw new RastroError(`${flag}: «${entries[i]!.replace(/[«»]/g, '')}» names a method or a path; a secret is tied to a site`, 'examples: shop.test · login.shop.test · localhost:3000');
+  }
+}
+
 /** Rules already checked when they were set; what does not parse matches nothing. */
 function usable(entries: readonly string[]): Rule[] {
   return entries.map(readRule).filter((r): r is Rule => !('problem' in r));

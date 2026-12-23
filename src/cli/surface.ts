@@ -4,6 +4,7 @@
 import { parseArgs } from 'node:util';
 import type { ParseArgsConfig } from 'node:util';
 import { STEP_METHODS, type ActKind } from '../core/act-kinds.ts';
+import { readPiped } from './prompt.ts';
 import { resolvePath, splitList, toNumber, USAGE, UsageError, type Dispatch } from './args.ts';
 
 type Values = Record<string, string | boolean | (string | boolean)[] | undefined>;
@@ -56,6 +57,28 @@ const TARGET = { text: { type: 'string' } } as const;
 const DIALOG = { dialog: { type: 'string' }, 'dialog-text': { type: 'string' } } as const;
 const MOUSE = { button: { type: 'string' }, modifiers: { type: 'string' } } as const;
 
+const SECRET = { secret: { type: 'boolean' }, from: { type: 'string' }, stdin: { type: 'boolean' } } as const;
+
+/** What to type: the argument, or a secret that never was one. */
+function typedOf(command: 'fill' | 'type', values: Values, rest: string[], missing: string): Record<string, unknown> {
+  const from = str(values.from);
+  const stdin = bool(values.stdin) === true;
+  if (from === undefined && !stdin) {
+    if (rest.length === 0) fail(missing, command);
+    if (rest.length > 1) fail(`${command} takes one ${command === 'fill' ? 'value' : 'text'} (got ${String(rest.length)}): quote it`, command);
+    if (values.secret === true) warnTyped(rest);
+    return { value: rest[0], secret: bool(values.secret) };
+  }
+  if (from !== undefined && stdin) fail(`${command} takes --from or --stdin, not both`, command);
+  if (rest.length > 0) fail(`${command} takes a value, --from or --stdin: only one of them`, command);
+  return from !== undefined ? { from } : { value: readPiped(), secret: true };
+}
+
+const warnTyped = (typed: string[]): void => {
+  if (typed.every((value) => value.startsWith('secret:'))) return;
+  console.error('warning: a value on the command line stays in the shell history, and other programs can read it: use --stdin, or --from secret:<name>');
+};
+
 const dialogOf = (values: Values): Record<string, unknown> => ({ dialog: str(values.dialog), dialogText: str(values['dialog-text']) });
 
 /** The ref, unless `--text` names the target; and what is left. */
@@ -74,7 +97,7 @@ type SimpleKind = Exclude<ActKind, 'fill' | 'press' | 'scroll' | 'drag'>;
 
 export function dispatchAct(kind: SimpleKind, argv: string[]): Dispatch {
   const mouse = kind === 'click' || kind === 'dblclick';
-  const { values, positionals } = sub(argv, { ...TARGET, ...DIALOG, ...(mouse ? MOUSE : {}), ...(kind === 'type' ? { secret: { type: 'boolean' } } : {}) });
+  const { values, positionals } = sub(argv, { ...TARGET, ...DIALOG, ...(mouse ? MOUSE : {}), ...(kind === 'type' ? SECRET : {}) });
   const { target, rest } = targetOf(kind, values, positionals);
   const params: Record<string, unknown> = { ...target, kind, ...dialogOf(values) };
   if (mouse) {
@@ -83,9 +106,7 @@ export function dispatchAct(kind: SimpleKind, argv: string[]): Dispatch {
   }
   switch (kind) {
     case 'type':
-      if (rest.length === 0) fail('type needs a text', kind);
-      if (rest.length > 1) fail(`type takes one text (got ${String(rest.length)}): quote it`, kind);
-      return { method: 'act', params: { ...params, value: rest[0], secret: bool(values.secret) } };
+      return { method: 'act', params: { ...params, ...typedOf('type', values, rest, 'type needs a text') } };
     case 'select':
     case 'upload': {
       if (rest.length === 0) fail(`missing ${kind === 'select' ? 'option' : 'file'}`, kind);
@@ -99,42 +120,37 @@ export function dispatchAct(kind: SimpleKind, argv: string[]): Dispatch {
 }
 
 export function dispatchFill(argv: string[]): Dispatch {
-  const { values, positionals } = sub(argv, { ...TARGET, ...DIALOG, secret: { type: 'boolean' }, submit: { type: 'string' }, press: { type: 'string' } });
+  const { values, positionals } = sub(argv, { ...TARGET, ...DIALOG, ...SECRET, submit: { type: 'string' }, press: { type: 'string' } });
   const secret = bool(values.secret);
   const sends = values.submit !== undefined || values.press !== undefined;
   if (values.submit !== undefined && values.press !== undefined) fail('fill takes --submit or --press, not both', 'fill');
-  const form = (pairs: [string, string][]): Dispatch => {
-    const fields = new Map<string, string[]>();
-    // Given twice it is a list: several options, several files.
-    for (const [ref, value] of pairs) fields.set(ref, [...(fields.get(ref) ?? []), value]);
-    return {
-      method: 'fillForm',
-      params: {
-        fields: [...fields].map(([ref, v]) => ({ ref, ...(v.length === 1 ? { value: v[0] } : { values: v }), ...(secret ? { secret } : {}) })),
-        submit: str(values.submit),
-        press: str(values.press),
-        // A file field takes a path, and only this process knows from where.
-        cwd: process.cwd(),
-        ...dialogOf(values),
-      },
-    };
-  };
+  const form = (fields: Record<string, unknown>[]): Dispatch => ({
+    method: 'fillForm',
+    params: {
+      fields,
+      submit: str(values.submit),
+      press: str(values.press),
+      // A file field takes a path, and only this process knows from where.
+      cwd: process.cwd(),
+      ...dialogOf(values),
+    },
+  });
   if (positionals[0] !== undefined && FIELD.test(positionals[0])) {
-    return form(
-      positionals.map((p) => {
-        const [, ref, value] = FIELD.exec(p) ?? fail(`expected ref=value, got "${p}": quote values with spaces, e6="San José"`, 'fill');
-        return [ref!, value!];
-      }),
-    );
+    if (values.from !== undefined || values.stdin === true) fail('--from and --stdin fill one field: rastro fill <ref> --from secret:<name>', 'fill');
+    if (secret) warnTyped(positionals.map((p) => p.slice(p.indexOf('=') + 1)));
+    const fields = new Map<string, string[]>();
+    for (const p of positionals) {
+      const [, ref, value] = FIELD.exec(p) ?? fail(`expected ref=value, got "${p}": quote values with spaces, e6="San José"`, 'fill');
+      // Given twice it is a list: several options, several files.
+      fields.set(ref!, [...(fields.get(ref!) ?? []), value!]);
+    }
+    return form([...fields].map(([ref, v]) => ({ ref, ...(v.length === 1 ? { value: v[0] } : { values: v }), ...(secret ? { secret } : {}) })));
   }
   const { target, rest } = targetOf('fill', values, positionals);
-  if (rest.length === 0) fail(`fill needs a value; to empty the field: rastro clear ${target.ref ?? '--text ...'}`, 'fill');
-  if (rest.length > 1) fail(`fill takes one value (got ${String(rest.length)}): quote it`, 'fill');
-  if (sends) {
-    if (target.ref === undefined) fail('--submit and --press need a ref', 'fill');
-    return form([[target.ref!, rest[0]!]]);
-  }
-  return { method: 'act', params: { ...target, kind: 'fill', value: rest[0], secret, ...dialogOf(values) } };
+  if (sends && target.ref === undefined) fail('--submit and --press need a ref', 'fill');
+  const typed = typedOf('fill', values, rest, `fill needs a value; to empty the field: rastro clear ${target.ref ?? '--text ...'}`);
+  if (sends) return form([{ ref: target.ref, ...typed }]);
+  return { method: 'act', params: { ...target, kind: 'fill', ...typed, ...dialogOf(values) } };
 }
 
 export function dispatchPress(argv: string[]): Dispatch {

@@ -18,6 +18,7 @@ export const FillFormSchema = z.object({
         values: z.array(z.string()).min(1).optional(),
         checked: z.boolean().optional(),
         secret: z.boolean().optional(),
+        from: z.string().optional(),
       }),
     )
     .min(1),
@@ -57,6 +58,10 @@ async function actionFor(field: FillFormParams['fields'][number], locator: Locat
     return { ref, kind: want ? 'check' : 'uncheck' };
   }
   if (field.checked !== undefined) throw new RastroError(`${ref} is not a checkbox`);
+  if (field.from !== undefined) {
+    if (field.value !== undefined || field.values !== undefined) throw new RastroError(`${ref} takes a value or \`from\`, not both`);
+    return { ref, kind: 'fill', from: field.from };
+  }
   if (field.value === undefined && field.values === undefined) throw new RastroError(`${ref} has no value`, `to empty it: ${ref}=`);
   const kind: ActKind = info.tag === 'select' ? 'select' : info.type === 'file' ? 'upload' : 'fill';
   if (kind === 'fill' && field.value === undefined) throw new RastroError(`${ref} takes one value (got ${String(field.values!.length)})`);

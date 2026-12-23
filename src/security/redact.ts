@@ -243,14 +243,18 @@ export function maskBody(
 
 const URL_SECRET_KEY = /^(?:code|state|sig|signature|jwt|auth|key|x-amz-(?:signature|credential|security-token))$/i;
 
+const URL_PAIR = /([?&#])([^=&#\s"'<>]{1,64})=([^&#\s"'<>)\]»]+)/g;
+
+function isUrlSecretKey(key: string): boolean {
+  const name = safeDecodeURIComponent(key);
+  return isSensitiveFieldName(name) || URL_SECRET_KEY.test(name);
+}
+
 /** Masks credential-looking query and fragment values in any URL inside `text`. */
 export function maskUrlSecrets(text: string): string {
   // http://user:password@host
   const bare = text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@"'<>]*):[^\s/@"'<>]+@/gi, `$1:${MASK}@`);
-  return bare.replace(/([?&#])([^=&#\s"'<>]{1,64})=([^&#\s"'<>)\]»]+)/g, (all, sep: string, key: string) => {
-    const name = safeDecodeURIComponent(key);
-    return isSensitiveFieldName(name) || URL_SECRET_KEY.test(name) ? `${sep}${key}=${MASK}` : all;
-  });
+  return bare.replace(URL_PAIR, (all, sep: string, key: string) => (isUrlSecretKey(key) ? `${sep}${key}=${MASK}` : all));
 }
 
 /** A JWT is a credential wherever it shows up. */
@@ -301,12 +305,13 @@ export function maskText(text: string): string {
  * text breaks it when a secret is a number. A number is masked only when it is
  * the secret, not when it contains it. `keys` masks property names as well,
  * for data a page made up; Rastro's own field names never hold a secret.
- * `object` gets each object first, to mask by field.
+ * `object` gets each object first, to mask by field; `numbers: false` leaves
+ * them alone, for records whose times and sizes would read as a short PIN.
  */
-export function maskDeep<T>(value: T, mask: (text: string) => string, opts: { keys?: boolean; object?: (node: Record<string, unknown>) => Record<string, unknown> } = {}): T {
+export function maskDeep<T>(value: T, mask: (text: string) => string, opts: { keys?: boolean; numbers?: boolean; object?: (node: Record<string, unknown>) => Record<string, unknown> } = {}): T {
   const walk = (node: unknown): unknown => {
     if (typeof node === 'string') return mask(node);
-    if (typeof node === 'number') return mask(String(node)) === MASK ? MASK : node;
+    if (typeof node === 'number' && opts.numbers !== false) return mask(String(node)) === MASK ? MASK : node;
     if (Array.isArray(node)) return node.map(walk);
     if (node !== null && typeof node === 'object') {
       return Object.fromEntries(Object.entries(opts.object?.(node as Record<string, unknown>) ?? node).map(([k, v]) => [opts.keys ? mask(k) : k, walk(v)]));
@@ -314,6 +319,49 @@ export function maskDeep<T>(value: T, mask: (text: string) => string, opts: { ke
     return node;
   };
   return walk(value) as T;
+}
+
+/** Long enough, and random enough, to look for it everywhere: masking every
+ * `dark` of a page because a cookie says `theme=dark` would ruin the trace. */
+function standsAlone(value: string): boolean {
+  return value.length >= 20 || (value.length >= 8 && looksGenerated(value));
+}
+
+function sensitiveLeaves(node: unknown, sensitive: boolean, found: (value: string) => void): void {
+  if (typeof node === 'string') {
+    if (sensitive) found(node);
+    else if (looksLikeJsonObjectOrArray(node)) sensitiveLeaves(JSON.parse(node), false, found);
+  } else if (Array.isArray(node)) for (const v of node) sensitiveLeaves(v, sensitive, found);
+  else if (node !== null && typeof node === 'object') for (const [k, v] of Object.entries(node)) sensitiveLeaves(v, sensitive || isSensitiveFieldName(k), found);
+}
+
+/** The cookies, tokens and keys some traffic carries, to be masked wherever else they turn up. */
+export function credentialsIn(traffic: { headers: Record<string, string>[]; texts: string[]; urls?: string[] }): Set<string> {
+  const out = new Set<string>();
+  const found = (value: string): void => {
+    for (const v of [value.trim(), safeDecodeURIComponent(value.trim())]) if (standsAlone(v)) out.add(v);
+  };
+  const pair = (text: string): void => {
+    const idx = text.indexOf('=');
+    if (idx !== -1) found(text.slice(idx + 1).replace(/^\s*"|"\s*$/g, ''));
+  };
+  for (const headers of traffic.headers) {
+    for (const [name, value] of Object.entries(headers)) {
+      const lower = name.toLowerCase();
+      if (lower === 'cookie') value.split(';').forEach(pair);
+      else if (lower === 'set-cookie') value.split('\n').forEach((line) => pair(line.split(';')[0]!));
+      else if (lower === 'authorization' || lower === 'proxy-authorization') found(value.replace(/^\S+\s+/, ''));
+      else if (isSensitiveFieldName(name)) found(value);
+    }
+  }
+  for (const url of [...(traffic.urls ?? []), ...traffic.headers.flatMap((h) => Object.values(h))]) {
+    for (const [, , key, value] of url.matchAll(URL_PAIR)) if (isUrlSecretKey(key!)) found(value!);
+  }
+  for (const text of traffic.texts) {
+    if (looksLikeJsonObjectOrArray(text)) sensitiveLeaves(JSON.parse(text), false, found);
+    else if (looksLikeFormUrlEncoded(text)) for (const part of text.split('&')) if (isSensitiveFieldName(safeDecodeURIComponent(part.split('=')[0]!))) pair(part);
+  }
+  return out;
 }
 
 /**

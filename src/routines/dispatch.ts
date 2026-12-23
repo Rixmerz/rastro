@@ -19,7 +19,9 @@ import { sanitize } from '../format/text.ts';
 import { maskDeep, SecretRegistry } from '../security/redact.ts';
 import { assertWithin, loadPolicy, policyError, type Policy } from '../security/policy.ts';
 import { hostAllowed, isWriteMethod, requestAllowed } from '../security/rules.ts';
-import { staticUrl } from '../link/runtime/template.ts';
+import { staticUrl, templateNames } from '../link/runtime/template.ts';
+import { assertSecretFor, secretInAddress, type VaultUse } from '../security/secret-use.ts';
+import type { RunValues } from '../flow/params.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
 import { resolveRunValues } from './params.ts';
 import type { Routine } from './registry.ts';
@@ -62,10 +64,37 @@ function assertRecipeHosts(recipe: Recipe, allowed: string[], policy: Policy): v
   }
 }
 
+/** The stored secrets each request carries, by request id, once checked that
+ * its address may have them. `notes` gets what the person should know. */
+function secretsByRequest(recipe: Recipe, vault: RunValues['vault'], policy: Policy, notes: Set<string>): Map<string, VaultUse[]> {
+  const out = new Map<string, VaultUse[]>();
+  if (vault.size === 0) return out;
+  const usesIn = (part: unknown): VaultUse[] => templateNames(JSON.stringify(part ?? '')).flatMap((name) => vault.get(name) ?? []);
+  for (const req of recipe.requests) {
+    const get = !isWriteMethod(req.method);
+    // A form sent with GET puts its fields in the address.
+    const exposed = usesIn([req.url, req.query, get ? req.submit?.set : undefined])[0];
+    if (exposed !== undefined) throw secretInAddress(exposed.entry);
+    const uses = usesIn(req);
+    if (uses.length === 0) continue;
+    out.set(req.id, uses);
+    const fixed = staticUrl(req.url);
+    // A write is checked again where it really goes; a read is not, so an
+    // address the site hands out gets no secret.
+    if (fixed === undefined && !get) continue;
+    for (const use of uses) {
+      const note = assertSecretFor(use, fixed?.href, policy);
+      if (note !== undefined) notes.add(note);
+    }
+  }
+  return out;
+}
+
 async function runOverHttp(routine: Routine, params: Record<string, unknown>, session: string, fetchImpl?: typeof fetch): Promise<RoutineResult> {
   const link = routine.link!;
   const recipe = link.recipe!;
-  const { values, secret } = resolveRunValues(routine.flow, params);
+  const run = resolveRunValues(routine.flow, params);
+  const { values } = run;
   const policy = loadPolicy();
   assertWithin(policy, { allowWrite: routine.tool.allowWrite, allowUpload: (routine.tool.allowUpload ?? []).map((d) => resolve(expandHome(d))) });
   const allowed = writeHosts(routine.flow, values, policy);
@@ -75,25 +104,29 @@ async function runOverHttp(routine: Routine, params: Record<string, unknown>, se
   ensurePrivateDir(paths.root);
   // One HTTP run per session at a time: two would start from the same cookies,
   // and on a site that rotates them the first one logs the second out.
-  return withFileLock(`${paths.cookies}.lock`, () => replayLocked(routine, session, values, secret, allowed, policy, fetchImpl)).catch((err: unknown) => {
+  return withFileLock(`${paths.cookies}.lock`, () => replayLocked(routine, session, run, allowed, policy, fetchImpl)).catch((err: unknown) => {
     if (err instanceof SessionBusy) throw new RastroError(err.message, 'wait for the other run, or use another session with -s');
     throw err;
   });
 }
 
-async function replayLocked(routine: Routine, session: string, values: Record<string, string>, secret: string[], allowed: string[], policy: Policy, fetchImpl?: typeof fetch): Promise<RoutineResult> {
+async function replayLocked(routine: Routine, session: string, { values, secret, vault }: RunValues, allowed: string[], policy: Policy, fetchImpl?: typeof fetch): Promise<RoutineResult> {
   const link = routine.link!;
   const recipe = link.recipe!;
   const paths = sessionPaths(session);
   const jar = CookieJar.load(paths.cookies);
   const uploadDirs = [paths.uploads, ...(routine.tool.allowUpload ?? []).map((d) => resolve(expandHome(d)))];
 
+  const notes = new Set<string>();
+  const secrets = secretsByRequest(recipe, vault, policy, notes);
   const http = await runRecipe(recipe, {
     params: values,
     jar,
     assertUploadAllowed: (p) => assertInsideDirs(p, uploadDirs),
-    allowHost: (host, method, url) =>
-      (policy.allowHosts === undefined || hostAllowed(host, policy.allowHosts)) && (isWriteMethod(method) ? requestAllowed(method, url, allowed) : hostAllowed(host, allowed)),
+    allowHost: (host, method, url, request) => {
+      for (const use of secrets.get(request) ?? []) assertSecretFor(use, url, policy);
+      return (policy.allowHosts === undefined || hostAllowed(host, policy.allowHosts)) && (isWriteMethod(method) ? requestAllowed(method, url, allowed) : hostAllowed(host, allowed));
+    },
     fetchImpl: fetchImpl ?? sessionFetch(paths),
   });
   if (jar.changed) jar.save(paths.cookies);
@@ -110,6 +143,7 @@ async function replayLocked(routine: Routine, session: string, values: Record<st
     verified: routine.verified,
   };
   if (http.finalUrl) result.finalUrl = http.finalUrl;
+  notes.forEach((note) => http.notes.push(note));
   if (http.notes.length > 0) result.notes = http.notes;
   if (!http.ok) {
     if (http.failedRequest) result.failedStep = http.failedRequest;

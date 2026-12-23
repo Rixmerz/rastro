@@ -27,6 +27,16 @@ Permissions:
   replace a file without `--force`.
 - A file with a hard link somewhere else cannot be uploaded.
 
+Secrets:
+
+- A stored secret has to be tied to its site before the agent can use it:
+  `rastro secret bind <name> --host <site>`, at a terminal. This goes for `fill`,
+  `type`, `--param x=secret:<name>` and `--http-auth user:secret:<name>`. A flow's own
+  `from:` still works with one that is not tied, and says so.
+- A flow that puts a stored secret in an address, a key press or a dialog is refused.
+- `close` takes passwords, cookies, tokens and bodies out of the trace. Requests from
+  before it cannot be replayed, revealed or linked. `close --keep-raw` keeps them.
+
 Actions and output:
 
 - `confirm`, `prompt` and leave-page dialogs are dismissed instead of accepted.
@@ -77,6 +87,8 @@ Recipes, clients and floods:
   reads.
 - **A policy file**, `~/.config/rastro/policy.yaml` or `/etc/rastro/policy.yaml`,
   that only takes permissions away.
+- **Secrets by name**: `fill e6 secret:<name>` or `--from`, `--stdin` for one that is not
+  stored, `secret set --host`, `secret bind`, and `secrets` in the policy file.
 - **Actions**: `clear`, `drag`, `wait`, `dialog`, `steps`, `tabs select|close`, mouse
   buttons and modifiers, `--text` instead of a ref, several fields in one `fill`,
   several values in `select` and `upload`, `scroll --until`.

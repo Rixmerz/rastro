@@ -66,9 +66,9 @@ const SCENARIOS: Record<string, Scenario> = {
 
     const fillEmail = await a.call('rastro_act', { ref: refOf(view.text, 'Email'), kind: 'fill', value: 'ana@example.test' });
     expect(tokens(fillEmail.text)).toBeLessThanOrEqual(SUMMARY_BUDGET);
-    await a.call('rastro_act', { ref: refOf(view.text, 'Contraseña'), kind: 'fill', value: PASSWORD, secret: true });
+    await a.call('rastro_act', { ref: refOf(view.text, 'Password'), kind: 'fill', value: PASSWORD, secret: true });
 
-    const click = await a.call('rastro_act', { ref: refOf(view.text, 'Entrar'), kind: 'click' });
+    const click = await a.call('rastro_act', { ref: refOf(view.text, 'Sign in'), kind: 'click' });
     expect(tokens(click.text)).toBeLessThanOrEqual(SUMMARY_BUDGET);
     expect(click.text).toMatch(/\/panel/);
 
@@ -88,7 +88,7 @@ const SCENARIOS: Record<string, Scenario> = {
     fixture.resetHits();
     await a.call('rastro_open', { url: `${fixture.origin}/shop`, allowWrite: ['127.0.0.1'] });
     const view = await a.call('rastro_view');
-    const click = await a.call('rastro_act', { ref: refOf(view.text, 'Comprar'), kind: 'click' });
+    const click = await a.call('rastro_act', { ref: refOf(view.text, 'Buy'), kind: 'click' });
     expect(tokens(click.text)).toBeLessThanOrEqual(SUMMARY_BUDGET);
     expect(click.text).toMatch(/blocked/i);
     expect(fixture.hits().some((h) => h.method === 'POST' && h.path === '/api/buy')).toBe(false);
@@ -98,10 +98,10 @@ const SCENARIOS: Record<string, Scenario> = {
   'read a mail': async (a) => {
     await a.call('rastro_open', { url: `${fixture.origin}/mail` });
     const view = await a.call('rastro_view');
-    expect(view.text).not.toContain('qué nota me puso');
+    expect(view.text).not.toContain('what grade did I get');
     const read = await a.call('rastro_read');
-    expect(read.text).toContain('¿qué nota me puso en la EV.2?');
-    const found = await a.call('rastro_read', { find: 'Saludos' });
+    expect(read.text).toContain('what grade did I get in EV.2?');
+    const found = await a.call('rastro_read', { find: 'Regards' });
     expect(found.text).toContain('Nicol');
   },
 
@@ -117,7 +117,7 @@ const SCENARIOS: Record<string, Scenario> = {
     await a.call('rastro_open', { url: `${fixture.origin}/bignav` });
     const view = await a.call('rastro_view');
     expect(tokens(view.text)).toBeLessThanOrEqual(VIEW_BUDGET);
-    expect(view.text).toContain('Seguir');
+    expect(view.text).toContain('Continue');
     const found = await a.call('rastro_view', { find: 'Item 42' });
     expect(found.text).toContain('Item 42');
   },

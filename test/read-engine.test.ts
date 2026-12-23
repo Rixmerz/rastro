@@ -41,19 +41,19 @@ test(
     try {
       await e.goto({ url: `${server.origin}/mail` });
       const view = await e.view({});
-      expect(view.text).not.toContain('Quedo atenta');
+      expect(view.text).not.toContain('Thank you');
 
       const main = await e.read({});
-      expect(main.text).toContain('Hola profe, ¿qué nota me puso en la EV.2?');
+      expect(main.text).toContain('Hello, what grade did I get in EV.2?');
       expect(main.text).toContain('· main ·');
-      expect(main.text).not.toContain('Capacitación');
+      expect(main.text).not.toContain('Training');
 
       const aside = await e.read({ region: 'aside' });
-      expect(aside.text).toContain('Capacitación');
-      expect(aside.text).not.toContain('Quedo atenta');
+      expect(aside.text).toContain('Training');
+      expect(aside.text).not.toContain('Thank you');
 
-      const found = await e.read({ find: 'saludos' });
-      expect(found.text).toContain('Quedo atenta. Saludos, Nicol');
+      const found = await e.read({ find: 'regards' });
+      expect(found.text).toContain('Thank you. Regards, Nicol');
 
       await expect(e.read({ region: 'dialog' })).rejects.toThrow(/no dialog region/);
       const capped = await e.read({ max: 10 });
@@ -77,7 +77,7 @@ test(
 steps:
   - open: ${server.origin}/mail
   - read: { region: main }
-    as: cuerpo
+    as: body
   - goto: ${server.origin}/api/me
   - capture: { request: "GET /api/me 2xx", json: user }
     as: quien
@@ -86,7 +86,7 @@ steps:
       const res = await e.flowRun({ file });
       const data = res.data as { ok: boolean; outputs: Record<string, unknown> };
       expect(data.ok).toBe(true);
-      expect(data.outputs['cuerpo']).toContain('Quedo atenta');
+      expect(data.outputs['body']).toContain('Thank you');
       expect(data.outputs['quien']).toBe('demo');
       expect(res.text).toContain('quien:\ndemo');
 
@@ -124,8 +124,8 @@ steps:
       const recipe = parseRecipe(readFileSync(join(flowsDir, 'quien-soy.link.yaml'), 'utf8'));
       expect(recipe.outputs).toEqual([{ as: 'quien', request: 'GET /api/me 2xx', json: 'user' }]);
 
-      const readsPage = join(flowsDir, 'lee-pagina.yaml');
-      writeFileSync(readsPage, `name: lee-pagina\nsteps:\n  - open: ${server.origin}/mail\n  - read: {}\n    as: texto\n`);
+      const readsPage = join(flowsDir, 'reads-page.yaml');
+      writeFileSync(readsPage, `name: reads-page\nsteps:\n  - open: ${server.origin}/mail\n  - read: {}\n    as: text\n`);
       await expect(e.flowLink({ file: readsPage })).rejects.toThrow(/reads page text/);
     } finally {
       await e.shutdown();

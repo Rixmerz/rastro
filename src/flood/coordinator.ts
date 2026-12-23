@@ -2,8 +2,9 @@
 // shallowest-first, a per-host rate every worker obeys, and the map that
 // grows as the water rises. No model anywhere in the loop.
 
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { writePrivateFile } from '../core/files.ts';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
 import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
@@ -399,7 +400,7 @@ class Flood {
   }
 
   /** One activation per control and screen. The neighbours are part of it: the
-   * «Siguiente» of step 2 is not the one of step 1, while the page behind a
+   * «Next» of step 2 is not the one of step 1, while the page behind a
    * dialog keeps its neighbours and is not pressed again. */
   private claimKey(state: MapState, el: { key: string; region: string }, near: Neighbours): string {
     if (CHROME_REGIONS.has(el.region)) return `*::${el.key}`;
@@ -488,7 +489,7 @@ class Flood {
       const deny = denyReason(el.name, { skip: this.opts.skip, include: this.opts.include });
       if (nav === undefined || deny !== undefined) {
         // A control is claimed by name and place; a link by where it goes, or
-        // the «Nuevo» of every section would be one.
+        // the «New» of every section would be one.
         const claim = this.claimKey(state, el, near);
         if (this.keyClaims.has(claim)) {
           el.outcome = 'skipped:seen';
@@ -1286,9 +1287,8 @@ class Flood {
     if (hidden.length > 0) this.map.concealed = hidden;
     else delete this.map.concealed;
     const paths = mapPaths(this.opts.dir);
-    writeFileSync(`${paths.json}.tmp`, `${JSON.stringify(this.map, null, 1)}\n`, { mode: 0o600 });
-    renameSync(`${paths.json}.tmp`, paths.json);
-    writeFileSync(paths.md, `${formatMapMd(this.map, this.opts.mdBudget)}\n`, { mode: 0o600 });
+    writePrivateFile(paths.json, `${JSON.stringify(this.map, null, 1)}\n`, { replace: true });
+    writePrivateFile(paths.md, `${formatMapMd(this.map, this.opts.mdBudget)}\n`, { replace: true });
   }
 
   // --- run ------------------------------------------------------------------
@@ -1359,7 +1359,7 @@ class Flood {
     } finally {
       clearInterval(alive);
       this.finish();
-      await Promise.all(this.workers.map((w) => (this.deps.workers ? this.deps.workers.dispose(w.name) : this.deps.call(w.name, 'close', {}, { spawn: false, timeoutMs: 15_000 }).then(() => undefined)).catch((e: unknown) => this.log(`${w.name}: ${e instanceof Error ? e.message : String(e)}`))));
+      await Promise.all(this.workers.map((w) => (this.deps.workers ? this.deps.workers.dispose(w.name) : this.deps.call(w.name, 'close', { bodies: 'mask' }, { spawn: false, timeoutMs: 60_000 }).then(() => undefined)).catch((e: unknown) => this.log(`${w.name}: ${e instanceof Error ? e.message : String(e)}`))));
     }
     if (failure !== undefined) throw failure;
     return this.map;

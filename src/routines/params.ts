@@ -8,7 +8,8 @@ import { isAbsolute, normalize } from 'node:path';
 import { expandHome } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
 import { referencedParams, visitStepTexts, type Flow, type FlowParam } from '../flow/format.ts';
-import { parseSecretRef, secretGet } from '../security/vault.ts';
+import { resolveParamValues, type RunValues } from '../flow/params.ts';
+import { parseSecretRef } from '../security/vault.ts';
 
 /** A parameter the caller supplies: not sourced from the keyring. */
 export function isCallerParam(def: FlowParam): boolean {
@@ -130,33 +131,11 @@ export function validateRoutineParams(
   return out;
 }
 
-function fromKeyring(param: string, ref: string): string {
-  const entry = parseSecretRef(ref);
-  const value = entry === null ? null : secretGet(entry);
-  if (value === null) throw new RastroError(`param ${param}: no secret for ${ref} in the keyring`, `store it: rastro secret set ${entry ?? '<name>'}`);
-  return value;
-}
-
 /**
- * Every value a run of `flow` uses — validated caller values for a routine
- * (as given for a plain flow), defaults, and keyring values — plus the names
- * whose value is secret. The browser runner resolves the same things inside
- * the daemon; this is for the paths that never reach it (HTTP replay) and for
- * the link compiler, which needs the values to bind them back.
+ * Every value a run of `flow` uses: validated caller values for a routine (as
+ * given for a plain flow), defaults, and keyring values. For the paths that do
+ * not go through the browser runner (HTTP replay, the link compiler).
  */
-export function resolveRunValues(flow: Flow, provided: Record<string, unknown>): { values: Record<string, string>; secret: string[] } {
-  const values = validateFlowParams(flow, provided);
-  const secret = new Set<string>();
-  for (const [name, def] of Object.entries(flow.params ?? {})) {
-    if (def.from !== undefined) values[name] = fromKeyring(name, def.from);
-    else if (values[name] === undefined && def.default !== undefined) values[name] = def.default;
-    if (def.secret || def.from !== undefined) secret.add(name);
-  }
-  for (const [name, value] of Object.entries(values)) {
-    if (parseSecretRef(value) !== null) {
-      values[name] = fromKeyring(name, value);
-      secret.add(name);
-    }
-  }
-  return { values, secret: [...secret] };
+export function resolveRunValues(flow: Flow, provided: Record<string, unknown>): RunValues {
+  return resolveParamValues(flow, validateFlowParams(flow, provided));
 }

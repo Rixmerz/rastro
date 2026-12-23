@@ -1,8 +1,9 @@
 // Answers too long to print go to the session's `out` directory (0600), and
 // can be paged back by name by a client that has no file access of its own.
 
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { writePrivateFile } from '../core/files.ts';
 import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
 import { RastroError } from '../core/types.ts';
 import { cutAt } from '../format/bound.ts';
@@ -11,8 +12,7 @@ export function spill(session: string, name: string, text: string, ext: 'txt' | 
   const paths = sessionPaths(session);
   ensurePrivateDir(paths.out);
   const path = join(paths.out, `${name}-${new Date().toISOString().replace(/:/g, '-')}.${ext}`);
-  writeFileSync(path, text, { mode: 0o600 });
-  chmodSync(path, 0o600);
+  writePrivateFile(path, text, { replace: true });
   return path;
 }
 

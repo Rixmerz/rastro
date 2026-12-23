@@ -81,6 +81,8 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
   const attempt = (which: Flow, params: Record<string, string>): Promise<RunFlowResult> => reported(() => runFlow({ core }, which, { params }));
 
   const run = await withTimeLimit(core, input.limitMs, () => withPermissions(core, permissions, `routine ${name}`, () => reported(async () => {
+    // An open browser does not know what an HTTP run rotated in between.
+    await core.importCookieJar();
     firstAction = attemptFirst = nextActionId(core);
     let result = await attempt(flow, values);
 
