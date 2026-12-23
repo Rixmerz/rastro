@@ -247,6 +247,16 @@ interface DomState {
 
 const ZERO_DOM_STATE: DomState = { added: 0, removed: 0, attributes: 0 };
 
+/** Takes the oldest text under `key` that fits out of the queue. */
+function dropOne(queues: Map<string, string[]>, key: string, fits: (text: string) => boolean): string | undefined {
+  const queue = queues.get(key) ?? [];
+  const i = queue.findIndex(fits);
+  if (i < 0) return undefined;
+  const [text] = queue.splice(i, 1);
+  if (queue.length === 0) queues.delete(key);
+  return text;
+}
+
 export class Recorder {
   private readonly cdpByPage = new Map<Page, CDPSession>();
   private readonly mainFrameIds = new Map<string, string>();
@@ -591,9 +601,11 @@ export class Recorder {
       actionId: null,
       bucket: null,
     };
-    if (e.request.postData !== undefined) rec.postData = e.request.postData;
-    else if (e.request.hasPostData && !e.redirectResponse) {
-      const body = this.takeRouteBody(e.request.method, e.request.url);
+    if (e.request.postData !== undefined) {
+      rec.postData = e.request.postData;
+      this.settleBody(e.request.method, e.request.url, e.request.postData);
+    } else if (e.request.hasPostData && !e.redirectResponse) {
+      const body = this.takeRouteBody(e.request.method, e.request.url, e.request.headers);
       if (body !== undefined) {
         rec.postData = body;
       } else {
@@ -682,6 +694,17 @@ export class Recorder {
    * waiting for the router's copy. Bounded: only the recent ones matter. */
   private readonly bodilessRequests = new Map<string, string>();
 
+  /** Bodies CDP did include, waiting for the router's copy, which then has no
+   * use: kept, it would become the body of a later request to the same URL. */
+  private readonly settledBodies = new Map<string, string[]>();
+
+  private settleBody(method: string, url: string, body: string): void {
+    const key = `${method} ${url}`;
+    if (dropOne(this.routeBodies, key, (b) => b === body) !== undefined) return;
+    this.settledBodies.set(key, [...(this.settledBodies.get(key) ?? []), body].slice(-4));
+    if (this.settledBodies.size > 200) this.settledBodies.delete(this.settledBodies.keys().next().value!);
+  }
+
   /** Gives a write's body to its request record when CDP left it out. The
    * router and CDP report the same request independently, so whichever comes
    * second completes the record. */
@@ -700,18 +723,17 @@ export class Recorder {
         return;
       }
     }
+    if (dropOne(this.settledBodies, key, (b) => b === body) !== undefined) return;
     const queue = this.routeBodies.get(key) ?? [];
     queue.push(body);
     // Only the last few matter; an endless queue would be a leak.
     this.routeBodies.set(key, queue.slice(-4));
   }
 
-  private takeRouteBody(method: string, url: string): string | undefined {
-    const key = `${method} ${url}`;
-    const queue = this.routeBodies.get(key);
-    const body = queue?.shift();
-    if (queue && queue.length === 0) this.routeBodies.delete(key);
-    return body;
+  private takeRouteBody(method: string, url: string, headers: Record<string, string>): string | undefined {
+    const type = Object.entries(headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1] ?? '';
+    const boundary = /boundary=("?)([^";]+)\1/i.exec(type)?.[2];
+    return dropOne(this.routeBodies, `${method} ${url}`, (body) => boundary === undefined || body.includes(boundary));
   }
 
   /** A body the event left out — a multipart upload's, notably — asked for

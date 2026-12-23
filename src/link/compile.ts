@@ -131,10 +131,20 @@ function wholeFile(exchange: Exchange, input: CompileInput): string | undefined 
   for (const param of new Set(Object.values(input.uploads))) {
     const content = input.uploadContent?.(param);
     if (!content || content.length === 0) continue;
-    // The trace holds bodies as text: bytes that are not come back altered, but as many.
-    if (head.postData !== undefined ? head.postData === content.toString('utf8') : Number(headerLength(head)) === content.length) return param;
+    if (sameContent(head, content)) return param;
   }
   return undefined;
+}
+
+/** Whether a request's body is this file. The trace holds bodies as text, and
+ * Chromium turns bytes that are not text into their Latin-1 characters or
+ * leaves them out, depending on how the page sent them. */
+function sameContent(head: RequestRecord, content: Buffer): boolean {
+  const length = headerLength(head);
+  if (length !== undefined && Number(length) !== content.length) return false;
+  if (head.postData === undefined) return length !== undefined;
+  const text = content.toString('utf8');
+  return [text, text.replaceAll('\ufffd', ''), content.toString('latin1')].includes(head.postData);
 }
 
 function headerLength(head: RequestRecord): string | undefined {

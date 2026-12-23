@@ -154,8 +154,8 @@ export function readTraffic(requests: RequestRecord[], bodyOf: (r: RequestRecord
   for (const hops of chains.values()) {
     const head = hops[0]!;
     const last = hops.at(-1)!;
-    if (head.bucket === 'background') continue;
     const write = isWrite(head.method);
+    if (head.bucket === 'background' && !write) continue;
     // The guard stopped it: it never left.
     if (/BLOCKED_BY_CLIENT/i.test(head.failed ?? '') && head.status === undefined) continue;
     const failed = head.failed !== undefined || last.failed !== undefined;

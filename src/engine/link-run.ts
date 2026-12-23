@@ -39,7 +39,8 @@ export function runTraffic(core: EngineCore, { first, last, finished }: RunRange
   const events = core.store.events({ since, until, types: ['tab_open', 'write_sent', 'ws_sent'] });
   const tabs = new Set([...actions.map((a) => a.tabId), ...events.filter((e) => e.type === 'tab_open').map((e) => e.tabId)]);
   const all = core.store.requests({ since, until });
-  const requests = all.filter((r) => r.bucket !== 'background' && tabs.has(r.tabId));
+  // A write is never background, whatever its rhythm: leaving one out would link a recipe that does less.
+  const requests = all.filter((r) => (r.bucket !== 'background' || isWrite(r.method)) && tabs.has(r.tabId));
 
   // The table can miss a write its page had no time to report; the guard let it out all the same.
   const seen = new Map<string, number>();
