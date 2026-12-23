@@ -177,6 +177,19 @@ function stackHasInterval(stack: CdpStackTrace | undefined): boolean {
   return false;
 }
 
+/** A timer/promise chain that comes back to the same line has been started by itself, not by the user. */
+function selfScheduling(stack: CdpStackTrace | undefined): boolean {
+  const seen = new Set<string>();
+  for (let node = stack?.parent; node; node = node.parent) {
+    const f = node.callFrames[0] as (CdpCallFrame & { columnNumber?: number }) | undefined;
+    if (!f) continue;
+    const key = `${node.description}|${f.url}|${f.lineNumber}|${f.columnNumber}`;
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
+
 function firstFrame(stack: CdpStackTrace | undefined): CdpCallFrame | undefined {
   return stack?.callFrames[0];
 }
@@ -202,18 +215,20 @@ function consoleText(args: CdpConsoleArg[]): string {
 }
 
 const MUTATION_OBSERVER_SCRIPT = `(() => {
-  window.__rastroDom = { added: 0, removed: 0, attributes: 0, last: performance.now() };
+  window.__rastroDom = { added: 0, removed: 0, attributes: 0, last: performance.now(), ticks: [] };
   const start = () => {
     const observer = new MutationObserver((mutations) => {
       const state = window.__rastroDom;
       for (const m of mutations) {
         state.added += m.addedNodes.length;
         state.removed += m.removedNodes.length;
-        if (m.type === 'attributes') state.attributes += 1;
+        if (m.type !== 'childList') state.attributes += 1;
       }
       state.last = performance.now();
+      state.ticks.push(state.last);
+      if (state.ticks.length > 40) state.ticks.shift();
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
   };
   if (document.documentElement) start();
   else document.addEventListener('DOMContentLoaded', start, { once: true });
@@ -258,8 +273,11 @@ export class Recorder {
     this.now = now;
   }
 
-  pending(): number {
-    return this.inFlight.size;
+  private readonly inFlightStart = new Map<string, number>();
+  pending(since = 0): number {
+    let n = 0;
+    for (const id of this.inFlight) if ((this.inFlightStart.get(id) ?? 0) >= since) n++;
+    return n;
   }
 
   lastActivity(): number {
@@ -285,6 +303,24 @@ export class Recorder {
     } catch {
       // best effort; isNavigation falls back to false without it.
     }
+    this.listen(client, tabId);
+    // A frame from another site lives in its own process, with its own CDP session: its traffic never reaches the page's.
+    const seen = new WeakSet<object>();
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame() || seen.has(frame)) return;
+      page.context().newCDPSession(frame).then(async (own) => {
+        seen.add(frame);
+        this.listen(own, tabId);
+        await own.send('Network.enable');
+        await own.send('Runtime.enable');
+        await own.send('Runtime.setAsyncCallStackDepth', { maxDepth: 16 });
+      }).catch(() => { /* same process as the page: already covered by its session */ });
+    });
+    client.on('Page.frameNavigated', (e) => this.onFrameNavigated(e as CdpFrameNavigated, tabId));
+    await page.addInitScript(MUTATION_OBSERVER_SCRIPT);
+  }
+
+  private listen(client: CDPSession, tabId: string): void {
 
     client.on('Network.requestWillBeSent', (e) => {
       const event = e as CdpRequestWillBeSent;
@@ -304,9 +340,6 @@ export class Recorder {
     client.on('Network.webSocketFrameReceived', (e) => this.onWebSocketFrame(e as CdpWebSocketClosed));
     client.on('Runtime.consoleAPICalled', (e) => this.onConsole(e as CdpConsoleApiCalled, tabId));
     client.on('Runtime.exceptionThrown', (e) => this.onException(e as CdpExceptionThrown, tabId));
-    client.on('Page.frameNavigated', (e) => this.onFrameNavigated(e as CdpFrameNavigated, tabId));
-
-    await page.addInitScript(MUTATION_OBSERVER_SCRIPT);
   }
 
   detach(page: Page): void {
@@ -353,7 +386,19 @@ export class Recorder {
    * A *tiny* delta (at most one node touched) that recurs on a steady tick —
    * a clock widget's text update, a "typing…" spinner — reads as background
    * noise instead, same rationale as a recurring request (R6). */
-  async pollDomActivity(page: Page): Promise<void> {
+  /** True when the page was already changing on its own (animation, carousel) during the second before now. */
+  async alreadyMoving(page: Page): Promise<boolean> {
+    try {
+      return await page.evaluate(() => {
+        const ticks = (window as unknown as { __rastroDom?: { ticks?: number[] } }).__rastroDom?.ticks ?? [];
+        return ticks.filter((t) => performance.now() - t < 1000).length >= 3;
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  async pollDomActivity(page: Page, moving = false): Promise<void> {
     let state: DomState;
     try {
       state = await page.evaluate(() => {
@@ -376,7 +421,7 @@ export class Recorder {
       this.domRhythm.set(page, rhythm);
       const key = `${delta.added}|${delta.removed}|${delta.attributes}`;
       const recurring = tiny && rhythm.note(key, this.now());
-      if (!recurring) this.markActivity();
+      if (!recurring && !moving) this.markActivity();
     }
     this.domLastSeen.set(page, state);
   }
@@ -509,6 +554,7 @@ export class Recorder {
     const initiator: Initiator = {
       type: e.redirectResponse ? 'redirect' : mapInitiatorType(e.initiator.type),
       stackHasInterval: hasInterval,
+      selfScheduling: selfScheduling(e.initiator.stack),
     };
     const frame = firstFrame(e.initiator.stack);
     const initiatorUrl = e.initiator.url ?? frame?.url;
@@ -562,6 +608,7 @@ export class Recorder {
 
     if (this.isPendingCandidate(resourceType, hasInterval, recurring)) {
       this.inFlight.add(e.requestId);
+      this.inFlightStart.set(e.requestId, t);
       this.inFlightTab.set(e.requestId, tabId);
       this.markActivity();
     }
@@ -649,6 +696,29 @@ export class Recorder {
     queue.push(body);
     // Only the last few matter; an endless queue would be a leak.
     this.routeBodies.set(key, queue.slice(-4));
+  }
+
+  /** The router saw a write leave. If CDP did not report it shortly after (popup, worker, frame), record it anyway. */
+  noteAllowedWrite(tabId: string, method: string, url: string): void {
+    const seenAt = this.now();
+    this.markActivity();
+    const timer = setTimeout(() => {
+      this.ledgerTimers.delete(timer);
+      const known = this.store.requests({ since: Math.max(0, seenAt - 1500) }).some((r) => r.method === method && r.url === url && !this.ledger.has(r.id));
+      if (known) return;
+      const id = this.store.nextRequestId();
+      this.ledger.add(id);
+      this.store.upsertRequest({ id, cdpId: `router-${id}`, tabId, t: seenAt, method, url, resourceType: 'other', initiator: { type: 'script', stackHasInterval: false }, requestHeaders: {}, timing: { startMs: seenAt }, origin: 'page', isNavigation: false, actionId: null, bucket: null });
+      this.emit('request', tabId, id, { method, url, source: 'router' });
+    }, 250);
+    this.ledgerTimers.add(timer);
+  }
+  private readonly ledger = new Set<string>();
+  private readonly ledgerTimers = new Set<NodeJS.Timeout>();
+  /** The store is about to close. */
+  dispose(): void {
+    for (const t of this.ledgerTimers) clearTimeout(t);
+    this.ledgerTimers.clear();
   }
 
   private takeRouteBody(method: string, url: string): string | undefined {

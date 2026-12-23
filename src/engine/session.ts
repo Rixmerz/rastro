@@ -41,6 +41,7 @@ export interface SessionHooks {
    * miss a popup's opening requests, R5) it never misses a popup's earliest
    * traffic. Optional: callers that don't need it aren't forced to wire it.
    */
+  onAllowedWrite?(tabId: string, method: string, url: string): void;
   onRequestSeen?(tabId: string, method: string, url: string, resourceType: string): void;
   /**
    * The body of an allowed write, as the router saw it. CDP's Network domain
@@ -638,6 +639,7 @@ export class Session {
       }
 
       if (hostAllowed(host, this.allowWrite)) {
+        this.safeHook(() => this.hooks.onAllowedWrite?.(resolvedTabId, method, request.url()));
         const body = request.postData();
         if (body !== null) this.safeHook(() => this.hooks.onWriteBody?.(method, request.url(), body));
         await route.continue();

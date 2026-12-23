@@ -108,12 +108,11 @@ function stddev(values: number[], avg: number): number {
  * consecutive-occurrence intervals < 0.35, and the last occurrence within 3x
  * the mean interval before t0.
  */
-function isPollingRecurrence(req: RequestRecord, history: RequestRecord[], t0: number): boolean {
+function isPollingRecurrence(req: RequestRecord, history: RequestRecord[], t0: number, clock?: ActionClock): boolean {
   const template = urlTemplate(req.url);
-  const occurrences = history
-    .filter((h) => h.method === req.method && urlTemplate(h.url) === template)
-    .map((h) => h.t)
-    .sort((a, b) => a - b);
+  const same = (h: RequestRecord): boolean => h.method === req.method && urlTemplate(h.url) === template;
+  const seen = history.filter(same).sort((a, b) => a.t - b.t);
+  const occurrences = (clock ? seen : seen.filter((h) => h.actionId === null)).map((h) => h.t);
   if (occurrences.length < 3) return false;
 
   const intervals: number[] = [];
@@ -126,8 +125,23 @@ function isPollingRecurrence(req: RequestRecord, history: RequestRecord[], t0: n
   if (cv >= 0.35) return false;
 
   const last = occurrences[occurrences.length - 1]!;
-  return t0 - last <= 3 * avgInterval;
+  if (t0 - last > 3 * avgInterval) return false;
+  if (!clock || seen.some((h) => h.actionId === null)) return true;
+  // Every repetition belongs to an action. Which clock do they keep: a constant delay after each action, or a beat of their own?
+  const delays = new Map<number, number>();
+  for (const h of seen) {
+    const start = clock.starts.get(h.actionId!);
+    if (start !== undefined && !delays.has(h.actionId!)) delays.set(h.actionId!, h.t - start);
+  }
+  if (clock.start !== undefined) delays.set(-1, Math.min(...clock.inWindow.filter(same).map((h) => h.t)) - clock.start);
+  if (delays.size < 2) return true;
+  const values = [...delays.values()];
+  // A click's own request lands at a near-constant delay after it; a loop of the page lands anywhere in the cycle.
+  return stddev(values, mean(values)) > 0.15 * avgInterval + 10;
 }
+
+/** When each action really touched the page; `start` is the current one's, absent when no new action has begun. */
+export interface ActionClock { starts: ReadonlyMap<number, number>; start?: number; inWindow: RequestRecord[] }
 
 function hostOf(url: string): string | undefined {
   try {
@@ -137,12 +151,12 @@ function hostOf(url: string): string | undefined {
   }
 }
 
-function isBackgroundRequest(req: RequestRecord, history: RequestRecord[], t0: number): boolean {
+function isBackgroundRequest(req: RequestRecord, history: RequestRecord[], t0: number, clock?: ActionClock): boolean {
   if (BACKGROUND_RESOURCE_TYPES.has(req.resourceType)) return true;
-  if (req.initiator.stackHasInterval) return true;
+  if (req.initiator.stackHasInterval || req.initiator.selfScheduling) return true;
   const host = hostOf(req.url);
   if (host && isAnalyticsHost(host)) return true;
-  return isPollingRecurrence(req, history, t0);
+  return isPollingRecurrence(req, history, t0, clock);
 }
 
 const ATTRIBUTED_INITIATOR_TYPES = new Set(['parser', 'script', 'preload', 'redirect', 'preflight', 'signedExchange']);
@@ -157,6 +171,7 @@ export function attributeRequests(
   action: ActionWindow,
   inWindow: RequestRecord[],
   history: RequestRecord[],
+  clock?: ActionClock,
 ): Map<string, EventBucket> {
   const buckets = new Map<string, EventBucket>();
   // The action-tab navigation document is the one case background/inheritance
@@ -176,7 +191,7 @@ export function attributeRequests(
       continue;
     }
 
-    if (isBackgroundRequest(req, history, action.t0)) {
+    if (isBackgroundRequest(req, history, action.t0, clock)) {
       buckets.set(req.id, 'background');
       continue;
     }

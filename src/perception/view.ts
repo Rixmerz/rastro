@@ -36,6 +36,10 @@ export interface ViewItem {
   expanded?: boolean;
   /** Selected option name for comboboxes. */
   selected?: string;
+  /** What a text field contains right now. */
+  value?: string;
+  pressed?: boolean;
+  invalid?: boolean;
 }
 
 export interface ViewRegion {
@@ -76,6 +80,8 @@ function comboboxSelected(node: AriaNode): string | undefined {
   return option?.name;
 }
 
+const TEXT_FIELDS = new Set(['textbox', 'searchbox', 'spinbutton']);
+
 function walk(node: AriaNode, region: string, out: ViewItem[]): void {
   if (node.ref && INTERACTIVE_ROLES.has(node.role)) {
     const item: ViewItem = { ref: node.ref, role: node.role, name: node.name ?? '', region };
@@ -87,6 +93,10 @@ function walk(node: AriaNode, region: string, out: ViewItem[]): void {
       const selected = comboboxSelected(node);
       if (selected !== undefined) item.selected = selected;
     }
+    const extra = node as AriaNode & { text?: string; pressed?: boolean; invalid?: boolean };
+    if (TEXT_FIELDS.has(node.role) && extra.text) item.value = extra.text;
+    if (extra.pressed) item.pressed = true;
+    if (extra.invalid) item.invalid = true;
     out.push(item);
   }
   const childRegion = LANDMARK_REGION[node.role] ?? region;
@@ -174,6 +184,9 @@ function formatItem(item: ViewItem, opts: { urls?: boolean }): string {
   if (item.disabled) text += ' (disabled)';
   if (item.expanded) text += ' (expanded)';
   if (item.selected !== undefined) text += ` =${quote(item.selected)}`;
+  if (item.value !== undefined) text += ` =${quote(item.value.length > 40 ? `${item.value.slice(0, 39)}…` : item.value)}`;
+  if (item.pressed) text += ' (pressed)';
+  if (item.invalid) text += ' (invalid)';
   if (opts.urls && item.url) text += ` → ${item.url}`;
   return text;
 }
