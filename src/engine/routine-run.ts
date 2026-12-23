@@ -45,7 +45,7 @@ function writesOf(core: EngineCore, firstAction: number): WriteRecord[] {
   const writes: WriteRecord[] = [];
   for (const req of core.store.requests({ since: start })) {
     if (!isWriteMethod(req.method) || req.redirectedFrom !== undefined || req.bucket === 'background') continue;
-    if (req.failed !== undefined && /BLOCKED_BY_CLIENT/i.test(req.failed)) continue;
+    if (req.failed !== undefined && /BLOCKED_BY_CLIENT/i.test(req.failed) && req.status === undefined && req.responseHeaders === undefined) continue;
     const write: WriteRecord = { method: req.method.toUpperCase(), path: bareOf(req.url) };
     if (req.resourceType !== 'document') write.xhr = true;
     if (req.status !== undefined) write.status = req.status;
@@ -54,6 +54,17 @@ function writesOf(core: EngineCore, firstAction: number): WriteRecord[] {
     writes.push(write);
   }
   return writes;
+}
+
+/** How long a routine that should write waits for a write that has not come yet. */
+const LATE_WRITE_MS = 5000;
+
+/** An editor that saves on its own does it seconds after the last key: closing the allowlist before that blocks the
+ * very write the routine is for. Only a run that has sent nothing waits. */
+async function waitForLateWrite(core: EngineCore, firstAction: number): Promise<void> {
+  const deadline = Date.now() + LATE_WRITE_MS;
+  while (writesOf(core, firstAction).length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+  while (writesOf(core, firstAction).some((w) => w.status === undefined) && Date.now() < deadline + LATE_WRITE_MS) await new Promise((r) => setTimeout(r, 50));
 }
 
 function nextActionId(core: EngineCore): number {
@@ -118,6 +129,7 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
         }
       }
     }
+    if (run.ok && tool.effect !== 'read' && writesOf(core, firstAction).length === 0) await waitForLateWrite(core, firstAction);
   } finally {
     core.session?.applyOptions(previous);
   }
@@ -139,6 +151,7 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
     writes,
     verified: run.ok || isVerified(hash),
   };
+  if (run.ok && tool.effect !== 'read' && writes.length === 0) result.wroteNothing = true;
   if (run.outputs) result.outputs = run.outputs;
   const finalUrl = currentUrl(core);
   if (finalUrl) result.finalUrl = finalUrl;

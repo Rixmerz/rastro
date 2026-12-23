@@ -35,6 +35,8 @@ export interface RoutineResult {
   fellBack?: string;
   /** What `read` and `capture` steps produced, by name. */
   outputs?: Record<string, unknown>;
+  /** Ok, but a routine meant to write sent no write that the trace can see. */
+  wroteNothing?: boolean;
   /** This exact file is now (or already was) verified. */
   verified: boolean;
 }
@@ -108,12 +110,17 @@ export function formatRoutineResult(result: RoutineResult): string {
   if (result.loginRefreshed) lines.push('login refreshed and retried once');
   if (result.fellBack) lines.push(`http replay gave way to the browser before any write: ${result.fellBack}`);
 
-  const listed = result.writes.filter((w) => !w.xhr);
-  const chatter = result.writes.length - listed.length;
+  // Script writes are the only ones an app has: list them too, folding only a crowd of them. One that failed always shows.
+  const scripted = result.writes.filter((w) => w.xhr);
+  const folded = new Set(scripted.length > 3 ? scripted.filter((w) => w.status !== undefined && w.status < 400) : []);
+  const listed = result.writes.filter((w) => !folded.has(w));
+  const chatter = folded.size;
   if (result.writes.length > 0) {
     const parts = listed.map(formatWrite);
     if (chatter > 0) parts.push(`${listed.length > 0 ? '+ ' : ''}${chatter} xhr POST${chatter === 1 ? '' : 's'} from page scripts`);
     lines.push(`writes: ${parts.join(' · ')}`);
+  } else if (result.wroteNothing) {
+    lines.push('writes sent: none. The steps passed, but nothing shows that anything was saved: check it before reporting it done');
   } else if (!result.ok) {
     lines.push('writes sent: none');
   }

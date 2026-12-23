@@ -5,12 +5,12 @@
 // pre-resolved locator bundle from the in-page capture script instead of a
 // `ref`.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ensurePrivateDir } from '../core/paths.ts';
 import { basename } from 'node:path';
 import { z } from 'zod';
-import type { Page } from 'playwright-core';
+import type { Frame, Page } from 'playwright-core';
 import type { ActionRecord, LocatorBundle, RequestRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
 import { actionsToFlow, parseFlow, stringifyFlow, type Flow, type FlowStep } from '../flow/format.ts';
@@ -95,6 +95,25 @@ interface CapturedEvent {
   ts: number;
 }
 
+/** Whether the page can reach into this frame, asked from the page's side: a
+ * frame it can script is as trustworthy as the page itself. A frame's own URL
+ * proves nothing (a sandboxed one keeps it and is still foreign). */
+async function pageReaches(frame: Frame): Promise<boolean> {
+  try {
+    if (frame.parentFrame() !== frame.page().mainFrame()) return false;
+    return await (await frame.frameElement()).evaluate((el) => (el as HTMLIFrameElement).contentDocument !== null);
+  } catch {
+    return false;
+  }
+}
+
+/** Overwriting someone's edits leaves them no way back: the previous text stays next to the new one. */
+export function keepPrevious(file: string, next: string): string | undefined {
+  if (!existsSync(file) || readFileSync(file, 'utf8') === next) return undefined;
+  copyFileSync(file, `${file}.bak`);
+  return `the previous version is in ${file}.bak`;
+}
+
 const CAPTURE_KIND_MAP: Record<string, ActionRecord['kind']> = {
   click: 'click',
   select: 'select',
@@ -103,6 +122,7 @@ const CAPTURE_KIND_MAP: Record<string, ActionRecord['kind']> = {
   fill: 'fill',
   press: 'press',
   submit: 'submit',
+  upload: 'upload',
 };
 
 export class FlowController {
@@ -111,16 +131,10 @@ export class FlowController {
   private capturing = false;
   private captureQueue: Promise<void> = Promise.resolve();
   private recordedIds: number[] = [];
+  private framed = 0;
   private continuedFlow: Flow | undefined;
   private continuedSteps: FlowStep[] = [];
 
-  // R4: browser-clock (`event.ts`, Date.now() in the page) offset from
-  // engine-clock (`action.t0`), calibrated once from the first captured
-  // event. Lets later events' *real* arrival order be recovered even though
-  // the capture queue only gets around to starting their `runAction` call
-  // well after they actually happened on the page (a fast human/synthetic
-  // driver queues fill+blur+click faster than one action's quiet-wait).
-  private clockOffset: number | undefined;
   private lastHumanActionId: number | undefined;
 
   constructor(core: EngineCore) {
@@ -157,7 +171,7 @@ export class FlowController {
     }
 
     this.recordedIds = [];
-    this.clockOffset = undefined;
+    this.framed = 0;
     this.lastHumanActionId = undefined;
     if (params.url) {
       // The initial navigation is "the first action recorded after start"
@@ -189,8 +203,9 @@ export class FlowController {
 
   async recordStop(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(RecordStopSchema, rawParams);
-    this.capturing = false;
+    // Drain first: gestures made before the stop are still queued behind a quiet-wait.
     await this.captureQueue;
+    this.capturing = false;
 
     const actions = this.recordedIds
       .map((id) => this.core.store.getAction(id))
@@ -217,7 +232,7 @@ export class FlowController {
     this.continuedFlow = undefined;
     this.continuedSteps = [];
 
-    const text = `recorded ${stepCount} steps` + (savedPath ? `\nsaved to ${savedPath}` : '');
+    const text = `recorded ${stepCount} steps` + (this.framed > 0 ? `\nwarning: ${this.framed} gestures inside an iframe were NOT recorded: the flow is incomplete` : '') + (savedPath ? `\nsaved to ${savedPath}` : '');
     return { text, data: { steps: stepCount, file: savedPath ?? null } };
   }
 
@@ -229,12 +244,22 @@ export class FlowController {
       // S9: a hostile cross-origin iframe can call an exposed binding too;
       // only trust gestures reported from the page's own top-level frame.
       await session.context.exposeBinding('__rastroCapture', (source, event: unknown) => {
-        if (source.frame !== source.page.mainFrame()) return;
         const captured = event as CapturedEvent;
+        const inFrame = source.frame !== source.page.mainFrame();
+        const trusted = inFrame ? pageReaches(source.frame) : Promise.resolve(true);
+        if (inFrame) captured.bundle.frame = source.frame.url();
+        // When the gesture happened, on the session clock. The page's clock and
+        // this one are the same machine's; a lag that makes no sense (a remote
+        // browser) falls back to the arrival.
+        const lag = Date.now() - captured.ts;
+        const at = this.core.now() - (lag >= 0 && lag < 10_000 ? lag : 0);
         // Capture events are serialized through this queue in arrival order
         // (each `.then()` waits for the previous handler, including its full
         // `runAction` call), so `handleCaptureEvent` sees them one at a time.
-        this.captureQueue = this.captureQueue.then(() => this.handleCaptureEvent(captured, source.page)).catch(() => {});
+        this.captureQueue = this.captureQueue.then(async () => {
+          if (await trusted) await this.handleCaptureEvent(captured, source.page, at);
+          else this.framed += 1;
+        }).catch(() => {});
       });
       await session.context.addInitScript(installRastroCapture);
       // R15: `addInitScript` can lose the race with a popup's very first
@@ -255,11 +280,11 @@ export class FlowController {
     }
 
     for (const tab of session.allTabs()) {
-      await tab.page.evaluate(installRastroCapture).catch(() => {});
+      for (const frame of tab.page.frames()) await frame.evaluate(installRastroCapture).catch(() => {});
     }
   }
 
-  private async handleCaptureEvent(event: CapturedEvent, sourcePage: Page): Promise<void> {
+  private async handleCaptureEvent(event: CapturedEvent, sourcePage: Page, at: number): Promise<void> {
     if (!this.capturing) return;
     const kind = CAPTURE_KIND_MAP[event.kind];
     if (!kind) return;
@@ -308,16 +333,8 @@ export class FlowController {
     // page's own clock (`event.ts`) does not have that lag, so it's used
     // to recover each event's real arrival order and reassign anything
     // that happened at or after this event away from the previous action.
-    const action = this.core.store.getAction(id);
-    if (action) {
-      if (this.clockOffset === undefined) {
-        this.clockOffset = event.ts - action.t0;
-      } else {
-        const arrival = event.ts - this.clockOffset;
-        this.core.store.updateAction(id, { t0: arrival });
-        if (prevActionId !== undefined) this.closePreviousWindow(prevActionId, id, arrival);
-      }
-    }
+    this.core.store.updateAction(id, { t0: at });
+    if (prevActionId !== undefined) this.closePreviousWindow(prevActionId, id, at);
     this.lastHumanActionId = id;
   }
 
@@ -356,8 +373,9 @@ export class FlowController {
     const name = params.name ?? basename(params.file).replace(/\.ya?ml$/i, '');
     const flow = actionsToFlow(name, actions, attributedByAction(this.core, actions));
     ensurePrivateDir(dirname(params.file));
+    const kept = keepPrevious(params.file, stringifyFlow(flow));
     writeFileSync(params.file, stringifyFlow(flow), { mode: 0o600 });
-    return { text: `saved ${flow.steps.length} steps to ${params.file}`, data: { file: params.file, steps: flow.steps.length } };
+    return { text: `saved ${flow.steps.length} steps to ${params.file}${kept ? `\n${kept}` : ''}`, data: { file: params.file, steps: flow.steps.length } };
   }
 
   async flowRun(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -391,9 +409,14 @@ export class FlowController {
   async flowImport(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(FlowImportSchema, rawParams);
     const json: unknown = JSON.parse(readFileSync(params.file, 'utf8'));
-    const flow = importChromeRecording(json);
+    let skipped: string[] = [];
+    const flow = importChromeRecording(json, (types) => (skipped = types));
     ensurePrivateDir(dirname(params.out));
     writeFileSync(params.out, stringifyFlow(flow), { mode: 0o600 });
-    return { text: params.out, data: { file: params.out }, files: [params.out] };
+    const notes = [
+      ...(skipped.length > 0 ? [`warning: ${skipped.length} steps have no equivalent and were left out: ${[...new Set(skipped)].join(', ')}`] : []),
+      ...(flow.params ? [`secret params to pass at run time: ${Object.keys(flow.params).join(', ')}`] : []),
+    ];
+    return { text: [params.out, ...notes].join('\n'), data: { file: params.out }, files: [params.out] };
   }
 }

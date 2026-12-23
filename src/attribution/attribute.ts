@@ -139,9 +139,10 @@ function hostOf(url: string): string | undefined {
 
 function isBackgroundRequest(req: RequestRecord, history: RequestRecord[], t0: number): boolean {
   if (BACKGROUND_RESOURCE_TYPES.has(req.resourceType)) return true;
-  if (req.initiator.stackHasInterval) return true;
   const host = hostOf(req.url);
   if (host && isAnalyticsHost(host)) return true;
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) return false;
+  if (req.initiator.stackHasInterval) return true;
   return isPollingRecurrence(req, history, t0);
 }
 

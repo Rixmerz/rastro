@@ -92,7 +92,8 @@ function describeTarget(target: Target): string {
 async function resolve(page: Page, target: Target): Promise<Locator> {
   try {
     return await resolveBundle(page, target);
-  } catch {
+  } catch (err) {
+    if (err instanceof RastroError && err.message.startsWith('the element at')) throw err;
     throw new RastroError(`element not found: ${describeTarget(target)}`, 'run rastro view');
   }
 }
@@ -107,6 +108,35 @@ const PARAM_REF = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
 
 function referencedParams(raw: string): string[] {
   return [...raw.matchAll(PARAM_REF)].map((m) => m[1]!);
+}
+
+/** Fields with a pass of their own: `value` and the URLs track secrets, a branch is substituted when it runs. */
+const OWN_PASS = new Set(['value', 'open', 'goto', 'then', 'else']);
+
+function substituteDeep(node: unknown, values: Record<string, string>): unknown {
+  if (typeof node === 'string') return substitute(node, values);
+  if (Array.isArray(node)) return node.map((n) => substituteDeep(n, values));
+  if (node !== null && typeof node === 'object') return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, substituteDeep(v, values)]));
+  return node;
+}
+
+/** Targets, conditions and expectations take `{{param}}` like values do. */
+function substituteStep(step: FlowStep, values: Record<string, string>): FlowStep {
+  return Object.fromEntries(Object.entries(step).map(([k, v]) => [k, OWN_PASS.has(k) ? v : substituteDeep(v, values)])) as unknown as FlowStep;
+}
+
+/** Every `{{…}}` must name a param with a value before the first step runs: found half-way, a write has already gone out. */
+function checkReferences(steps: FlowStep[], values: Record<string, string>, first: number): void {
+  const visit = (node: unknown, at: number): void => {
+    if (typeof node === 'string') {
+      for (const m of node.matchAll(/\{\{([^{}]*)\}\}/g)) {
+        const name = m[1]!.trim();
+        if (!/^[a-zA-Z0-9_]+$/.test(name)) throw new RastroError(`step ${at}: {{${m[1]!}}} is not a parameter reference; nothing was run`, 'names take letters, digits and _; to send the braces as text, pass them in a parameter');
+        if (!Object.hasOwn(values, name)) throw new RastroError(`step ${at}: no value for param ${name}; nothing was run`, `pass --param ${name}=…`);
+      }
+    } else if (node !== null && typeof node === 'object') for (const v of Object.values(node)) visit(v, at);
+  };
+  steps.forEach((step, i) => { if (i >= first) visit(step, i + 1); });
 }
 
 /**
@@ -174,6 +204,23 @@ function resolveValue(
   return { value, secret };
 }
 
+/** How long an expected request may still take after the action itself went quiet. */
+const LATE_REQUEST_MS = 5000;
+
+/** An editor that saves on its own does it a second or more after the last key, past the action's quiet window. */
+async function withLateRequests(core: FlowRunnerCore, patterns: string[], own: RequestRecord[], since: number): Promise<RequestRecord[]> {
+  const deadline = Date.now() + LATE_REQUEST_MS;
+  for (;;) {
+    const seen = [...own, ...core.store.requests({ since })];
+    const answered = (pattern: string): boolean => {
+      const { method, path } = parseRequestPattern(pattern);
+      return seen.some((r) => matchesRequestPattern(pattern, r) || (r.method.toUpperCase() === method && matchesUrlPattern(new URL(r.url).pathname, path) && (r.status !== undefined || r.failed !== undefined)));
+    };
+    if (patterns.every(answered) || Date.now() >= deadline) return seen;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 async function checkExpect(core: FlowRunnerCore, expect: Expect, requests: RequestRecord[]): Promise<StepOutcome> {
   if (expect.url !== undefined) {
     const pathname = new URL(requirePage(core).url()).pathname;
@@ -205,8 +252,12 @@ interface RunCtx {
 
 /** A value leaves the run masked, whatever its shape. */
 function maskValue(core: FlowRunnerCore, value: unknown): unknown {
+  // Value by value: masking the JSON text breaks it when a secret is a number, and misses one that JSON escapes.
   if (typeof value === 'string') return core.secrets.mask(value);
-  return JSON.parse(core.secrets.mask(JSON.stringify(value))) as unknown;
+  if (typeof value === 'number') return core.secrets.mask(String(value)) === String(value) ? value : core.secrets.mask(String(value));
+  if (Array.isArray(value)) return value.map((v) => maskValue(core, v));
+  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [core.secrets.mask(k), maskValue(core, v)]));
+  return value;
 }
 
 async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<StepOutcome> {
@@ -217,7 +268,7 @@ async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
     const result = await readText(page, {
       region: spec.region,
       locator,
-      find: spec.find === undefined ? undefined : substitute(spec.find, ctx.paramValues),
+      find: spec.find,
       max: spec.max,
       timeoutMs: ctx.core.timeoutMs,
     });
@@ -231,7 +282,7 @@ async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
 
 async function runCapture(ctx: RunCtx, step: FlowStep, label: string): Promise<StepOutcome> {
   const spec = (step as unknown as { capture: CaptureSpec }).capture;
-  const pattern = substitute(spec.request, ctx.paramValues);
+  const pattern = spec.request;
   const deadline = Date.now() + ctx.core.timeoutMs;
   // Bodies are stored once the response finishes loading, a beat after the
   // request itself shows up: wait for one that has it.
@@ -268,6 +319,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
 
   try {
     let result: RpcResult;
+    const before = core.now();
 
     switch (kind) {
       case 'open':
@@ -378,7 +430,11 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
             const timeout = core.timeoutMs;
             if (kind === 'fill') await locator.fill(value, { timeout });
             else if (kind === 'type') await locator.pressSequentially(value, { timeout });
-            else await locator.selectOption(value, { timeout });
+            else {
+              // A recording keeps the option's text, which can also be another option's value: the text wins.
+              const byLabel = await locator.evaluate((el, v) => el instanceof HTMLSelectElement && [...el.options].some((o) => o.text.trim() === v.trim()), value, { timeout });
+              await locator.selectOption(byLabel ? { label: value } : value, { timeout });
+            }
           },
         });
         break;
@@ -412,7 +468,8 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
 
     lines.push(`[${label}] ${result.text}`);
     const actionId = (result.data as { action: number }).action;
-    const requests = core.store.requests({ actionId });
+    const own = core.store.requests({ actionId });
+    const requests = expect?.requests ? await withLateRequests(core, expect.requests, own, before) : own;
     reqRef.current = requests;
 
     if (expect) return checkExpect(core, expect, requests);
@@ -447,10 +504,12 @@ async function runAssert(ctx: RunCtx, step: FlowStep, label: string): Promise<St
   try {
     if (condition.text !== undefined) {
       await requirePage(ctx.core).getByText(condition.text).first().waitFor({ state: 'visible', timeout: 1000 });
-    } else if (condition.url !== undefined) {
+    }
+    if (condition.url !== undefined) {
       const pathname = new URL(requirePage(ctx.core).url()).pathname;
       if (!matchesUrlPattern(pathname, condition.url)) throw new Error(`expected url ${condition.url}, got ${pathname}`);
-    } else if (condition.request !== undefined) {
+    }
+    if (condition.request !== undefined) {
       if (!ctx.reqRef.current.some((r) => matchesRequestPattern(condition.request!, r))) {
         throw new Error(describeRequestMismatch(condition.request, ctx.reqRef.current));
       }
@@ -467,19 +526,16 @@ export async function evaluateCondition(core: FlowRunnerCore, condition: Conditi
     if (!core.session) return false;
     try {
       await core.session.activePage().getByText(condition.text).first().waitFor({ state: 'visible', timeout: 1000 });
-      return true;
     } catch {
       return false;
     }
   }
   if (condition.url !== undefined) {
     if (!core.session) return false;
-    return matchesUrlPattern(new URL(core.session.activePage().url()).pathname, condition.url);
+    if (!matchesUrlPattern(new URL(core.session.activePage().url()).pathname, condition.url)) return false;
   }
-  if (condition.request !== undefined) {
-    return prevRequests.some((r) => matchesRequestPattern(condition.request!, r));
-  }
-  return false;
+  if (condition.request !== undefined && !prevRequests.some((r) => matchesRequestPattern(condition.request!, r))) return false;
+  return condition.text !== undefined || condition.url !== undefined || condition.request !== undefined;
 }
 
 async function runSteps(
@@ -489,7 +545,7 @@ async function runSteps(
   startIndex: number,
 ): Promise<{ ok: true } | { ok: false; failLabel: string; message: string }> {
   for (let i = startIndex; i < steps.length; i++) {
-    const step = steps[i]!;
+    const step = substituteStep(steps[i]!, ctx.paramValues);
     const label = labelPrefix ? `${labelPrefix}.${i + 1}` : `${i + 1}`;
     const kind = stepKind(step);
     ctx.countRef.count++;
@@ -533,6 +589,7 @@ export async function runFlow(
   };
 
   const startIndex = (opts.from ?? 1) - 1;
+  checkReferences(flow.steps, ctx.paramValues, startIndex);
   const outcome = await runSteps(ctx, flow.steps, undefined, startIndex);
 
   if (!outcome.ok) {

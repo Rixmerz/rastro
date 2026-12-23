@@ -110,7 +110,7 @@ function applyAssertedUrl(raw: ChromeStep, steps: FlowStep[]): void {
   withExpect.expect = { ...withExpect.expect, url: pathname };
 }
 
-export function importChromeRecording(json: unknown): Flow {
+export function importChromeRecording(json: unknown, onSkipped?: (types: string[]) => void): Flow {
   const parsed = chromeRecordingSchema.safeParse(json);
   if (!parsed.success) {
     throw new Error(`invalid Chrome recording: ${parsed.error.issues[0]?.message ?? 'invalid'}`);
@@ -118,6 +118,8 @@ export function importChromeRecording(json: unknown): Flow {
   const recording = parsed.data;
 
   const steps: FlowStep[] = [];
+  const secrets: Record<string, { secret: true }> = {};
+  const skipped: string[] = [];
   let stepIndex = 0;
   let sawNavigate = false;
 
@@ -146,7 +148,14 @@ export function importChromeRecording(json: unknown): Flow {
         break;
       case 'change':
         if (raw.selectors && raw.value !== undefined) {
-          push({ fill: selectorsToTarget(raw.selectors), value: raw.value });
+          const target = selectorsToTarget(raw.selectors);
+          // DevTools exports a password in clear text: it becomes a parameter, never a value in the file.
+          const words = JSON.stringify(target).toLowerCase();
+          if (/passw|contrase|clave|passphrase|\bpin\b|\botp\b|2fa|token|secret|type=.{0,2}password/.test(words)) {
+            const name = `secreto${Object.keys(secrets).length || ''}`;
+            secrets[name] = { secret: true };
+            push({ fill: target, value: `{{${name}}}` });
+          } else push({ fill: target, value: raw.value });
         }
         break;
       case 'keyDown':
@@ -166,13 +175,16 @@ export function importChromeRecording(json: unknown): Flow {
         break;
       }
       default:
-        break; // unknown step type, skipped
+        skipped.push(raw.type);
+        break;
     }
 
     if (steps.length > before) applyAssertedUrl(raw, steps);
   }
 
   const flow: Flow = { name: recording.title ?? 'imported flow', steps };
+  if (Object.keys(secrets).length > 0) flow.params = secrets;
+  onSkipped?.(skipped);
   // Re-validate through the same schema parseFlow uses, via its public API.
   return parseFlow(stringifyFlow(flow));
 }

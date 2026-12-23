@@ -136,9 +136,28 @@ export function installRastroCapture(): void {
   // here avoids recording the same human gesture as two actions.
   const SKIP_CLICK_INPUT_TYPES = new Set(['text', 'password', 'email', 'search', 'number', 'checkbox', 'radio', 'file']);
 
+  // Enter in a field commits it (`change`) and submits its form through a click
+  // the browser makes up (`detail` 0). One gesture, so one step: the value is
+  // sent before the key, and what the key causes is not recorded again.
+  const dirty = new Set<EventTarget>();
+  const flushed = new Map<EventTarget, string>();
+  let lastEnter: { form: Element | null; ts: number } | undefined;
+  const formOf = (el: Element): Element | null => (el as HTMLInputElement).form ?? el.closest('form');
+
+  const onInput = (e: Event): void => {
+    if (e.target) dirty.add(e.target);
+  };
+  const onFocusOut = (e: Event): void => {
+    const el = e.target as HTMLElement | null;
+    if (!el?.isContentEditable || !dirty.delete(el)) return;
+    send('fill', el, el.innerText, false);
+  };
+
   const onClick = (e: Event): void => {
-    const target = e.target as Element | null;
-    if (!target) return;
+    const inner = e.target as Element | null;
+    if (!inner) return;
+    const target = inner.closest('button, a[href], [role="button"], [role="link"], [role="menuitem"], [role="tab"]') ?? inner;
+    if ((e as MouseEvent).detail === 0 && lastEnter && lastEnter.form !== null && formOf(target) === lastEnter.form && Date.now() - lastEnter.ts < 1000) return;
     const tag = target.tagName.toLowerCase();
     if (tag === 'option' || tag === 'select') return;
     if (tag === 'input' && SKIP_CLICK_INPUT_TYPES.has((attr(target, 'type') ?? 'text').toLowerCase())) return;
@@ -155,6 +174,10 @@ export function installRastroCapture(): void {
     const target = e.target as Element | null;
     if (!target) return;
     const tag = target.tagName.toLowerCase();
+    dirty.delete(target);
+    const sent = flushed.get(target);
+    flushed.delete(target);
+    if (sent !== undefined && sent === (target as HTMLInputElement).value) return;
 
     if (tag === 'select') {
       const select = target as HTMLSelectElement;
@@ -195,6 +218,15 @@ export function installRastroCapture(): void {
     if (!target) return;
     const tag = target.tagName.toLowerCase();
     if (tag !== 'input' && tag !== 'textarea') return;
+    if (tag === 'input') {
+      const input = target as HTMLInputElement;
+      if (dirty.delete(target)) {
+        const isPassword = input.type === 'password';
+        send('fill', target, isPassword ? '•••' : input.value, isPassword);
+        flushed.set(target, input.value);
+      }
+      lastEnter = { form: formOf(target), ts: Date.now() };
+    }
     send('press', target, 'Enter', false);
   };
 
@@ -203,6 +235,7 @@ export function installRastroCapture(): void {
     if (!target) return;
     const now = Date.now();
     if (lastSubmitClick && lastSubmitClick.form === target && now - lastSubmitClick.ts < 300) return;
+    if (lastEnter && lastEnter.form === target && now - lastEnter.ts < 1000) return;
     send('submit', target, undefined, false);
   };
 
@@ -210,11 +243,15 @@ export function installRastroCapture(): void {
   document.addEventListener('change', onChange, true);
   document.addEventListener('keydown', onKeydown, true);
   document.addEventListener('submit', onSubmit, true);
+  document.addEventListener('input', onInput, true);
+  document.addEventListener('focusout', onFocusOut, true);
 
   w.__rastroCaptureCleanup = () => {
     document.removeEventListener('click', onClick, true);
     document.removeEventListener('change', onChange, true);
     document.removeEventListener('keydown', onKeydown, true);
     document.removeEventListener('submit', onSubmit, true);
+    document.removeEventListener('input', onInput, true);
+    document.removeEventListener('focusout', onFocusOut, true);
   };
 }

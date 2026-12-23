@@ -6,7 +6,13 @@ import { parseRequestPattern, stepKind } from './format.ts';
 
 // The suffix appended to a URL-assertion path so a path match doesn't also
 // match a longer path that merely starts with it.
-const URL_SUFFIX_LITERAL = "'(\\?|$|#)'";
+const URL_SUFFIX_LITERAL = "'(\\\\?|$|#)'";
+const URL_PREFIX = '^[^/]+//[^/]+';
+
+/** Roles `getByRole` knows. The recorder falls back to the tag name, and `getByRole("span")` never matches. */
+const ARIA_ROLES = new Set('alert alertdialog article banner blockquote button caption cell checkbox columnheader combobox complementary contentinfo definition dialog document feed figure form generic grid gridcell group heading img link list listbox listitem log main marquee math menu menubar menuitem menuitemcheckbox menuitemradio meter navigation none note option paragraph progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem'.split(' '));
+const RESERVED = new Set('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await async arguments eval undefined test expect page process'.split(' '));
+const ident = (name: string): string => (RESERVED.has(name) || /^[0-9]/.test(name) ? `p_${name}` : name);
 
 function cssEscapeIdent(id: string): string {
   // ponytail: covers the punctuation CSS.escape would touch in an element id;
@@ -15,10 +21,11 @@ function cssEscapeIdent(id: string): string {
 }
 
 function baseLocator(target: Target): string {
-  if (target.role && target.name) {
-    return `page.getByRole(${JSON.stringify(target.role)}, { name: ${JSON.stringify(target.name)}, exact: true })`;
+  const role = target.role !== undefined && ARIA_ROLES.has(target.role) ? target.role : undefined;
+  if (role && target.name) {
+    return `page.getByRole(${JSON.stringify(role)}, { name: ${JSON.stringify(target.name)}, exact: true })`;
   }
-  if (target.role) return `page.getByRole(${JSON.stringify(target.role)})`;
+  if (role) return `page.getByRole(${JSON.stringify(role)})`;
   if (target.label) return `page.getByLabel(${JSON.stringify(target.label)})`;
   if (target.testId) return `page.getByTestId(${JSON.stringify(target.testId)})`;
   if (target.placeholder) return `page.getByPlaceholder(${JSON.stringify(target.placeholder)})`;
@@ -43,35 +50,32 @@ export function bundleToLocator(target: Target): string {
   return base.startsWith('page.') ? `${frameExpr}.${base.slice('page.'.length)}` : base;
 }
 
-function escapeRegExpLiteral(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 // S8 (CWE-94): `condition.request` isn't validated as a request pattern (it
 // only needs to match something at run time, see `checkExpect`), so it can
 // contain anything — including a newline that would close the `//` comment
 // this is emitted into and let the rest of the line run as code.
 function commentSafe(text: string): string {
-  return text.replace(/[\r\n]+/g, ' ');
+  return text.replace(/[\r\n\u2028\u2029]+/g, ' ');
 }
 
 function toHaveUrlLine(indent: string, path: string): string {
-  return `${indent}await expect(page).toHaveURL(new RegExp(${JSON.stringify(escapeRegExpLiteral(path))} + ${URL_SUFFIX_LITERAL}));`;
+  return `${indent}await expect(page).toHaveURL(new RegExp(${JSON.stringify(URL_PREFIX + regexSourceForGlob(path, '[^?#]*'))} + ${URL_SUFFIX_LITERAL}));`;
 }
 
 function waitForUrlLine(indent: string, path: string): string {
-  return `${indent}await page.waitForURL(new RegExp(${JSON.stringify(escapeRegExpLiteral(path))} + ${URL_SUFFIX_LITERAL}));`;
+  return `${indent}await page.waitForURL(new RegExp(${JSON.stringify(URL_PREFIX + regexSourceForGlob(path, '[^?#]*'))} + ${URL_SUFFIX_LITERAL}));`;
 }
 
 function valueExprFor(value: string): string {
   const soleParam = /^\{\{\s*([a-zA-Z0-9_]+)\s*\}\}$/.exec(value);
-  if (soleParam) return soleParam[1]!;
+  if (soleParam) return ident(soleParam[1]!);
   if (value.includes('{{')) {
     const body = value
       .replace(/\\/g, '\\\\')
       .replace(/`/g, '\\`')
       .replace(/\$\{/g, '\\${')
-      .replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, '${$1}');
+      .replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, n: string) => `\${${ident(n)}}`);
     return `\`${body}\``;
   }
   return JSON.stringify(value);
@@ -80,8 +84,8 @@ function valueExprFor(value: string): string {
 // A small local mirror of format.ts's glob translation: that one produces a
 // boolean match, this one has to produce the *source text* of a RegExp
 // constructor call embedded in generated code, so it isn't the same function.
-function regexSourceForGlob(glob: string): string {
-  return glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+function regexSourceForGlob(glob: string, any = '.*'): string {
+  return glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, any);
 }
 
 function waitForResponseExpr(pattern: string): string {
@@ -120,7 +124,7 @@ function emitActionLines(indent: string, actionExpr: string, expect: Expect | un
 
 function emitWait(indent: string, wait: { text?: string; url?: string; ms?: number }): string[] {
   const lines: string[] = [];
-  if (wait.text !== undefined) lines.push(`${indent}await expect(page.getByText(${JSON.stringify(wait.text)})).toBeVisible();`);
+  if (wait.text !== undefined) lines.push(`${indent}await expect(page.getByText(${JSON.stringify(wait.text)}).first()).toBeVisible();`);
   if (wait.url !== undefined) lines.push(waitForUrlLine(indent, wait.url));
   if (wait.ms !== undefined) lines.push(`${indent}await page.waitForTimeout(${wait.ms});`);
   return lines;
@@ -128,7 +132,7 @@ function emitWait(indent: string, wait: { text?: string; url?: string; ms?: numb
 
 function emitAssert(indent: string, condition: Condition): string[] {
   if (condition.text !== undefined) {
-    return [`${indent}await expect(page.getByText(${JSON.stringify(condition.text)})).toBeVisible();`];
+    return [`${indent}await expect(page.getByText(${JSON.stringify(condition.text)}).first()).toBeVisible();`];
   }
   if (condition.url !== undefined) return [toHaveUrlLine(indent, condition.url)];
   if (condition.request !== undefined) {
@@ -149,9 +153,9 @@ function emitIf(
 
   const predicate =
     condition.text !== undefined
-      ? `await page.getByText(${JSON.stringify(condition.text)}).isVisible()`
+      ? `await page.getByText(${JSON.stringify(condition.text)}).first().isVisible()`
       : condition.url !== undefined
-        ? `new URL(page.url()).pathname === ${JSON.stringify(condition.url)}`
+        ? `new RegExp(${JSON.stringify(`^${regexSourceForGlob(condition.url)}$`)}).test(new URL(page.url()).pathname)`
         : 'true';
 
   const lines: string[] = [`${indent}if (${predicate}) {`, ...emitSteps(step.then, `${indent}  `, resp)];
@@ -237,13 +241,13 @@ function emitStep(step: FlowStep, indent: string, resp: RespCounter): string[] {
         : spec.region === undefined || spec.region === 'main'
           ? `page.getByRole('main').or(page.locator('body')).first()`
           : `page.locator('body')`;
-      return [`${indent}const ${step.as!} = await ${source}.innerText();`];
+      return [`${indent}const ${ident(step.as!)} = await ${source}.innerText();`];
     }
     case 'capture': {
       // The response has to be awaited before the action that causes it, which
       // a straight translation cannot place; say so instead of guessing.
       const spec = raw['capture'] as CaptureSpec;
-      return [`${indent}// capture ${step.as!}: JSON of ${spec.request}${spec.json ? ` at ${spec.json}` : ''} (not exported: wrap the causing action in page.waitForResponse)`];
+      return [`${indent}// ${commentSafe(`capture ${step.as!}: JSON of ${spec.request}${spec.json ? ` at ${spec.json}` : ''}`)} (not exported: wrap the causing action in page.waitForResponse)`];
     }
   }
 }
@@ -261,7 +265,7 @@ function constsFor(params: Record<string, FlowParam> | undefined): string[] {
   return Object.entries(params).map(([name, def]) => {
     const env = `process.env.${envVarName(name)}`;
     const value = !def.secret && def.default !== undefined ? `${env} ?? ${JSON.stringify(def.default)}` : env;
-    return `const ${name} = ${value};`;
+    return `const ${ident(name)} = ${value};`;
   });
 }
 

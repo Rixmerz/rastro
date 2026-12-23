@@ -4,7 +4,7 @@
 // invalidate; a rename or move keeps it, because the bytes are the same.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensurePrivateDir, routinesStateDir } from '../core/paths.ts';
 
@@ -37,6 +37,11 @@ export function isVerified(hash: string, kind: 'verified' | 'verified-links' = '
 export function markVerified(hash: string, file: string, kind: 'verified' | 'verified-links' = 'verified'): void {
   ensurePrivateDir(join(routinesStateDir(), kind));
   writePrivate(markerPath(kind, hash), `${JSON.stringify({ file, at: new Date().toISOString() })}\n`);
+}
+
+/** The site no longer behaves as recorded: `auto` goes back to the browser until an http run succeeds again. */
+export function unmarkVerified(hash: string, kind: 'verified' | 'verified-links'): void {
+  rmSync(markerPath(kind, hash), { force: true });
 }
 
 export interface RunRecord {

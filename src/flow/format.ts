@@ -535,7 +535,7 @@ const PARAM_PLACEHOLDER = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
 
 export function substitute(value: string, params: Record<string, string>): string {
   return value.replace(PARAM_PLACEHOLDER, (_match, name: string) => {
-    if (!(name in params)) throw new Error(`unknown param ${name}`);
+    if (!Object.hasOwn(params, name)) throw new Error(`unknown param ${name}`);
     return params[name]!;
   });
 }
@@ -626,19 +626,25 @@ function isInterestingRequest(request: RequestRecord): boolean {
 
 const MAX_EXPECTED_REQUESTS = 5;
 
+/** `/notas/17` → `/notas/*` when the page the action started on did not already carry that id: it was created by this very action. */
+function generalizeIds(path: string, before: string): string {
+  const known = new Set(before.split(/[/?&=#]/));
+  return path.split('/').map((s) => (!known.has(s) && (/^\d+$/.test(s) || /^(?=.*\d)[0-9a-f-]{8,}$/i.test(s)) ? '*' : s)).join('/');
+}
+
 export function expectationFromEffects(action: ActionRecord, attributed: RequestRecord[]): Expect | undefined {
   const expect: Expect = {};
 
   if (action.urlAfter !== undefined) {
-    const afterPath = pathnameOf(action.urlAfter);
-    let beforePathAndSearch: string;
-    try {
-      const before = new URL(action.urlBefore);
-      beforePathAndSearch = before.pathname + before.search;
-    } catch {
-      beforePathAndSearch = action.urlBefore;
-    }
-    if (afterPath !== beforePathAndSearch) expect.url = afterPath;
+    const full = (url: string): string => {
+      try {
+        const u = new URL(url);
+        return u.pathname + u.search;
+      } catch {
+        return url;
+      }
+    };
+    if (full(action.urlAfter) !== full(action.urlBefore)) expect.url = generalizeIds(pathnameOf(action.urlAfter), action.urlBefore);
   }
 
   const formatted: string[] = [];
@@ -646,7 +652,7 @@ export function expectationFromEffects(action: ActionRecord, attributed: Request
     if (formatted.length >= MAX_EXPECTED_REQUESTS) break;
     if (request.status === undefined || !isInterestingRequest(request)) continue;
     const klass = `${Math.floor(request.status / 100)}xx`;
-    const entry = `${request.method.toUpperCase()} ${pathnameOf(request.url)} ${klass}`;
+    const entry = `${request.method.toUpperCase()} ${generalizeIds(pathnameOf(request.url), action.urlBefore)} ${klass}`;
     if (!formatted.includes(entry)) formatted.push(entry);
   }
   if (formatted.length > 0) expect.requests = formatted;
@@ -710,10 +716,10 @@ export function actionsToFlow(
 
     switch (action.kind) {
       case 'open':
-        step = { open: action.urlAfter ?? action.urlBefore };
+        step = { open: action.value ?? action.urlAfter ?? action.urlBefore };
         break;
       case 'goto':
-        step = { goto: action.urlAfter ?? action.urlBefore };
+        step = { goto: action.value ?? action.urlAfter ?? action.urlBefore };
         break;
       case 'back':
         step = { back: true };
