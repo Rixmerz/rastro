@@ -66,7 +66,7 @@ async function runOverHttp(routine: Routine, params: Record<string, unknown>, se
 
   const paths = sessionPaths(session);
   ensurePrivateDir(paths.root);
-  return withSessionLock(`${paths.cookies}.lock`, () => replayLocked(routine, params, session, values, secret, fetchImpl));
+  return withSessionLock(`${paths.cookies}.lock`, () => replayLocked(routine, session, values, secret, fetchImpl));
 }
 
 /** One HTTP run per session at a time: two would start from the same cookies,
@@ -98,7 +98,7 @@ function alive(lock: string): boolean {
   }
 }
 
-async function replayLocked(routine: Routine, params: Record<string, unknown>, session: string, values: Record<string, string>, secret: string[], fetchImpl?: typeof fetch): Promise<RoutineResult> {
+async function replayLocked(routine: Routine, session: string, values: Record<string, string>, secret: string[], fetchImpl?: typeof fetch): Promise<RoutineResult> {
   const link = routine.link!;
   const recipe = link.recipe!;
   const paths = sessionPaths(session);

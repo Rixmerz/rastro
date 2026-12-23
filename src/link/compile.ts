@@ -37,7 +37,7 @@ export interface CompileInput {
   /** Session cookies when the run ended. */
   cookies: { name: string; value: string }[];
   /** True when `text` contains a value the daemon knows to be secret. */
-  /** Valores escritos tal cual en los pasos del flujo. */
+  /** Values written literally in the flow steps. */
   literals?: string[];
   containsSecret(text: string): boolean;
   /** The flow's `expect.requests` patterns: the writes its author said matter. */
@@ -464,7 +464,7 @@ export function compileRecipe(input: CompileInput): Recipe {
       return bound;
     };
 
-    /** Un id dentro del NOMBRE de un campo (grade[2456], q8123:1_answer) o de una clave JSON. */
+    /** An id inside the NAME of a field (grade[2456], q8123:1_answer) or of a JSON key. */
     const bindName = (text: string): string =>
       (noteTemplate(text), text).split(/([A-Za-z0-9_-]+)/).map((seg, k) => {
         if (k % 2 === 0 || !/\d{3,}/.test(seg)) return seg;

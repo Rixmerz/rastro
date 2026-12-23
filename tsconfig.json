@@ -9,6 +9,8 @@
       "DOM.Iterable"
     ],
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": false,
     "outDir": "dist",

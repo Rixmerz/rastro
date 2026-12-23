@@ -468,7 +468,7 @@ describe('flow conditionals', () => {
           steps: [
             { open: `${server.origin}/login`, id: 's1' },
             {
-              if: { text: 'texto que no existe en la página' },
+              if: { text: 'text that is not on the page' },
               then: [{ fill: { label: 'Email' }, value: 'a@b.com', id: 's2a' }],
               else: [{ goto: `${server.origin}/help`, id: 's2b' }],
               id: 's2',

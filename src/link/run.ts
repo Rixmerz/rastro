@@ -254,7 +254,7 @@ export async function runRecipe(recipe: Recipe, opts: HttpRunOptions): Promise<H
       }
     } catch (err) {
       if (err instanceof RastroError && writes.length === 0) throw err;
-      // Solo estos fallos ocurren con certeza antes de que salga un byte de la petición.
+      // Only these failures are certain to happen before a byte of the request leaves.
       const code = (err as { cause?: { code?: string } }).cause?.code ?? '';
       if (write && write.status === undefined && /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|CERT_|DEPTH_|ERR_TLS|ERR_INVALID)/.test(code)) writes.pop();
       const reason = err instanceof Error ? err.message : String(err);

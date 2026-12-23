@@ -52,17 +52,17 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "playwright-core": "1.63.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "playwright-core": "1.66.1",
     "yaml": "^2.9.1",
-    "zod": "^4.6.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^22.20.2",
-    "eslint": "^10.10.0",
+    "@types/node": "^22.20.8",
+    "eslint": "^10.17.0",
     "typescript": "^5.9.3",
-    "typescript-eslint": "^8.70.0",
-    "vitest": "^5.0.0"
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2"
   }
 }
