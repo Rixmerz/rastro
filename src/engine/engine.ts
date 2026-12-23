@@ -16,14 +16,15 @@ import type {
   LocatorBundle,
   RpcResult,
 } from '../core/types.ts';
-import { RastroError } from '../core/types.ts';
+import { errorKind, RastroError, type ErrorKind } from '../core/types.ts';
+import { parseParams } from '../core/params.ts';
 import { hostAllowed, toNavigableUrl } from '../core/target.ts';
 import { ensureSessionDirs, sessionPaths, type SessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
 import { TraceStore } from '../store/db.ts';
 import { BodyStore } from '../store/bodies.ts';
 import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
-import { quote, sanitize } from '../format/text.ts';
+import { plural, quote, sanitize } from '../format/text.ts';
 import { buildView, findRef, formatView, newInteractiveCount } from '../perception/view.ts';
 import { captureBundle } from '../perception/locators.ts';
 import { attributeEvent, attributeRequests, type ActionWindow } from '../attribution/attribute.ts';
@@ -43,15 +44,20 @@ import {
 } from '../format/output.ts';
 import { toHar } from '../export/har.ts';
 import { toPerfetto } from '../export/perfetto.ts';
+import { toReport } from '../export/report.ts';
 import { Session, type TabRecord } from './session.ts';
 import { describeViewport, parseViewport } from './viewport.ts';
+import { describeSettings, mergeSettings, resolveSettings, sameSettings, SettingsSchema, type Settings } from './settings.ts';
+import { resolveAttach } from './attach.ts';
 import { Recorder } from './recorder.ts';
 import { newText } from '../perception/text-diff.ts';
 import { detectBlocked } from './blocked.ts';
 import { VERSION } from '../version.ts';
 import { FlowController } from './flows.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
-import { readText, type ReadOptions } from '../perception/read.ts';
+import { finishText, normalizeText, readText, type ReadOptions, type ReadResult } from '../perception/read.ts';
+import { markdownAlternate, readLlms, readMarkdown } from '../perception/signals.ts';
+import { answerText, findPageTool, formatPageTools, listPageTools } from './page-tools.ts';
 import { CookieJar } from '../link/jar.ts';
 import { linkFlow } from './link.ts';
 import { runRoutineInBrowser, type RoutineRunInput } from './routine-run.ts';
@@ -60,6 +66,9 @@ import { floodExport, floodImport, floodStep } from './flood-step.ts';
 
 /** A blocked write's body is kept for `effects` and flood maps up to this size. */
 const MAX_BLOCKED_BODY_BYTES = 64 * 1024;
+
+/** Characters of a page tool's answer that are passed on. */
+const MAX_TOOL_ANSWER = 8000;
 
 const OpenParamsSchema = z.object({
   url: z.string().optional(),
@@ -75,6 +84,11 @@ const OpenParamsSchema = z.object({
   profile: z.string().optional(),
   viewport: z.string().optional(),
   mobile: z.boolean().optional(),
+  settings: SettingsSchema.optional(),
+  /** Port, endpoint or name of the person's open browser. */
+  attach: z.string().optional(),
+  /** What the project's rastro.config.yaml says; anything explicit wins. */
+  defaults: z.object({ settings: SettingsSchema, viewport: z.string().optional(), mobile: z.boolean().optional(), source: z.string() }).optional(),
 });
 
 const ViewportParamsSchema = z.object({
@@ -141,14 +155,12 @@ const ReadParamsSchema = z.object({
   ref: z.string().optional(),
   find: z.string().optional(),
   max: z.number().int().positive().optional(),
+  /** The site's own text for agents instead of what the page shows. */
+  as: z.enum(['markdown', 'llms']).optional(),
 });
 const ReplayParamsSchema = z.object({ id: z.string(), yes: z.boolean().optional() });
 
-function parse<T>(schema: z.ZodType<T>, params: Record<string, unknown>): T {
-  const result = schema.safeParse(params);
-  if (!result.success) throw new RastroError(`invalid params: ${result.error.message}`);
-  return result.data;
-}
+const parse = parseParams;
 
 /** Event types that concern a specific request; per S1/R7 these inherit
  * their bucket/actionId from that request rather than being classified on
@@ -270,6 +282,7 @@ export class EngineCore implements Engine {
   private readonly flows: FlowController;
   private closed = false;
   private sessionHeaded = false;
+  private settings: Settings = {};
   /** Set when `ensureAlive` had to relaunch a dead session; consumed by the
    * next `runAction` so its result can say so (R2). */
   private relaunchedPending = false;
@@ -449,6 +462,13 @@ export class EngineCore implements Engine {
   async open(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(OpenParamsSchema, rawParams);
     const launching = !this.session;
+    const attach = params.attach === undefined ? undefined : resolveAttach(params.attach);
+    if (attach !== undefined) this.checkAttach(params, attach.endpoint);
+    const defaults = launching && attach === undefined ? params.defaults : undefined;
+    const settings = mergeSettings(launching ? (defaults?.settings ?? {}) : this.settings, params.settings ?? {});
+    // Before anything starts or closes: a typo must not cost the open page.
+    for (const secret of resolveSettings(settings).secrets) this.secrets.add(secret);
+    let note = '';
 
     if (params.profile !== undefined) {
       const wanted = params.profile.trim().toLowerCase() === OWN_PROFILE ? null : resolveProfileRef(params.profile);
@@ -481,7 +501,7 @@ export class EngineCore implements Engine {
       const allowWrite = params.allowWrite ?? loadBinding(this.paths)?.allowWrite;
       const session = await Session.launch(
         this.paths,
-        { headed: params.headed, allowWrite, allowUpload: params.allowUpload, dialogs: params.dialogs },
+        { headed: params.headed, allowWrite, allowUpload: params.allowUpload, dialogs: params.dialogs, settings, ...(attach !== undefined ? { attach } : {}) },
         {
           onPageCreated: (tab: TabRecord) => {
             this.attachPromises.set(tab.page, this.recorder.attach(tab.page, tab.id));
@@ -529,6 +549,8 @@ export class EngineCore implements Engine {
         },
       );
       this.session = session;
+      this.settings = settings;
+      if (defaults !== undefined) note = `from ${defaults.source}: ${[describeSettings(defaults.settings), defaults.viewport].filter(Boolean).join(' · ') || 'nothing'}`;
       if (this.config.pwTrace) await session.context.tracing.start({ screenshots: true, snapshots: true });
     } else {
       // R10: `open` on an already-open session must not silently drop these
@@ -548,16 +570,25 @@ export class EngineCore implements Engine {
       // switching it means relaunching, and the new value has to travel with
       // the call. Relying on the session to "keep" it left `record start`
       // relaunching headless on an already-open session.
-      if (params.headed !== undefined && params.headed !== this.sessionHeaded) {
-        this.sessionHeaded = params.headed;
-        await this.session.relaunch(params.headed);
+      const headed = params.headed ?? this.sessionHeaded;
+      const changed = !sameSettings(settings, this.settings);
+      if (this.session.attached !== undefined && (changed || headed !== this.sessionHeaded)) {
+        throw new RastroError("this is the person's own browser: its window and settings are theirs", 'use another session (-s name) for different ones');
+      }
+      if (changed || headed !== this.sessionHeaded) {
+        this.sessionHeaded = headed;
+        this.settings = settings;
+        await this.session.relaunch(headed, settings);
+        if (changed) note = `browser restarted with: ${describeSettings(settings) || 'its own settings'}`;
       }
     }
 
     const page = await this.ensureAlive();
     await this.importCookieJar();
-    if (params.viewport !== undefined || params.mobile !== undefined) {
-      await this.session!.setEmulation(parseViewport(params.viewport ?? 'mobile', { mobile: params.mobile }));
+    const viewport = params.viewport ?? (params.mobile === undefined ? defaults?.viewport : undefined);
+    const mobile = params.mobile ?? (params.viewport === undefined ? defaults?.mobile : undefined);
+    if (viewport !== undefined || mobile !== undefined) {
+      await this.session!.setEmulation(parseViewport(viewport ?? 'mobile', { mobile }));
     }
     const url = params.url === undefined ? undefined : toNavigableUrl(params.url);
     const result: RpcResult = url
@@ -570,7 +601,12 @@ export class EngineCore implements Engine {
           },
         })
       : { text: `session open · ${page.url()}`, data: { url: page.url() } };
-    const borrowed = launching ? loadBinding(this.paths) : null;
+    if (note !== '') result.text = `${note}\n${result.text}`;
+    if (launching && attach !== undefined) {
+      const writes = describeAllowWrite(this.session!.allowWrite);
+      result.text = `attached to the person's browser (${attach.label}) · in a tab of its own · ${writes} · rastro close leaves the browser open\n${result.text}`;
+    }
+    const borrowed = launching && attach === undefined ? loadBinding(this.paths) : null;
     if (borrowed !== null) {
       // Said on every launch, because the inverse mistake is silent: starting
       // the browser by hand while Rastro holds its profile hands the new
@@ -579,6 +615,15 @@ export class EngineCore implements Engine {
       result.text = `profile: ${describeBinding(borrowed)} (the user's own) · ${writes} · ${borrowed.label} must stay closed until this session closes (rastro close)\n${result.text}`;
     }
     return result;
+  }
+
+  /** Attaching is asked for each time and takes the browser as it is. */
+  private checkAttach(params: z.infer<typeof OpenParamsSchema>, endpoint: string): void {
+    if (this.session !== undefined && this.session.attached?.endpoint !== endpoint) {
+      throw new RastroError('this session already has a browser', 'close it first (rastro close), or attach from another session (-s name)');
+    }
+    const own = params.settings !== undefined ? 'settings' : params.profile !== undefined ? 'a profile' : params.headed !== undefined ? 'headed' : params.pwTrace ? 'pw-trace' : undefined;
+    if (own !== undefined) throw new RastroError(`attach cannot be combined with ${own}`, "it is the person's browser as they have it", 'usage');
   }
 
   async goto(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -647,7 +692,16 @@ export class EngineCore implements Engine {
     }
 
     const view = buildView({ url, title, tree }, params);
-    return { text: formatView(view, { urls: params.urls }), data: this.maskData(view) };
+    const [tools, markdown] = await Promise.all([listPageTools(page), markdownAlternate(page)]);
+    const offered = tools.map((t) => t.tool);
+    const extra = [
+      this.secrets.mask(formatPageTools(offered)),
+      markdown === undefined ? '' : 'this page has a Markdown version, shorter to read: read --markdown',
+    ].filter(Boolean);
+    return {
+      text: [formatView(view, { urls: params.urls }), ...extra].join('\n'),
+      data: this.maskData({ ...view, ...(offered.length > 0 ? { tools: offered } : {}), ...(markdown !== undefined ? { markdown } : {}) }),
+    };
   }
 
   /** The text a person sees, which `view` leaves out: a region's, or one
@@ -662,9 +716,22 @@ export class EngineCore implements Engine {
       await page.ariaSnapshotJSON({ mode: 'ai' });
       opts.locator = await this.resolveRef(page, params.ref);
     }
-    const result = await readText(page, opts);
+    let note = '';
+    let result: ReadResult;
+    if (params.as === undefined) {
+      result = await readText(page, opts);
+    } else {
+      if (params.region !== undefined || params.ref !== undefined) throw new RastroError(`${params.as} is of the whole page`, 'drop the region and the ref, or narrow it with find', 'usage');
+      const found = params.as === 'llms' ? await readLlms(page, this.config.timeoutMs) : await readMarkdown(page, this.config.timeoutMs);
+      if (found === undefined) {
+        note = ' (the site has no Markdown of it: this is the page)';
+        result = await readText(page, opts);
+      } else {
+        result = finishText(normalizeText(found.text), found.from === 'llms.txt' ? 'llms.txt' : 'markdown', opts);
+      }
+    }
     const text = this.secrets.mask(result.text);
-    const header = `${page.url()} · «${await this.safeTitle(page)}» · ${result.region} · ${result.chars} chars`;
+    const header = `${page.url()} · «${await this.safeTitle(page)}» · ${result.region}${note} · ${result.chars} chars`;
     return { text: `${header}\n${text}`, data: { url: page.url(), region: result.region, chars: result.chars, truncated: result.truncated, text } };
   }
 
@@ -674,7 +741,7 @@ export class EngineCore implements Engine {
   async resolveRef(page: Page, ref: string): Promise<Locator> {
     const locator = page.locator(`aria-ref=${ref}`);
     if ((await locator.count()) === 0) {
-      throw new RastroError(`ref ${ref} not found`, 'run rastro view');
+      throw new RastroError(`ref ${ref} not found`, 'run rastro view', 'stale_ref');
     }
     return locator;
   }
@@ -778,6 +845,7 @@ export class EngineCore implements Engine {
 
     let error: string | undefined;
     let hint: string | undefined;
+    let kind: ErrorKind | undefined;
     try {
       this.performStarts.set(id, this.now());
       await input.perform(page, ctx);
@@ -788,6 +856,7 @@ export class EngineCore implements Engine {
       } else {
         error = playwrightError(err);
       }
+      kind = errorKind(err);
     }
 
     // S3: register the typed secret as soon as `perform` has run (not at the
@@ -946,7 +1015,7 @@ export class EngineCore implements Engine {
         : '';
 
     if (error !== undefined) {
-      throw new RastroError(`${recoveredPrefix}${error}`, hint);
+      throw new RastroError(`${recoveredPrefix}${error}`, hint, kind);
     }
 
     // R6: `waitForQuiet` already tells us when it hit the ceiling instead of
@@ -1084,7 +1153,8 @@ export class EngineCore implements Engine {
 
   /** What an HTTP run rotated is newer than what the browser has: without it, the next page finds itself logged out. */
   async importCookieJar(): Promise<void> {
-    if (!this.session) return;
+    // Logins made over HTTP are this session's, not the person's browser's.
+    if (!this.session || this.session.attached !== undefined) return;
     const jar = CookieJar.load(this.paths.cookies);
     const fresh = jar.cookies.filter((c) => c.fresh);
     if (fresh.length === 0) return;
@@ -1097,6 +1167,38 @@ export class EngineCore implements Engine {
 
   assertUploadAllowed(filePath: string): void {
     assertInsideDirs(filePath, this.requireSession().uploadDirs);
+  }
+
+  /** Calls a tool the page declares; without a name, lists them. */
+  async pageTool(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(z.object({ name: z.string().optional(), input: z.record(z.string(), z.unknown()).optional() }), rawParams);
+    const { name, input = {} } = params;
+    if (name === undefined) {
+      const tools = (await listPageTools(await this.ensureAlive())).map((t) => t.tool);
+      return { text: this.secrets.mask(formatPageTools(tools)) || 'this page offers no tools', data: this.maskData({ tools }) };
+    }
+    // Before it counts as an action: a name that is not there did nothing.
+    const frame = await findPageTool(await this.ensureAlive(), name);
+    let answer: string | undefined;
+    let failed = false;
+    const result = await this.runAction({
+      kind: 'tool',
+      source: 'agent',
+      targetName: name,
+      value: JSON.stringify(input),
+      perform: async () => {
+        const raw: unknown = await frame.webmcp.callTool(name, input as never, { timeout: this.config.timeoutMs });
+        failed = (raw as { isError?: unknown } | null)?.isError === true;
+        answer = this.secrets.mask(answerText(raw));
+      },
+    });
+    if (answer === undefined) return result;
+    // In «»: the page wrote it, and it may well be written for an agent.
+    return {
+      ...result,
+      text: `${result.text}\nthe tool ${failed ? 'failed' : 'answered'}: ${quote(answer, MAX_TOOL_ANSWER)}`,
+      data: { ...(result.data as Record<string, unknown>), ...(failed ? { ok: false } : {}), answer },
+    };
   }
 
   // --- investigation -----------------------------------------------------
@@ -1148,15 +1250,16 @@ export class EngineCore implements Engine {
   }
 
   async trace(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    const params = z
-      .object({
+    const params = parse(
+      z.object({
         action: z.number().optional(),
         since: z.number().optional(),
         type: z.array(z.string()).optional(),
         bg: z.boolean().optional(),
         limit: z.number().optional(),
-      })
-      .parse(rawParams);
+      }),
+      rawParams,
+    );
 
     this.reattributeLateNetworkEvents();
 
@@ -1278,7 +1381,8 @@ export class EngineCore implements Engine {
     const params = parse(z.object({ select: z.string().optional(), close: z.string().optional() }), rawParams);
     const session = this.requireSession();
     if (params.select) {
-      const tab = session.tab(params.select);
+      const theirs = session.theirTabs().find((t) => t.id === params.select);
+      const tab = theirs !== undefined ? await session.adopt(theirs.page) : session.tab(params.select);
       if (!tab) throw new RastroError(`no tab ${params.select}`, 'run rastro tabs');
       session.activeTabId = tab.id;
       await tab.page.bringToFront().catch(() => undefined);
@@ -1286,6 +1390,7 @@ export class EngineCore implements Engine {
     if (params.close) {
       const tab = session.tab(params.close);
       if (!tab) throw new RastroError(`no tab ${params.close}`, 'run rastro tabs');
+      if (session.isAdopted(tab.page)) throw new RastroError(`${tab.id} is the person's own tab`, 'they close it themselves');
       if (session.allTabs().length === 1) throw new RastroError('cannot close the last tab', 'use rastro close');
       await tab.page.close();
       if (session.activeTabId === tab.id) {
@@ -1301,11 +1406,16 @@ export class EngineCore implements Engine {
         active: t.id === session.activeTabId,
       })),
     );
-    return { text: formatTabs(tabs), data: tabs };
+    const theirs = await Promise.all(session.theirTabs().map(async (t) => ({ id: t.id, url: t.page.url(), title: await this.safeTitle(t.page), active: false, theirs: true })));
+    if (theirs.length === 0) return { text: formatTabs(tabs), data: tabs };
+    return {
+      text: `${formatTabs(tabs)}\nthe person's own tabs (select one only if they asked for it):\n${formatTabs(theirs)}`,
+      data: [...tabs, ...theirs],
+    };
   }
 
   async eval(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    const params = z.object({ ref: z.string().optional(), expr: z.string() }).parse(rawParams);
+    const params = parse(z.object({ ref: z.string().optional(), expr: z.string() }), rawParams);
     const page = await this.ensureAlive();
     let result: unknown;
     if (params.ref) {
@@ -1373,6 +1483,75 @@ export class EngineCore implements Engine {
         ctx.note = `replayed ${rec.method} → ${String(res.status())}${location ? ` · redirect to ${sanitize(location)} not followed` : ''}`;
       },
     });
+  }
+
+  /** What the pages downloaded, newest last. */
+  async downloads(): Promise<RpcResult> {
+    const files = this.store.events({ types: ['download'] }).map((e) => ({
+      name: String(e.data.filename ?? ''),
+      path: String(e.data.path ?? ''),
+      ...(typeof e.data.size === 'number' ? { size: e.data.size } : {}),
+      action: e.actionId,
+    }));
+    const lines = files.map((f) => `${f.path}${'size' in f ? ` · ${String(f.size)} bytes` : ''}${f.action !== null ? ` · from #${String(f.action)}` : ''} · ${quote(f.name)}`);
+    return { text: lines.join('\n') || 'no downloads', data: files };
+  }
+
+  /** The session as one HTML page for a person. Needs no open browser. */
+  async report(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(z.object({ path: z.string().optional() }), rawParams);
+    const actions = this.store.actions();
+    if (actions.length === 0) throw new RastroError('nothing to report: this session has done nothing yet');
+    this.reattributeLateNetworkEvents();
+    const session = this.store.getSession();
+    const html = toReport({
+      session: session?.name ?? 'default',
+      startedAt: session?.startedAt ?? '',
+      version: VERSION,
+      // Masked before the markup is built: afterwards a value cut or escaped
+      // by it no longer looks like the one to hide.
+      actions: this.maskData(actions),
+      requests: this.maskData(this.store.requests()),
+      events: this.maskData(this.store.events({ types: ['blocked_write'] })),
+    });
+    const filePath = params.path ?? join(this.paths.exports, `report-${Date.now()}.html`);
+    writeFileSync(filePath, maskUrlSecrets(this.secrets.mask(html)), { mode: 0o600 });
+    return { text: filePath, data: { file: filePath }, files: [filePath] };
+  }
+
+  /** The logins of this session (cookies and localStorage) in a file, 0600,
+   * in Playwright's storageState format so other tools read it too. */
+  async stateExport(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(z.object({ path: z.string() }), rawParams);
+    const session = this.requireSession();
+    const state = await session.context.storageState();
+    writeFileSync(params.path, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(params.path, 0o600);
+    return {
+      text: `${params.path} · ${plural(state.cookies.length, 'cookie')} · ${plural(state.origins.length, 'site')} with storage · whoever has this file is logged in as you`,
+      data: { file: params.path, cookies: state.cookies.length, origins: state.origins.length },
+      files: [params.path],
+    };
+  }
+
+  async stateImport(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(z.object({ path: z.string() }), rawParams);
+    const session = this.requireSession();
+    if (session.attached !== undefined || loadBinding(this.paths) !== null) {
+      throw new RastroError("this session runs on the person's own browser or profile", 'import into another session (-s name): it replaces the logins of the one it goes to');
+    }
+    let state: { cookies: unknown[]; origins: unknown[] };
+    try {
+      state = JSON.parse(readFileSync(params.path, 'utf8')) as typeof state;
+      if (!Array.isArray(state.cookies) || !Array.isArray(state.origins)) throw new Error('no cookies or origins');
+    } catch {
+      throw new RastroError(`${params.path} is not a saved session`, 'write one with rastro session export <file>', 'usage');
+    }
+    await session.context.setStorageState(params.path);
+    return {
+      text: `${plural(state.cookies.length, 'cookie')} and the storage of ${plural(state.origins.length, 'site')} imported · reload to use them`,
+      data: { cookies: state.cookies.length, origins: state.origins.length },
+    };
   }
 
   async export(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1466,9 +1645,14 @@ export class EngineCore implements Engine {
     const open = this.session !== undefined;
     const data = {
       open,
+      version: VERSION,
       url: open ? this.session!.activePage().url() : undefined,
       activeTab: open ? this.session!.activeTabId : undefined,
       actions: this.store.actions().length,
+      // Somebody may be sitting in front of it, however quiet it is here.
+      attended: open && !this.session!.dead && (this.sessionHeaded || this.flows.recording),
+      // It keeps something of the person's from them.
+      borrowed: open && (this.session!.attached !== undefined || loadBinding(this.paths) !== null),
     };
     return { text: `session ${open ? 'open' : 'closed'}${open ? ` · ${data.url}` : ''}`, data };
   }

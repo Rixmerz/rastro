@@ -103,7 +103,12 @@ export async function readText(page: Page, opts: ReadOptions = {}): Promise<Read
     }
   }
 
-  let text = normalizeText(raw);
+  return finishText(normalizeText(raw), region, opts);
+}
+
+/** `find` and `max`, the same for whatever text was read. */
+export function finishText(full: string, region: string, opts: Pick<ReadOptions, 'find' | 'max'>): ReadResult {
+  let text = full;
   if (opts.find) {
     text = filterLines(text, opts.find);
     if (text === '') throw new RastroError(`"${opts.find}" is not in the ${region} text`, 'try another --region, or rastro read with no --find');

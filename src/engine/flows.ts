@@ -13,6 +13,7 @@ import { z } from 'zod';
 import type { Frame, Page } from 'playwright-core';
 import type { ActionRecord, LocatorBundle, RequestRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
+import { parseParams } from '../core/params.ts';
 import { actionsToFlow, parseFlow, stringifyFlow, type Flow, type FlowStep } from '../flow/format.ts';
 import { flowToPlaywright } from '../flow/export-playwright.ts';
 import { importChromeRecording } from '../flow/import-chrome.ts';
@@ -43,11 +44,7 @@ const FlowRunSchema = z.object({
 const FlowExportSchema = z.object({ file: z.string(), out: z.string().optional(), format: z.literal('playwright') });
 const FlowImportSchema = z.object({ file: z.string(), out: z.string() });
 
-function parse<T>(schema: z.ZodType<T>, params: Record<string, unknown>): T {
-  const result = schema.safeParse(params);
-  if (!result.success) throw new RastroError(`invalid params: ${result.error.message}`);
-  return result.data;
-}
+const parse = parseParams;
 
 /** Renumbers a step list's `id`s sequentially, used when combining a
  * continued flow's untouched prefix with newly captured steps. */
@@ -139,6 +136,10 @@ export class FlowController {
 
   constructor(core: EngineCore) {
     this.core = core;
+  }
+
+  get recording(): boolean {
+    return this.capturing;
   }
 
   // --- human capture -----------------------------------------------------

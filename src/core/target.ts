@@ -106,3 +106,10 @@ export function hostAllowed(host: string, allowlist: string[]): boolean {
     return normalizedHost === allowed || normalizedHost.endsWith(`.${allowed}`);
   });
 }
+
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/** This machine, by the names a URL or `--host` gives it. */
+export function isLoopback(host: string): boolean {
+  return LOOPBACK.has(host.replace(/^\[|\]$/g, ''));
+}
