@@ -40,15 +40,15 @@ const SAMPLE: AriaNode[] = [
               { role: 'textbox', name: 'Pass', ref: 'e9' },
               {
                 role: 'combobox',
-                name: 'Pais',
+                name: 'Country',
                 ref: 'e10',
                 children: [{ role: 'option', name: 'CL', selected: true }],
               },
-              { role: 'checkbox', name: 'Recordar', ref: 'e11' },
-              { role: 'button', name: 'Entrar', ref: 'e12' },
+              { role: 'checkbox', name: 'Remember me', ref: 'e11' },
+              { role: 'button', name: 'Sign in', ref: 'e12' },
             ],
           },
-          { role: 'paragraph', ref: 'e13', text: 'texto' },
+          { role: 'paragraph', ref: 'e13', text: 'text' },
         ],
       },
       {
@@ -108,7 +108,7 @@ describe('formatView — sample page', () => {
       [
         'https://example.test/login · «Login»',
         'nav: [e3] link «X» · [e4] link «Y»',
-        'main: [e8] textbox «Email» · [e9] textbox «Pass» · [e10] combobox «Pais» =«CL» · [e11] checkbox «Recordar» · [e12] button «Entrar»',
+        'main: [e8] textbox «Email» · [e9] textbox «Pass» · [e10] combobox «Country» =«CL» · [e11] checkbox «Remember me» · [e12] button «Sign in»',
         'footer: [e15] link «Z»',
       ].join('\n'),
     );
@@ -127,9 +127,9 @@ describe('region collapsing', () => {
     const view = buildView({ url: 'https://example.test/', title: 'Home', tree: nav42() });
     expect(view.regions).toHaveLength(1);
     expect(view.regions[0]).toMatchObject({ name: 'nav', collapsed: true });
-    expect(view.regions[0]?.preview).toHaveLength(5);
+    expect(view.regions[0]?.preview).toHaveLength(8);
     const text = formatView(view);
-    expect(text).toMatch(/^nav: \[e\d+\] link «.+» · .* · \+37 more \(42 links; rastro view --region nav or --find <text>\)$/m);
+    expect(text).toMatch(/^nav: \[e\d+\] link «.+» · .* · \+34 more \(34 links; rastro view --region nav or --find <text>\)$/m);
   });
 
   test('collapsed preview lists form controls before links and singular counts', () => {
@@ -138,30 +138,31 @@ describe('region collapsing', () => {
         role: 'generic',
         ref: 'e1',
         children: [
-          ...Array.from({ length: 12 }, (_, i) => ({ role: 'link', name: `L${i}`, ref: `e${i + 2}` })),
-          { role: 'textbox', name: 'Buscar', ref: 'e99' },
+          ...Array.from({ length: 30 }, (_, i) => ({ role: 'link', name: `L${i}`, ref: `e${i + 2}` })),
+          { role: 'textbox', name: 'Search', ref: 'e99' },
+          { role: 'button', name: 'Go', ref: 'e98' },
         ],
       },
     ];
     const text = formatView(buildView({ url: 'https://example.test/', title: 'Home', tree }));
-    expect(text).toContain('page: [e99] textbox «Buscar» · [e2] link «L0»');
-    expect(text).toContain('(12 links · 1 textbox;');
+    expect(text).toContain('page: [e99] textbox «Search» · [e98] button «Go» · [e2] link «L0»');
+    expect(text).toContain('+24 more (24 links;');
   });
 
-  test('--region nav expands all 42, one per line', () => {
+  test('--region nav lists 40 of its 42, and --from the rest', () => {
     const view = buildView({ url: 'https://example.test/', title: 'Home', tree: nav42() }, { region: 'nav' });
     expect(view.regions[0]?.collapsed).toBe(false);
-    expect(view.regions[0]?.items).toHaveLength(42);
-    const text = formatView(view, { expanded: true });
-    const lines = text.split('\n');
+    expect(view.regions[0]?.items).toHaveLength(40);
+    const lines = formatView(view).split('\n');
     expect(lines[1]).toBe('nav:');
-    expect(lines).toContain('  [e1] link «Link 0»');
-    // one item per line, indented by two spaces
-    expect(lines.filter((l) => l.startsWith('  [e')).length).toBe(42);
+    expect(lines[2]).toMatch(/^ {2}\[e1\] link «Link 0» · /);
+    expect(lines.at(-1)).toBe('  1-40 of 42 (next: --from 41, or --find <text>)');
+    const rest = buildView({ url: 'https://example.test/', title: 'Home', tree: nav42() }, { region: 'nav', from: 41 });
+    expect(rest.regions[0]?.items.map((i) => i.name)).toEqual(['Link 40', 'Link 41']);
   });
 
-  test('a region at exactly the threshold (8) is not collapsed', () => {
-    const links: AriaNode[] = Array.from({ length: 8 }, (_, i) => ({
+  test('a region at exactly the threshold (25) is not collapsed', () => {
+    const links: AriaNode[] = Array.from({ length: 25 }, (_, i) => ({
       role: 'link',
       name: `L${i}`,
       ref: `e${i + 1}`,
@@ -173,7 +174,7 @@ describe('region collapsing', () => {
 
 describe('find filter', () => {
   test('matches by substring, case-insensitive', () => {
-    const view = buildView({ url: 'u', title: 't', tree: SAMPLE }, { find: 'entrar' });
+    const view = buildView({ url: 'u', title: 't', tree: SAMPLE }, { find: 'sign in' });
     expect(view.regions).toHaveLength(1);
     expect(view.regions[0]?.items.map((i) => i.ref)).toEqual(['e12']);
   });

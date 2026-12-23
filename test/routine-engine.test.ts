@@ -31,7 +31,7 @@ function writeLoginFlow(): void {
     `name: rt-login
 steps:
   - open: ${server.origin}/rt/login
-  - click: { role: button, name: Entrar }
+  - click: { role: button, name: Sign in }
     expect: { url: /rt/form }
 `,
   );
@@ -49,9 +49,9 @@ params:
   title: { type: string, description: the note title }
 steps:
   - open: ${server.origin}/rt/form
-  - fill: { role: textbox, name: Título }
+  - fill: { role: textbox, name: Title }
     value: "{{title}}"
-  - click: { role: button, name: Guardar }
+  - click: { role: button, name: Save }
     expect: { url: /rt/notes/* }
 ${extraSteps}`;
   const file = join(flowsDir, `${name}.yaml`);
@@ -112,15 +112,15 @@ test(
       // Log in first, so the write happens in the first attempt. The write
       // guard would block this post under the caller's own list, so widen it
       // for the login and put it back.
-      await engine.open({ allowWrite: ['a.example', '127.0.0.1'] });
+      await engine.allow({ write: ['127.0.0.1'] });
       await engine.goto({ url: `${server.origin}/rt/login` });
       const page = engine.session!.activePage();
-      await page.getByRole('button', { name: 'Entrar' }).click();
+      await page.getByRole('button', { name: 'Sign in' }).click();
       await page.waitForURL(/\/rt\/form$/);
       await engine.open({ allowWrite: ['a.example'] });
 
       const before = server.notes().length;
-      const res = await engine.routineRun({ file, params: { title: 'Una sola' } });
+      const res = await engine.routineRun({ file, params: { title: 'Only one' } });
       const result = res.data as RoutineResult;
 
       expect(result.ok).toBe(false);

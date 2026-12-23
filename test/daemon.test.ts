@@ -1,10 +1,14 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { call, listSessions } from '../src/daemon/client.ts';
 import { runDaemon } from '../src/daemon/server.ts';
 import { RastroError } from '../src/core/types.ts';
+import { parsePolicy } from '../src/security/policy.ts';
+import { createEngine as createFakeEngine } from './helpers/fake-engine.ts';
 import type { Engine } from '../src/core/types.ts';
 
 const FAKE_ENGINE = new URL('./helpers/fake-engine.ts', import.meta.url).pathname;
@@ -70,6 +74,55 @@ describe('daemon lifecycle', () => {
 
     const sockets = readdirSync(join(runtime, 'rastro')).filter((f) => f === `${session}.sock`);
     expect(sockets).toHaveLength(1);
+  });
+
+  test('two first commands at once share one daemon (FI1)', async () => {
+    const session = track('spawn-race');
+    const answers = await Promise.all([1, 2, 3, 4].map((a) => call(session, 'view', { a })));
+    expect(answers.map((r) => (r.data as { params: { a: number } }).params.a)).toEqual([1, 2, 3, 4]);
+    // Whoever lost the race did not take the socket from the winner.
+    await expect(runDaemon(session, await createFakeEngine(session))).rejects.toThrow('already served by another daemon');
+    expect((await call(session, 'view', { a: 5 }, { spawn: false })).data).toEqual({ method: 'view', params: { a: 5 } });
+  });
+
+  test('a daemon of another version is said, once (FI12)', async () => {
+    const session = 'old-daemon';
+    const old = createServer((socket) => {
+      socket.on('data', (line) => {
+        const { id } = JSON.parse(line.toString()) as { id: number };
+        socket.end(`${JSON.stringify({ id, ok: true, result: { text: 'hi', data: null }, version: '0.0.1' })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => old.listen(socketPath(session), resolve));
+    const said = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect((await call(session, 'view', {})).text).toBe('hi');
+      await call(session, 'view', {});
+      expect(said.mock.calls).toHaveLength(1);
+      expect(said.mock.calls[0]![0]).toMatch(/still runs rastro 0\.0\.1 and this is .*: rastro -s old-daemon close/);
+    } finally {
+      said.mockRestore();
+      await new Promise((resolve) => old.close(resolve));
+    }
+  });
+
+  test('a daemon outlives the client that gave up waiting for it to start', async () => {
+    const session = track('impatient');
+    const child = spawn(process.execPath, [new URL('../src/daemon/main.ts', import.meta.url).pathname, session], { stdio: ['ignore', 'pipe', 'ignore'], detached: true, env: process.env });
+    child.stdout.destroy();
+    const end = Date.now() + 20_000;
+    while (!existsSync(socketPath(session))) {
+      if (Date.now() > end) throw new Error('it never listened');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    // Two calls: the first may still be answered by a process about to die.
+    await call(session, 'view', {}, { spawn: false });
+    expect((await call(session, 'view', {}, { spawn: false })).text).toContain('view');
+    expect(child.exitCode).toBeNull();
+    // And once closed, its process ends: nothing may keep it around.
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    await call(session, 'close', {}, { spawn: false });
+    expect(await exited).toBe(0);
   });
 
   test('socket file is created with mode 0600', async () => {
@@ -144,44 +197,79 @@ describe('daemon lifecycle', () => {
     expect(after.find((s) => s.session === session)).toBeUndefined();
   });
 
-  // R14: the idle timer used to fire and shut the daemon down mid-recording,
-  // regardless of whether a session was open. Drive runDaemon directly with
-  // a fake engine that reports "open" for the first two idle checks and
-  // "closed" for the rest.
-  test('idle timer reschedules while the engine reports an open session (R14)', async () => {
-    const session = track('idle-open-session');
-    const opens = [true, true, false];
-    let statusCalls = 0;
+  /** Runs a daemon in this process on an engine that says `states` in turn. */
+  async function idleDaemon(name: string, states: Record<string, unknown>[], opts: { idleMs: number; borrowedIdleMs?: number }, extra: Record<string, unknown> = {}): Promise<{ session: string; done: Promise<void>; asked(): number }> {
+    const session = track(name);
+    let asked = 0;
     const engine = {
-      status: async () => {
-        const open = opens[Math.min(statusCalls, opens.length - 1)];
-        statusCalls++;
-        return { text: '', data: { open } };
+      status: async () => ({ text: '', data: states[Math.min(asked++, states.length - 1)] }),
+      shutdown: async () => undefined,
+      ...extra,
+    } as unknown as Engine & { shutdown(): Promise<void> };
+    let listening = (): void => undefined;
+    const ready = new Promise<void>((resolve) => (listening = resolve));
+    const done = runDaemon(session, engine, { ...opts, onListening: listening });
+    await ready;
+    return { session, done, asked: () => asked };
+  }
+
+  // R14: a human `record start` can sit quiet for longer than the idle time.
+  test('a session somebody may be sitting in front of does not expire (R14)', async () => {
+    const attended = { open: true, attended: true };
+    const { session, done, asked } = await idleDaemon('idle-attended', [attended, attended, { open: true, attended: false }], { idleMs: 60 });
+    await expect.poll(asked).toBeGreaterThanOrEqual(2);
+    expect(existsSync(socketPath(session))).toBe(true);
+    await done;
+    expect(existsSync(socketPath(session))).toBe(false);
+  });
+
+  test('an open browser nobody uses expires, and one on a borrowed profile sooner (MC1)', async () => {
+    const started = Date.now();
+    const borrowed = await idleDaemon('idle-borrowed', [{ open: true, borrowed: true }], { idleMs: 60_000, borrowedIdleMs: 80 });
+    await borrowed.done;
+    expect(Date.now() - started).toBeLessThan(10_000);
+    const own = await idleDaemon('idle-own', [{ open: true, borrowed: false }], { idleMs: 200, borrowedIdleMs: 50 });
+    const from = Date.now();
+    await own.done;
+    expect(Date.now() - from).toBeGreaterThanOrEqual(140);
+  });
+
+  test('a command still running is not idleness', async () => {
+    let finish = (): void => undefined;
+    const working = new Promise<void>((resolve) => (finish = resolve));
+    const { session, done, asked } = await idleDaemon('idle-working', [{ open: true }], { idleMs: 50 }, {
+      view: async () => {
+        await working;
+        return { text: 'done', data: null };
       },
+    });
+    const answer = call(session, 'view', {}, { spawn: false });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(existsSync(socketPath(session))).toBe(true);
+    expect(asked()).toBe(0);
+    finish();
+    expect((await answer).text).toBe('done');
+    await done;
+  });
+
+  test('the policy is checked before any method runs, every reveal included', async () => {
+    const session = track('policy-gate');
+    let ran = 0;
+    const engine = {
+      policy: parsePolicy('reveal: false', 'policy.yaml'),
+      cookies: async () => ({ text: `ran ${String(++ran)}`, data: null }),
+      close: async () => ({ text: 'closed', data: null }),
       shutdown: async () => undefined,
     } as unknown as Engine & { shutdown(): Promise<void> };
-
-    let ready = false;
-    const done = runDaemon(session, engine, { idleMs: 60, onListening: () => (ready = true) });
-    const readyDeadline = Date.now() + 2000;
-    while (!ready) {
-      if (Date.now() > readyDeadline) throw new Error('daemon never became ready');
-      await new Promise((r) => setTimeout(r, 5));
-    }
-
-    const sock = socketPath(session);
-    expect(existsSync(sock)).toBe(true);
-
-    // One idle window passes while status reports "open" — the daemon must
-    // still be listening at this point, having rescheduled instead of
-    // exiting (the third check, well after this point, reports "closed").
-    await new Promise((r) => setTimeout(r, 80));
-    expect(existsSync(sock)).toBe(true);
-    expect(statusCalls).toBeGreaterThanOrEqual(1);
-
-    // The third idle check reports "closed" — now it shuts down for real.
+    let listening = (): void => undefined;
+    const ready = new Promise<void>((resolve) => (listening = resolve));
+    const done = runDaemon(session, engine, { idleMs: 60_000, onListening: () => listening() });
+    await ready;
+    await expect(call(session, 'cookies', { reveal: true }, { spawn: false })).rejects.toThrow(/not allowed by the policy/);
+    expect(ran).toBe(0);
+    expect((await call(session, 'cookies', {}, { spawn: false })).text).toBe('ran 1');
+    await call(session, 'close', {}, { spawn: false });
     await done;
-    expect(existsSync(sock)).toBe(false);
   });
 
   // R17: engine.close() (the RPC method) already shuts the engine down; the

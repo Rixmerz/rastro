@@ -74,10 +74,10 @@ describe('login flow', () => {
       const emailRef = await refByName(engine, 'Email');
       await engine.act({ ref: emailRef, kind: 'fill', value: 'a@b.com' });
 
-      const passwordRef = await refByName(engine, 'Contraseña');
+      const passwordRef = await refByName(engine, 'Password');
       await engine.act({ ref: passwordRef, kind: 'fill', value: 'right', secret: true });
 
-      const buttonRef = await refByName(engine, 'Entrar');
+      const buttonRef = await refByName(engine, 'Sign in');
       const clickRes = await engine.act({ ref: buttonRef, kind: 'click' });
 
       expect(clickRes.text).toMatch(/#\d+ → \/panel · \d+ req \(1× 500\)/);
@@ -148,19 +148,19 @@ describe('attribution accuracy', () => {
       // login: form fill + submit, redirect chain, background beacon.
       await engine.open({ url: `${server.origin}/login`, allowWrite: ['127.0.0.1'] });
       await engine.act({ ref: await refByName(engine, 'Email'), kind: 'fill', value: 'a@b.com' });
-      await engine.act({ ref: await refByName(engine, 'Contraseña'), kind: 'fill', value: 'right', secret: true });
-      const loginClick = await engine.act({ ref: await refByName(engine, 'Entrar'), kind: 'click' });
+      await engine.act({ ref: await refByName(engine, 'Password'), kind: 'fill', value: 'right', secret: true });
+      const loginClick = await engine.act({ ref: await refByName(engine, 'Sign in'), kind: 'click' });
       await collect('login', actionId(loginClick));
 
       // polling: let the 300ms poller run for >=2s before the click.
       await engine.goto({ url: `${server.origin}/polling` });
       await new Promise((resolve) => setTimeout(resolve, 2200));
-      const pollClick = await engine.act({ ref: await refByName(engine, 'Hacer'), kind: 'click' });
+      const pollClick = await engine.act({ ref: await refByName(engine, 'Do it'), kind: 'click' });
       await collect('polling', actionId(pollClick));
 
       // tracking: immediate fetch + beacon + delayed fetch.
       await engine.goto({ url: `${server.origin}/tracking` });
-      const trackClick = await engine.act({ ref: await refByName(engine, 'Buscar'), kind: 'click' });
+      const trackClick = await engine.act({ ref: await refByName(engine, 'Search'), kind: 'click' });
       await collect('tracking', actionId(trackClick));
 
       const correct = results.filter((r) => r.actual === r.expected).length;
@@ -182,7 +182,7 @@ describe('stale ref', () => {
       const engine = await createEngine(nextSession('stale-ref'));
       try {
         await engine.open({ url: `${server.origin}/login` });
-        const ref = await refByName(engine, 'Entrar');
+        const ref = await refByName(engine, 'Sign in');
         await engine.goto({ url: `${server.origin}/help` });
 
         await expect(engine.act({ ref, kind: 'click' })).rejects.toThrow(/not found/);
@@ -200,14 +200,14 @@ describe('stale ref', () => {
 
 describe('dialogs', () => {
   test(
-    'a confirm dialog is accepted by default and the guarded fetch fires',
+    'a confirm dialog is accepted when the session says so, and the guarded fetch fires',
     async () => {
       const engine = await createEngine(nextSession('dialogs-accept'));
       try {
-        await engine.open({ url: `${server.origin}/dialogs`, allowWrite: ['127.0.0.1'] });
-        const ref = await refByName(engine, 'Borrar');
+        await engine.open({ url: `${server.origin}/dialogs`, dialogs: 'accept', allowWrite: ['127.0.0.1'] });
+        const ref = await refByName(engine, 'Delete');
         const res = await engine.act({ ref, kind: 'click' });
-        expect(res.text).toContain('dialog «¿Seguro?» accepted');
+        expect(res.text).toContain('confirm «Are you sure?» accepted');
         expect(server.hits().some((h) => h.method === 'POST' && h.path === '/api/confirmed')).toBe(true);
       } finally {
         await engine.shutdown();
@@ -217,15 +217,15 @@ describe('dialogs', () => {
   );
 
   test(
-    'a confirm dialog is dismissed when the session asks for it, and nothing fires',
+    'a confirm dialog is dismissed by default, and nothing fires',
     async () => {
       server.resetHits();
       const engine = await createEngine(nextSession('dialogs-dismiss'));
       try {
-        await engine.open({ url: `${server.origin}/dialogs`, dialogs: 'dismiss', allowWrite: ['127.0.0.1'] });
-        const ref = await refByName(engine, 'Borrar');
+        await engine.open({ url: `${server.origin}/dialogs`, allowWrite: ['127.0.0.1'] });
+        const ref = await refByName(engine, 'Delete');
         const res = await engine.act({ ref, kind: 'click' });
-        expect(res.text).toContain('dismissed');
+        expect(res.text).toContain('confirm «Are you sure?» dismissed · to say yes: rastro dialog accept, then repeat');
         expect(server.hits().some((h) => h.method === 'POST' && h.path === '/api/confirmed')).toBe(false);
       } finally {
         await engine.shutdown();
@@ -242,7 +242,7 @@ describe('popup', () => {
       const engine = await createEngine(nextSession('popup'));
       try {
         await engine.open({ url: `${server.origin}/popup` });
-        const ref = await refByName(engine, 'Abrir');
+        const ref = await refByName(engine, 'Open');
         const res = await engine.act({ ref, kind: 'click' });
         expect(res.text).toContain('opened tab t2');
 
@@ -268,13 +268,13 @@ describe('write guard', () => {
       try {
         await engine.open({ url: `${server.origin}/shop`, allowWrite: ['127.0.0.1'] });
 
-        const comprarRef = await refByName(engine, 'Comprar');
-        const blockedRes = await engine.act({ ref: comprarRef, kind: 'click' });
+        const buyRef = await refByName(engine, 'Buy');
+        const blockedRes = await engine.act({ ref: buyRef, kind: 'click' });
         expect(blockedRes.text).toContain('1 write blocked (localhost)');
         expect(server.hits().some((h) => h.method === 'POST' && h.path === '/api/buy')).toBe(false);
 
-        const guardarRef = await refByName(engine, 'Guardar');
-        await engine.act({ ref: guardarRef, kind: 'click' });
+        const saveRef = await refByName(engine, 'Save');
+        await engine.act({ ref: saveRef, kind: 'click' });
         expect(server.hits().some((h) => h.method === 'POST' && h.path === '/api/save')).toBe(true);
       } finally {
         await engine.shutdown();
@@ -309,12 +309,15 @@ describe('bignav', () => {
         await engine.open({ url: `${server.origin}/bignav` });
         const viewRes = await engine.view({});
         console.log(`/bignav view: ${estimateTokens(viewRes.text)} tokens`);
-        expect(viewRes.text).toContain('42 links; rastro view --region nav');
+        expect(viewRes.text).toContain('+34 more (34 links; rastro view --region nav');
 
         const regionRes = await engine.view({ region: 'nav' });
         const view = regionRes.data as MinimalView;
         const navRegion = view.regions.find((r) => r.name === 'nav');
-        expect(navRegion?.items).toHaveLength(42);
+        expect(navRegion?.items).toHaveLength(40);
+        expect(navRegion?.page).toEqual({ from: 1, to: 40, total: 42 });
+        const rest = (await engine.view({ region: 'nav', from: 41 })).data as MinimalView;
+        expect(rest.regions[0]?.items).toHaveLength(2);
       } finally {
         await engine.shutdown();
       }
@@ -368,9 +371,9 @@ describe('download', () => {
       const engine = await createEngine(nextSession('download'));
       try {
         await engine.open({ url: `${server.origin}/download`, allowWrite: ['127.0.0.1'] });
-        const ref = await refByName(engine, 'Factura');
+        const ref = await refByName(engine, 'Invoice');
         const res = await engine.act({ ref, kind: 'click' });
-        expect(res.text).toContain('download «factura.pdf»');
+        expect(res.text).toMatch(/download «\/.*\/invoice\.pdf» \d+ B/);
 
         const events = (await engine.trace({})).data as TraceEvent[];
         const dl = events.find((e) => e.type === 'download');
@@ -382,7 +385,7 @@ describe('download', () => {
         // saveAs copies out of Playwright's own artifact, which used to stay
         // behind at 0644 — a second, world-readable copy of the download.
         const dir = path.slice(0, path.lastIndexOf('/'));
-        const leftovers = readdirSync(dir).filter((f) => f !== 'factura.pdf');
+        const leftovers = readdirSync(dir).filter((f) => f !== 'invoice.pdf');
         expect(leftovers).toEqual([]);
       } finally {
         await engine.shutdown();
@@ -400,8 +403,8 @@ describe('exports', () => {
       try {
         await engine.open({ url: `${server.origin}/login`, pwTrace: true, allowWrite: ['127.0.0.1'] });
         await engine.act({ ref: await refByName(engine, 'Email'), kind: 'fill', value: 'a@b.com' });
-        await engine.act({ ref: await refByName(engine, 'Contraseña'), kind: 'fill', value: 'right', secret: true });
-        await engine.act({ ref: await refByName(engine, 'Entrar'), kind: 'click' });
+        await engine.act({ ref: await refByName(engine, 'Password'), kind: 'fill', value: 'right', secret: true });
+        await engine.act({ ref: await refByName(engine, 'Sign in'), kind: 'click' });
 
         const har = await engine.export({ format: 'har' });
         const harFile = (har.data as { file: string }).file;
@@ -449,8 +452,8 @@ describe('secret masking in RPC data', () => {
       try {
         await engine.open({ url: `${server.origin}/login`, allowWrite: ['127.0.0.1'] });
         await engine.act({ ref: await refByName(engine, 'Email'), kind: 'fill', value: 'a@b.com' });
-        await engine.act({ ref: await refByName(engine, 'Contraseña'), kind: 'fill', value: 'right', secret: true });
-        const clickRes = await engine.act({ ref: await refByName(engine, 'Entrar'), kind: 'click' });
+        await engine.act({ ref: await refByName(engine, 'Password'), kind: 'fill', value: 'right', secret: true });
+        const clickRes = await engine.act({ ref: await refByName(engine, 'Sign in'), kind: 'click' });
 
         const historyData = (await engine.history({})).data as ActionRecord[];
         expect(JSON.stringify(historyData)).not.toContain('right');
@@ -488,8 +491,8 @@ describe('secret persistence across restart', () => {
       try {
         await engine1.open({ url: `${server.origin}/login`, allowWrite: ['127.0.0.1'] });
         await engine1.act({ ref: await refByName(engine1, 'Email'), kind: 'fill', value: 'a@b.com' });
-        await engine1.act({ ref: await refByName(engine1, 'Contraseña'), kind: 'fill', value: 'right', secret: true });
-        const clickRes = await engine1.act({ ref: await refByName(engine1, 'Entrar'), kind: 'click' });
+        await engine1.act({ ref: await refByName(engine1, 'Password'), kind: 'fill', value: 'right', secret: true });
+        const clickRes = await engine1.act({ ref: await refByName(engine1, 'Sign in'), kind: 'click' });
         const effects = await engine1.effects({ action: actionId(clickRes) });
         requestId = (effects.data as { requests: RequestRecord[] }).requests.find(
           (r) => r.method === 'POST' && new URL(r.url).pathname === '/login',
@@ -534,7 +537,7 @@ describe('effects scoping', () => {
       const engine = await createEngine(nextSession('effects-scope'));
       try {
         await engine.open({ url: `${server.origin}/popup` });
-        const ref = await refByName(engine, 'Abrir');
+        const ref = await refByName(engine, 'Open');
         await engine.act({ ref, kind: 'click' });
 
         await engine.tabs({ select: 't2' });
@@ -561,7 +564,7 @@ describe('upload guard', () => {
       const engine = await createEngine(nextSession('upload-guard'));
       try {
         await engine.open({ url: `${server.origin}/upload` });
-        const ref = await refByName(engine, 'Adjunto');
+        const ref = await refByName(engine, 'Attachment');
 
         const core = engine as unknown as { session?: { uploadDirs: string[] } };
         const uploadDir = core.session!.uploadDirs[0]!;
@@ -611,16 +614,17 @@ describe('crash recovery', () => {
   );
 });
 
-describe('reopen applies params live', () => {
+describe('widening a running session', () => {
   test(
-    'R10: open --allow-write on an already-open session lets a previously-blocked write through',
+    'R10: allow --write lets a previously-blocked write through without relaunching; open cannot',
     async () => {
       const engine = await createEngine(nextSession('reopen-allow-write'));
       try {
         await engine.open({ url: `${server.origin}/shop` });
-        await engine.open({ url: `${server.origin}/shop`, allowWrite: ['127.0.0.1'] });
-        const guardarRef = await refByName(engine, 'Guardar');
-        const res = await engine.act({ ref: guardarRef, kind: 'click' });
+        await expect(engine.open({ allowWrite: ['127.0.0.1'] })).rejects.toThrow(/open cannot widen a running session/);
+        await engine.allow({ write: ['127.0.0.1'] });
+        const saveRef = await refByName(engine, 'Save');
+        const res = await engine.act({ ref: saveRef, kind: 'click' });
         expect(res.text).not.toContain('write blocked');
       } finally {
         await engine.shutdown();
@@ -630,7 +634,7 @@ describe('reopen applies params live', () => {
   );
 
   test(
-    'open --allow-upload on an already-open session widens the sandbox without relaunching',
+    'allow --upload widens the sandbox without relaunching',
     async () => {
       // The write case above was covered; upload was not, and it is the one
       // that matters to a long-lived session: reopening to gain a directory
@@ -641,18 +645,80 @@ describe('reopen applies params live', () => {
       writeFileSync(file, 'hi');
       try {
         await engine.open({ url: `${server.origin}/upload` });
-        const ref = await refByName(engine, 'Adjunto');
+        const ref = await refByName(engine, 'Attachment');
         await expect(engine.act({ ref, kind: 'upload', value: file })).rejects.toThrow(
           /upload outside allowed dirs/,
         );
 
-        // No url: the point is to widen permissions and keep the page as it is.
-        await engine.open({ allowUpload: [outside] });
+        await engine.allow({ upload: [outside] });
         const ok = await engine.act({ ref, kind: 'upload', value: file });
         expect(ok.text).toMatch(/^#\d+/);
       } finally {
         await engine.shutdown();
         rmSync(outside, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+});
+
+describe('local targets', () => {
+  test(
+    'an absolute file path opens as a file URL when its directory is allowed, and an allowlist written with the port lets the write through',
+    async () => {
+      const engine = await createEngine(nextSession('local-targets'));
+      const dir = mkdtempSync(join(tmpdir(), 'rastro-local-file-'));
+      const file = join(dir, 'index.html');
+      writeFileSync(file, '<title>local</title><button>Hello</button>');
+      try {
+        await expect(engine.open({ url: file })).rejects.toMatchObject({ message: 'this session may not open local files', hint: `if the person agrees: rastro open <file> --allow-file ${dir}` });
+        const opened = await engine.open({ url: file, allowFiles: [dir] });
+        expect(opened.text).not.toMatch(/invalid URL/i);
+        expect((await engine.eval({ expr: 'location.protocol' })).data).toBe('file:');
+
+        // `127.0.0.1:PORT` is how people copy a dev server's address; the
+        // request's host never carries the port, so it used to never match.
+        await engine.allow({ write: [server.origin.replace('http://', '')] });
+        await engine.goto({ url: `${server.origin}/shop` });
+        const res = await engine.act({ ref: await refByName(engine, 'Save'), kind: 'click' });
+        expect(res.text).not.toContain('write blocked');
+      } finally {
+        await engine.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+});
+
+describe('viewport', () => {
+  test(
+    'mobile emulation is on before the first load, survives a full-page screenshot, and desktop resets it',
+    async () => {
+      const engine = await createEngine(nextSession('viewport'));
+      const probe = async (): Promise<{ w: number; touch: number; mobileUa: boolean }> =>
+        // screen.width, not innerWidth: a mobile page without a viewport meta
+        // lays out at 980 px, the same as on a real phone.
+        (await engine.eval({ expr: '({ w: screen.width, touch: navigator.maxTouchPoints, mobileUa: /Mobile/.test(navigator.userAgent) })' }))
+          .data as { w: number; touch: number; mobileUa: boolean };
+      try {
+        await engine.open({ url: `${server.origin}/login`, viewport: 'mobile' });
+        expect(await probe()).toEqual({ w: 390, touch: 5, mobileUa: true });
+
+        const shown = await engine.viewport({});
+        expect(shown.text).toBe('viewport 390x844 mobile');
+
+        await engine.screenshot({ full: true });
+        expect((await probe()).w).toBe(390);
+
+        await engine.viewport({ size: '600x800' });
+        expect(await probe()).toEqual({ w: 600, touch: 0, mobileUa: false });
+
+        await engine.viewport({ size: 'desktop' });
+        await engine.reload({});
+        expect(await probe()).toEqual({ w: 1280, touch: 0, mobileUa: false });
+      } finally {
+        await engine.shutdown();
       }
     },
     30000,
@@ -744,7 +810,7 @@ describe('select fails fast on a value that is not an option', () => {
       const engine = await createEngine(nextSession('select-bad'));
       try {
         await engine.open({ url: `${server.origin}/record`, allowWrite: ['127.0.0.1'] });
-        const ref = await refByName(engine, 'País');
+        const ref = await refByName(engine, 'Country');
 
         // Lowercase where the options are "CL"/"AR". Playwright would wait the
         // full 30 s and then say only that it timed out.
@@ -771,8 +837,8 @@ describe('replay actually replays', () => {
       try {
         await engine.open({ url: `${server.origin}/login`, allowWrite: ['127.0.0.1'] });
         await engine.act({ ref: await refByName(engine, 'Email'), kind: 'fill', value: 'a@b.com' });
-        await engine.act({ ref: await refByName(engine, 'Contraseña'), kind: 'fill', value: 'right', secret: true });
-        const click = await engine.act({ ref: await refByName(engine, 'Entrar'), kind: 'click' });
+        await engine.act({ ref: await refByName(engine, 'Password'), kind: 'fill', value: 'right', secret: true });
+        const click = await engine.act({ ref: await refByName(engine, 'Sign in'), kind: 'click' });
 
         const effects = await engine.effects({ action: actionId(click) });
         const post = (effects.data as { requests: RequestRecord[] }).requests.find(
@@ -802,7 +868,7 @@ describe('replay actually replays', () => {
         // No allowWrite at all: the replay must be refused the same way a live
         // write would be.
         await engine.open({ url: `${server.origin}/login` });
-        await engine.act({ ref: await refByName(engine, 'Entrar'), kind: 'click' });
+        await engine.act({ ref: await refByName(engine, 'Sign in'), kind: 'click' });
         const requests = (await engine.trace({ type: ['request'] })).data as TraceEvent[];
         expect(requests.length).toBeGreaterThan(0);
 

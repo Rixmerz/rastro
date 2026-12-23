@@ -1,10 +1,8 @@
 // Pagination: a GET that answered one page of a list, generalised to the rest.
-// `flow link` only sees the pages the run fetched, which is usually the first;
-// this spots the usual ways an API asks for the next one (a cursor handed out
-// in the response, a next URL, a page number, an offset) so the replay can
-// fetch them all. Reads only: a write never paginates.
+// Spots the usual ways an API asks for the next one (a cursor handed out in the
+// response, a next URL, a page number, an offset). Used only when the flow asks
+// for more pages; runtime/pages.ts fetches them.
 
-import { selectJson } from '../flow/json-path.ts';
 import type { Paginate } from './recipe.ts';
 
 export const DEFAULT_MAX_PAGES = 10;
@@ -14,8 +12,6 @@ const CURSOR_PARAM = /^(cursor|after|page_?token|next_?token|next_?cursor|contin
 const NEXT_URL_KEY = /^(next|next_?url|next_?page_?url|next_?link|@odata\.nextLink)$/i;
 const PAGE_PARAM = /^(page|p|pg|page_?num(ber)?|page_?no)$/i;
 const OFFSET_PARAM = /^(offset|skip|start|from)$/i;
-const LIMIT_PARAM = /^(limit|size|per_?page|page_?size|count|rows|take|max|max_?results)$/i;
-const PATH_TOKEN = /[^.[\]]+|\[\d+\]/g;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -103,69 +99,14 @@ export function detectPagination(url: string, json: unknown): Paginate | undefin
   if (page) return { query: page.name, next: { step: 1 }, items, maxPages: DEFAULT_MAX_PAGES };
 
   const offset = intParam(u, OFFSET_PARAM);
-  if (offset) {
-    const limit = intParam(u, LIMIT_PARAM)?.value ?? (selectJson(json, items) as unknown[]).length;
-    if (limit > 0) return { query: offset.name, next: { step: limit }, items, maxPages: DEFAULT_MAX_PAGES };
-  }
-  return undefined;
+  // `from=1700000000` is a moment, not the 1.7 billionth row.
+  if (!offset || offset.value >= 100_000_000) return undefined;
+  // Not by the limit asked for: a site may send fewer, and the step would skip rows.
+  return { query: offset.name, next: { received: true }, items, maxPages: DEFAULT_MAX_PAGES };
 }
 
 export function describePagination(p: Paginate): string {
   if ('url' in p.next) return `follows ${p.next.url} to the next page`;
   if ('json' in p.next) return `passes ${p.next.json} back as ${p.query!}`;
-  return `steps ${p.query!} by ${p.next.step}`;
-}
-
-/** The items of one page, or undefined when the path holds no array. */
-export function pageItems(json: unknown, p: Paginate): unknown[] | undefined {
-  const items = selectJson(json, p.items);
-  return Array.isArray(items) ? items : undefined;
-}
-
-/**
- * The URL of the page after `current`, or undefined when there is none.
- * `firstLength` and `lastLength` are the item counts of the first page and of
- * the page just read: a numeric step stops at an empty or short page, since
- * nothing else says the list ended.
- */
-export function nextPageUrl(p: Paginate, current: string, page: unknown, firstLength: number, lastLength: number): string | undefined {
-  if (lastLength === 0) return undefined;
-  const url = new URL(current);
-  if ('url' in p.next) {
-    const value = selectJson(page, p.next.url);
-    if (typeof value !== 'string' || value === '') return undefined;
-    const next = new URL(value, url);
-    return next.origin === url.origin && next.href !== url.href ? next.href : undefined;
-  }
-  if ('json' in p.next) {
-    const value = selectJson(page, p.next.json);
-    if ((typeof value !== 'string' && typeof value !== 'number') || String(value) === '') return undefined;
-    if (url.searchParams.get(p.query!) === String(value)) return undefined;
-    url.searchParams.set(p.query!, String(value));
-    return url.href;
-  }
-  if (lastLength < firstLength) return undefined;
-  const now = Number(url.searchParams.get(p.query!) ?? NaN);
-  if (!Number.isFinite(now)) return undefined;
-  url.searchParams.set(p.query!, String(now + p.next.step));
-  return url.href;
-}
-
-/** `root` with the array at `path` replaced by `items`. */
-export function withItems(root: unknown, path: string, items: unknown[]): unknown {
-  const tokens = path.match(PATH_TOKEN) ?? [];
-  const set = (node: unknown, i: number): unknown => {
-    if (i === tokens.length) return items;
-    const token = tokens[i]!;
-    if (token.startsWith('[')) {
-      const copy = Array.isArray(node) ? [...(node as unknown[])] : [];
-      const index = Number(token.slice(1, -1));
-      copy[index] = set(copy[index], i + 1);
-      return copy;
-    }
-    const copy: Record<string, unknown> = isRecord(node) ? { ...node } : {};
-    copy[token] = set(copy[token], i + 1);
-    return copy;
-  };
-  return set(root, 0);
+  return `steps ${p.query!} by ${'received' in p.next ? 'the items received' : p.next.step}`;
 }

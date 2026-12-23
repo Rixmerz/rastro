@@ -1,5 +1,6 @@
 import { RastroError } from './types.ts';
-import { mkdirSync, chmodSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, chmodSync, existsSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -92,7 +93,7 @@ export function resolveFlowRef(arg: string): string {
   return join(flowsDir(), `${arg}.yaml`);
 }
 
-const FLOW_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const FLOW_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** Creates the directory (recursively) and restricts it to the owner. */
 export function ensurePrivateDir(dir: string): string {
@@ -132,7 +133,7 @@ export function sessionPaths(name: string): SessionPaths {
     exports: join(root, 'exports'),
     out: join(root, 'out'),
     profile: join(rastroHome(), 'profiles', name),
-    socket: join(runtimeDir(), `${name}.sock`),
+    socket: socketPath(name),
     pid: join(root, 'daemon.pid'),
     cookies: join(root, 'cookies.json'),
     profileBinding: join(root, 'profile.json'),
@@ -147,17 +148,38 @@ export function ensureSessionDirs(paths: SessionPaths): void {
   ensurePrivateDir(runtimeDir());
 }
 
-// A `sockaddr_un.sun_path` is 108 bytes including the trailing NUL, so a socket
-// path over 107 bytes fails to bind/connect with a bare EINVAL that gives no
-// clue where the path came from. Check early and point at the fix.
-const MAX_SOCKET_PATH_BYTES = 107;
+/** Where a session's daemon listens: a socket file, or on Windows, which has
+ * none, a named pipe. Pipe names are global to the machine, so the runtime
+ * directory (of one user, or one test) goes into the name. */
+export function socketPath(name: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return join(runtimeDir(), `${name}.sock`);
+  const scope = createHash('sha256').update(runtimeDir().toLowerCase()).digest('hex').slice(0, 16);
+  return `\\\\.\\pipe\\rastro-${scope}-${name}`;
+}
 
-export function assertSocketPathFits(socketPath: string): void {
+/** A pipe goes away with its process; a socket file has to be deleted. */
+export function removeSocket(path: string): void {
+  if (!path.startsWith('\\\\.\\pipe\\')) rmSync(path, { force: true });
+}
+
+// `sockaddr_un.sun_path` is 108 bytes on Linux and 104 on macOS, including the
+// trailing NUL, so a longer path fails to bind/connect with a bare EINVAL that
+// gives no clue where it came from. Check early and point at the fix.
+export function maxSocketPathBytes(platform: NodeJS.Platform = process.platform): number {
+  if (platform === 'win32') return 256;
+  return platform === 'linux' ? 107 : 103;
+}
+
+export function assertSocketPathFits(socketPath: string, platform: NodeJS.Platform = process.platform): void {
   const bytes = Buffer.byteLength(socketPath, 'utf8');
-  if (bytes > MAX_SOCKET_PATH_BYTES) {
+  const max = maxSocketPathBytes(platform);
+  if (bytes > max) {
     throw new RastroError(
-      `session socket path is too long (${bytes} bytes, limit ${MAX_SOCKET_PATH_BYTES}): ${socketPath}`,
+      `session socket path is too long (${bytes} bytes, limit ${max}): ${socketPath}`,
       'set a shorter $XDG_RUNTIME_DIR or $RASTRO_HOME so the session socket path fits the platform Unix-socket limit',
     );
   }
 }
+
+/** A project's own settings for `rastro open` (config.ts). */
+export const CONFIG_FILE = 'rastro.config.yaml';

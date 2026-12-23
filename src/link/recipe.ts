@@ -1,87 +1,33 @@
 // HTTP recipe: the requests a flow's run caused, as templates plus the rules
-// that pull each run-specific value out of an earlier response. Holds no
-// captured value that could be a credential — see `assertNoCredentials` in
-// compile.ts, which runs before a recipe is ever written.
+// that pull each run-specific value out of an earlier response. Read from and
+// written to YAML next to the flow; `assertNoCredentials` (credentials.ts)
+// looks it over before it is ever written.
 
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { isWrite, staticUrl } from './runtime/template.ts';
+import type { RecipeRequest, Runnable } from './runtime/types.ts';
 
-/** Where an extracted value comes from, in the response of the request that
- * carries the rule (the final hop, after redirects). */
-export type ExtractRule =
-  | { json: string }
-  | { input: string }
-  | { regex: string; from: 'body' | 'url' | 'location' }
-  | { query: string };
+export type { ExtractRule, GeneratedKind, Paginate, RecipeOutput, RecipePart, RecipeRequest } from './runtime/types.ts';
 
-export interface RecipePart {
-  name: string;
-  value?: string;
-  /** `{{param}}` naming a local file, read at run time through the upload sandbox. */
-  file?: string;
-  filename?: string;
-  contentType?: string;
-}
-
-export interface RecipeRequest {
-  id: string;
-  method: string;
-  /** Origin and path; a `{{var}}` in the path is URL-encoded when filled. */
-  url: string;
-  /** Kept apart from `url` so filled values are encoded, whatever they hold. */
-  query?: { name: string; value: string }[];
-  headers?: Record<string, string>;
-  form?: { name: string; value: string }[];
-  json?: unknown;
-  multipart?: RecipePart[];
-  raw?: string;
-  /** Status class of the first hop as recorded: `2xx`, `3xx`... */
-  expect?: string;
-  /** Sent by page script, not by a form or a navigation. */
-  xhr?: boolean;
-  extract?: Record<string, ExtractRule>;
-  /** Follow the next pages of a list response and merge their items. */
-  paginate?: Paginate;
-}
-
-/**
- * How a GET that answered one page of a list asks for the rest. `items` is
- * the JSON path of the array each page carries; the pages' items are merged
- * into that array of the first response, so extraction rules and captures
- * see every item. Stops at `maxPages`, at an empty page, at a page shorter
- * than the first (numeric steps), or when the cursor or next URL runs out.
- */
-export interface Paginate {
-  /** Query parameter that selects the page; not used with `next.url`. */
-  query?: string;
-  next: { json: string } | { step: number } | { url: string };
-  items: string;
-  maxPages: number;
-}
-
-/** A flow's `capture` step, applied to the replayed responses. */
-export interface RecipeOutput {
-  as: string;
-  request: string;
-  json?: string;
-  fields?: Record<string, string>;
-}
-
-export interface Recipe {
+export interface Recipe extends Runnable {
   flow: string;
   /** sha256 of the flow file this was compiled from: a mismatch means stale. */
   flowHash: string;
   params: string[];
-  requests: RecipeRequest[];
-  outputs?: RecipeOutput[];
+  /** Writes the run sent that the recipe leaves out, as the flow's author allowed: `POST /poll`. */
+  ignored?: string[];
   warnings?: string[];
 }
 
 const ruleSchema = z.union([
   z.strictObject({ json: z.string() }),
+  z.strictObject({ list: z.string(), where: z.record(z.string(), z.string()), json: z.string() }),
+  z.strictObject({ select: z.string(), option: z.string() }),
+  z.strictObject({ header: z.string() }),
   z.strictObject({ input: z.string() }),
-  z.strictObject({ regex: z.string(), from: z.enum(['body', 'url', 'location']) }),
+  z.strictObject({ regex: z.string(), from: z.enum(['body', 'url', 'location']), decode: z.enum(['js', 'html']).optional(), near: z.string().optional() }),
   z.strictObject({ query: z.string() }),
 ]);
 
@@ -93,6 +39,16 @@ const partSchema = z.strictObject({
   contentType: z.string().optional(),
 });
 
+const fieldSchema = z.strictObject({ name: z.string(), value: z.string() });
+
+const submitSchema = z.strictObject({
+  page: z.string(),
+  form: z.strictObject({ action: z.string(), id: z.string().optional(), near: z.string().optional() }),
+  button: fieldSchema.optional(),
+  set: z.array(partSchema).optional(),
+  drop: z.array(z.string()).optional(),
+});
+
 const paginateSchema = z
   .strictObject({
     query: z.string().optional(),
@@ -100,26 +56,36 @@ const paginateSchema = z
       z.strictObject({ json: z.string().min(1) }),
       z.strictObject({ step: z.number().int().positive() }),
       z.strictObject({ url: z.string().min(1) }),
+      z.strictObject({ received: z.literal(true) }),
     ]),
     items: z.string(),
     maxPages: z.number().int().min(1).max(1000),
   })
   .refine((p) => ('url' in p.next ? p.query === undefined : p.query !== undefined), {
-    message: 'paginate needs query with next.json or next.step, and no query with next.url',
+    message: 'paginate needs query with next.json, next.step or next.received, and no query with next.url',
   });
 
 const requestSchema = z.strictObject({
   id: z.string(),
   method: z.string(),
   url: z.string(),
-  query: z.array(z.strictObject({ name: z.string(), value: z.string() })).optional(),
+  query: z.array(fieldSchema).optional(),
   headers: z.record(z.string(), z.string()).optional(),
-  form: z.array(z.strictObject({ name: z.string(), value: z.string() })).optional(),
+  form: z.array(fieldSchema).optional(),
   json: z.unknown().optional(),
   multipart: z.array(partSchema).optional(),
+  submit: submitSchema.optional(),
   raw: z.string().optional(),
+  escape: z.literal('xml').optional(),
+  file: z.string().optional(),
+  charset: z.string().optional(),
+  waitMs: z.number().int().positive().max(600_000).optional(),
+  poll: z.strictObject({ everyMs: z.number().int().min(50), forMs: z.number().int().positive().max(600_000) }).optional(),
   expect: z.string().regex(/^[1-5]xx$/).optional(),
   xhr: z.boolean().optional(),
+  lands: z.string().optional(),
+  answer: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
+  says: z.array(z.string().min(1)).optional(),
   extract: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), ruleSchema).optional(),
   paginate: paginateSchema.optional(),
 });
@@ -129,6 +95,8 @@ const recipeSchema = z.strictObject({
   flowHash: z.string().regex(/^[0-9a-f]{64}$/),
   params: z.array(z.string()),
   requests: z.array(requestSchema).min(1),
+  hosts: z.array(z.string()).optional(),
+  generate: z.record(z.string(), z.enum(['uuid', 'iso', 'ms', 's', 'date'])).optional(),
   outputs: z
     .array(
       z.strictObject({
@@ -139,6 +107,7 @@ const recipeSchema = z.strictObject({
       }),
     )
     .optional(),
+  ignored: z.array(z.string()).optional(),
   warnings: z.array(z.string()).optional(),
 });
 
@@ -154,10 +123,14 @@ export function parseRecipe(text: string): Recipe {
     const issue = parsed.error.issues[0];
     throw new Error(`recipe${issue && issue.path.length > 0 ? `.${issue.path.join('.')}` : ''}: ${issue?.message ?? 'invalid'}`);
   }
+  const earlier = new Set<string>();
   for (const req of parsed.data.requests) {
-    const bodies = [req.form, req.json, req.multipart, req.raw].filter((b) => b !== undefined);
+    const bodies = [req.submit, req.form, req.json, req.multipart, req.raw, req.file].filter((b) => b !== undefined);
     if (bodies.length > 1) throw new Error(`recipe request ${req.id}: more than one body`);
-    if (req.paginate && isWriteRequest(req)) throw new Error(`recipe request ${req.id}: only a read can paginate`);
+    if (req.paginate && isWrite(req.method)) throw new Error(`recipe request ${req.id}: only a read can paginate`);
+    if (req.poll && isWrite(req.method)) throw new Error(`recipe request ${req.id}: only a read can be asked again`);
+    if (req.submit && !earlier.has(req.submit.page)) throw new Error(`recipe request ${req.id}: no earlier request ${req.submit.page}`);
+    earlier.add(req.id);
   }
   return parsed.data as Recipe;
 }
@@ -171,56 +144,14 @@ export function recipePathFor(flowFile: string): string {
   return flowFile.replace(/\.ya?ml$/i, '') + '.link.yaml';
 }
 
-// `{{name}}`, `{{name|number}}` (a JSON number once filled) and
-// `{{cookie:NAME}}` (read from the jar when the request is built, so a
-// double-submit token is never frozen into the file).
-const VAR = /\{\{\s*(cookie:[^}\s]+|[A-Za-z_][A-Za-z0-9_]*)(\|number)?\s*\}\}/g;
-
-export type Resolve = (name: string) => string | undefined;
-
-function lookup(resolve: Resolve, name: string): string {
-  const value = resolve(name);
-  if (value === undefined) throw new Error(`no value for {{${name}}}`);
-  return value;
-}
-
-/** Fills every `{{...}}`; an unknown name is an error, never an empty string.
- * `encode` applies to each inserted value (a URL path needs it). */
-export function fill(template: string, resolve: Resolve, encode: (v: string) => string = (v) => v): string {
-  return template.replace(VAR, (_m, name: string) => encode(lookup(resolve, name)));
-}
-
-/** Like `fill` over a JSON value; a string that is exactly `{{x|number}}`
- * becomes a number again, so a bound numeric field keeps its type. */
-export function fillDeep(value: unknown, resolve: Resolve): unknown {
-  if (typeof value === 'string') {
-    const whole = /^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\|number\s*\}\}$/.exec(value);
-    if (whole) return Number(lookup(resolve, whole[1]!));
-    return fill(value, resolve);
-  }
-  if (Array.isArray(value)) return value.map((v) => fillDeep(v, resolve));
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fillDeep(v, resolve)]));
-  }
-  return value;
-}
-
-/** Anything but GET/HEAD/OPTIONS counts as a write: conservative on purpose. */
-export function isWriteRequest(req: { method: string }): boolean {
-  return !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+/** Host of a request as recorded, or undefined when the site hands out the address. */
+export function requestHost(req: RecipeRequest): string | undefined {
+  return staticUrl(req.url)?.hostname;
 }
 
 /** Hosts a recipe talks to: the only cookies its replay needs. */
 export function recipeHosts(recipe: Recipe): string[] {
-  const hosts = new Set<string>();
-  for (const req of recipe.requests) {
-    try {
-      hosts.add(new URL(req.url.replace(/\{\{[^}]*\}\}/g, 'x')).hostname);
-    } catch {
-      // a URL the runner could not use either; nothing to scope by.
-    }
-  }
-  return [...hosts];
+  return [...new Set([...recipe.requests.flatMap((r) => requestHost(r) ?? []), ...(recipe.hosts ?? [])])];
 }
 
 /** Reads a recipe file's hosts, or none when it cannot be parsed. */

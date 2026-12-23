@@ -84,10 +84,10 @@ describe('compile', () => {
       url: 'https://app.test/api/save',
       resourceType: 'xhr',
       requestHeaders: { 'content-type': 'application/json' },
-      postData: JSON.stringify({ itemid: 834211, name: 'Clase 5' }),
+      postData: JSON.stringify({ itemid: 834211, name: 'Lesson 5' }),
     });
     const recipe = compileRecipe(
-      input([draft, save], { [draft.id]: JSON.stringify({ data: { itemid: 834211 } }) }, { params: { name: 'Clase 5' }, callerParams: ['name'] }),
+      input([draft, save], { [draft.id]: JSON.stringify({ data: { itemid: 834211 } }) }, { params: { name: 'Lesson 5' }, callerParams: ['name'] }),
     );
     expect(recipe.requests[0]!.extract).toEqual({ itemid: { json: 'data.itemid' } });
     expect(recipe.requests[1]!.json).toEqual({ itemid: '{{itemid|number}}', name: '{{name}}' });
@@ -159,7 +159,7 @@ describe('compile', () => {
       requestHeaders: { 'content-type': 'application/x-www-form-urlencoded' },
       postData: 'section=1&course=1',
     });
-    const recipe = compileRecipe(input([post], {}, { params: { seccion: '1' } }));
+    const recipe = compileRecipe(input([post], {}, { params: { part: '1' } }));
     expect(recipe.requests[0]!.form).toEqual([
       { name: 'section', value: '1' },
       { name: 'course', value: '1' },
@@ -183,13 +183,22 @@ describe('compile', () => {
     expect(recipe.warnings).toEqual(['q1 nonce: sends a constant that looks like a token and was not found in any earlier response']);
   });
 
-  test('reads nobody consumes are dropped; background traffic never enters', () => {
+  test('reads nobody consumes are dropped; background reads never enter', () => {
     const page = req({ method: 'GET', url: 'https://app.test/panel' });
     const me = req({ method: 'GET', url: 'https://app.test/api/me', resourceType: 'xhr' });
-    const beacon = req({ method: 'POST', url: 'https://app.test/collect', resourceType: 'ping', bucket: 'background' });
+    const beacon = req({ method: 'GET', url: 'https://app.test/collect', resourceType: 'ping', bucket: 'background' });
     const save = req({ method: 'POST', url: 'https://app.test/save', postData: '' });
     const recipe = compileRecipe(input([page, me, beacon, save], {}));
     expect(recipe.requests.map((r) => `${r.method} ${r.url}`)).toEqual(['POST https://app.test/save']);
+  });
+
+  test('a write is never background: the recipe names it or is refused', () => {
+    const autosave = req({ method: 'POST', url: 'https://app.test/draft', resourceType: 'fetch', bucket: 'background', postData: '{}' });
+    const save = req({ method: 'POST', url: 'https://app.test/save', postData: '' });
+    expect(compileRecipe(input([autosave, save], {})).requests.map((r) => r.method)).toEqual(['POST', 'POST']);
+    expect(compileRecipe(input([autosave, save], {}, { expected: ['POST /save 2xx'] }))).toMatchObject({ ignored: ['POST /draft'], requests: [{ url: 'https://app.test/save' }] });
+    const beacon = req({ method: 'POST', url: 'https://app.test/collect', resourceType: 'ping', bucket: 'background' });
+    expect(() => compileRecipe(input([beacon, save], {}))).toThrow(/also sent POST \/collect \(ping\), which a recipe cannot send/);
   });
 
   test('page-script POSTs are dropped only when the flow names the write that matters', () => {
@@ -213,9 +222,9 @@ describe('compile', () => {
       '--XYZ',
       'Content-Disposition: form-data; name="title"',
       '',
-      'Clase 5',
+      'Lesson 5',
       '--XYZ',
-      'Content-Disposition: form-data; name="repo_upload_file"; filename="clase5.pdf"',
+      'Content-Disposition: form-data; name="repo_upload_file"; filename="lesson5.pdf"',
       'Content-Type: application/pdf',
       '',
       '',
@@ -223,10 +232,10 @@ describe('compile', () => {
       '',
     ].join('\r\n');
     const post = req({ method: 'POST', url: 'https://app.test/upload', resourceType: 'xhr', requestHeaders: { 'content-type': 'multipart/form-data; boundary=XYZ' }, postData: body });
-    const recipe = compileRecipe(input([post], {}, { params: { name: 'Clase 5', archivo: '/home/u/clase5.pdf' }, uploads: { 'clase5.pdf': 'archivo' } }));
+    const recipe = compileRecipe(input([post], {}, { params: { name: 'Lesson 5', file: '/home/u/lesson5.pdf' }, uploads: { 'lesson5.pdf': 'file' } }));
     expect(recipe.requests[0]!.multipart).toEqual([
       { name: 'title', value: '{{name}}' },
-      { name: 'repo_upload_file', file: '{{archivo}}', contentType: 'application/pdf' },
+      { name: 'repo_upload_file', file: '{{file}}', contentType: 'application/pdf' },
     ]);
     expect(recipe.requests[0]!.headers?.['content-type']).toBeUndefined();
     expect(parseMultipart(body, 'XYZ').map((p) => p.name)).toEqual(['title', 'repo_upload_file']);
@@ -262,7 +271,9 @@ describe('cookie jar', () => {
     jar.store('https://lms.example.edu/login', ['a=; Max-Age=0; Domain=example.edu; Path=/', 'c=3; Path=/']);
     expect(jar.header('https://lms.example.edu/')).toBe('c=3');
     jar.store('https://lms.example.edu/', ['evil=1; Domain=other.test']);
-    expect(jar.cookies.find((c) => c.name === 'evil')?.domain).toBe('lms.example.edu');
+    jar.store('https://lms.example.co.uk/', ['wide=1; Domain=co.uk', 'wider=1; Domain=uk']);
+    // A cookie for another site, or for every site under a suffix, is dropped as browsers do.
+    expect(jar.cookies.map((c) => c.name)).toEqual(['b', 'c']);
   });
 });
 

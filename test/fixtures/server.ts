@@ -69,17 +69,17 @@ function readBody(req: IncomingMessage): Promise<string> {
 }
 
 function loginPage(): string {
-  const footerLinks = Array.from({ length: 9 }, (_, i) => `<a href="/help#${i}">Enlace ${i + 1}</a>`).join(' ');
+  const footerLinks = Array.from({ length: 9 }, (_, i) => `<a href="/help#${i}">Link ${i + 1}</a>`).join(' ');
   return page(
-    'Iniciar sesión',
+    'Log in',
     `<header>Rastro Fixtures</header>
-<nav><a href="/">Inicio</a><a href="/help">Ayuda</a></nav>
+<nav><a href="/">Home</a><a href="/help">Help</a></nav>
 <main>
-<h1>Iniciar sesión</h1>
+<h1>Log in</h1>
 <form method="post" action="/login">
 <label>Email <input name="email" type="email"></label>
-<label>Contraseña <input name="password" type="password"></label>
-<button type="submit">Entrar</button>
+<label>Password <input name="password" type="password"></label>
+<button type="submit">Sign in</button>
 </form>
 </main>
 <footer>${footerLinks}</footer>`,
@@ -87,16 +87,16 @@ function loginPage(): string {
 }
 
 function unauthorizedPage(): string {
-  return page('No autorizado', '<main><h1>Credenciales inválidas</h1></main>');
+  return page('Unauthorized', '<main><h1>Invalid credentials</h1></main>');
 }
 
 function panelPage(): string {
-  const buttons = Array.from({ length: 18 }, (_, i) => `<button>Producto ${i + 1}</button>`).join('\n');
+  const buttons = Array.from({ length: 18 }, (_, i) => `<button>Product ${i + 1}</button>`).join('\n');
   return page(
     'Panel',
     `<main>
 <h1>Panel</h1>
-<nav><a href="/">Inicio</a><a href="/help">Ayuda</a><a href="/login">Salir</a></nav>
+<nav><a href="/">Home</a><a href="/help">Help</a><a href="/login">Log out</a></nav>
 ${buttons}
 </main>
 <script src="/static/panel.js"></script>`,
@@ -113,15 +113,15 @@ function pollingPage(): string {
     'Polling',
     `<main>
 <h1>Polling</h1>
-<button id="hacer">Hacer</button>
+<button id="do-it">Do it</button>
 <script>
 setInterval(() => fetch('/api/poll?t=' + Date.now()), 300);
-document.getElementById('hacer').addEventListener('click', async () => {
+document.getElementById('do-it').addEventListener('click', async () => {
   await fetch('/api/do', { method: 'POST' });
   const b1 = document.createElement('button');
-  b1.textContent = 'Nuevo 1';
+  b1.textContent = 'New 1';
   const b2 = document.createElement('button');
-  b2.textContent = 'Nuevo 2';
+  b2.textContent = 'New 2';
   document.querySelector('main').append(b1, b2);
 });
 </script>`,
@@ -133,9 +133,9 @@ function trackingPage(): string {
     'Tracking',
     `<main>
 <h1>Tracking</h1>
-<button id="buscar">Buscar</button>
+<button id="search">Search</button>
 <script>
-document.getElementById('buscar').addEventListener('click', () => {
+document.getElementById('search').addEventListener('click', () => {
   fetch('/api/search?q=x');
   navigator.sendBeacon('/collect', 'search');
   setTimeout(() => fetch('/api/late'), 100);
@@ -149,13 +149,13 @@ function dialogsPage(): string {
     'Dialogs',
     `<main>
 <h1>Dialogs</h1>
-<button id="borrar">Borrar</button>
-<button id="avisar">Avisar</button>
+<button id="delete">Delete</button>
+<button id="notify">Notify</button>
 <script>
-document.getElementById('borrar').addEventListener('click', () => {
-  if (confirm('¿Seguro?')) fetch('/api/confirmed', { method: 'POST' });
+document.getElementById('delete').addEventListener('click', () => {
+  if (confirm('Are you sure?')) fetch('/api/confirmed', { method: 'POST' });
 });
-document.getElementById('avisar').addEventListener('click', () => alert('Hecho'));
+document.getElementById('notify').addEventListener('click', () => alert('Done'));
 </script>`,
   );
 }
@@ -165,15 +165,15 @@ function popupPage(): string {
     'Popup',
     `<main>
 <h1>Popup</h1>
-<button id="abrir">Abrir</button>
+<button id="open">Open</button>
 <script>
-document.getElementById('abrir').addEventListener('click', () => window.open('/popup-target'));
+document.getElementById('open').addEventListener('click', () => window.open('/popup-target'));
 </script>`,
   );
 }
 
 function popupTargetPage(): string {
-  return page('Ventana', '<main><h1>Ventana</h1></main>');
+  return page('Window', '<main><h1>Window</h1></main>');
 }
 
 function captchaPage(): string {
@@ -198,21 +198,21 @@ function bignavPage(): string {
   return page(
     'Bignav',
     `<nav>${links}</nav>
-<main><h1>Bignav</h1><button>Seguir</button></main>`,
+<main><h1>Bignav</h1><button>Continue</button></main>`,
   );
 }
 
 function downloadPage(): string {
   return page(
     'Download',
-    '<main><h1>Download</h1><a href="/files/factura.pdf">Factura</a></main>',
+    '<main><h1>Download</h1><a href="/files/invoice.pdf">Invoice</a></main>',
   );
 }
 
 function uploadPage(): string {
   return page(
     'Upload',
-    '<main><h1>Upload</h1><label>Adjunto <input type="file" name="adjunto"></label></main>',
+    '<main><h1>Upload</h1><label>Attachment <input type="file" name="attachment"></label></main>',
   );
 }
 
@@ -221,21 +221,21 @@ function shopPage(altOrigin: string): string {
     'Shop',
     `<main>
 <h1>Shop</h1>
-<button id="comprar">Comprar</button>
-<button id="guardar">Guardar</button>
+<button id="buy">Buy</button>
+<button id="save">Save</button>
 <script>
 const ALT_ORIGIN = ${JSON.stringify(altOrigin)};
-document.getElementById('comprar').addEventListener('click', () => {
+document.getElementById('buy').addEventListener('click', () => {
   fetch(ALT_ORIGIN + '/api/buy', {
     method: 'POST',
     body: JSON.stringify({ card: '4111111111111111', qty: 1 }),
     headers: { 'content-type': 'application/json' },
   });
 });
-document.getElementById('guardar').addEventListener('click', () => {
+document.getElementById('save').addEventListener('click', () => {
   fetch('/api/save', {
     method: 'POST',
-    body: JSON.stringify({ password: 'hunter22', note: 'hola' }),
+    body: JSON.stringify({ password: 'hunter22', note: 'hello' }),
     headers: { 'content-type': 'application/json' },
   });
 });
@@ -269,11 +269,11 @@ function recordPage(): string {
     `<main>
 <h1>Record</h1>
 <form id="f">
-<label>Nombre <input name="nombre"></label>
-<label>Clave <input name="clave" type="password"></label>
-<select name="pais" aria-label="País"><option>CL</option><option>AR</option></select>
-<label><input type="checkbox" name="acepto"> Acepto</label>
-<button type="submit" data-testid="guardar">Guardar</button>
+<label>Name <input name="name"></label>
+<label>Password <input name="password" type="password"></label>
+<select name="country" aria-label="Country"><option>CL</option><option>AR</option></select>
+<label><input type="checkbox" name="agree"> I agree</label>
+<button type="submit" data-testid="save">Save</button>
 </form>
 <script>
 document.getElementById('f').addEventListener('submit', async (e) => {
@@ -286,7 +286,7 @@ document.getElementById('f').addEventListener('submit', async (e) => {
 }
 
 function recordDonePage(): string {
-  return page('Listo', '<main><h1>Listo</h1></main>');
+  return page('Done', '<main><h1>Done</h1></main>');
 }
 
 // Routine fixture: a form behind a cookie login, carrying a per-render CSRF
@@ -294,21 +294,21 @@ function recordDonePage(): string {
 // (for flow link) extracting a value from one response into the next request.
 function rtLoginPage(): string {
   return page(
-    'Entrar',
-    `<main><h1>Entrar</h1>
-<form method="post" action="/rt/login"><button type="submit">Entrar</button></form>
+    'Sign in',
+    `<main><h1>Sign in</h1>
+<form method="post" action="/rt/login"><button type="submit">Sign in</button></form>
 </main>`,
   );
 }
 
 function rtFormPage(csrf: string): string {
   return page(
-    'Nueva nota',
-    `<main><h1>Nueva nota</h1>
+    'New note',
+    `<main><h1>New note</h1>
 <form method="post" action="/rt/note">
 <input type="hidden" name="csrf" value="${csrf}">
-<label>Título <input name="title" type="text"></label>
-<button type="submit">Guardar</button>
+<label>Title <input name="title" type="text"></label>
+<button type="submit">Save</button>
 </form>
 </main>`,
   );
@@ -319,22 +319,22 @@ function rtFormPage(csrf: string): string {
 
 function floodNav(): string {
   return `<header><nav>
-<a href="/flood/">Inicio</a>
-<a href="/flood/products">Productos</a>
-<a href="/flood/contact">Contacto</a>
-<a href="/flood/private">Privado</a>
-<a href="/flood/logout">Cerrar sesión</a>
+<a href="/flood/">Home</a>
+<a href="/flood/products">Products</a>
+<a href="/flood/contact">Contact</a>
+<a href="/flood/private">Private</a>
+<a href="/flood/logout">Log out</a>
 <a href="https://example.org/docs">Docs</a>
 </nav></header>`;
 }
 
 function floodHomePage(): string {
   return page(
-    'Tienda',
+    'Store',
     `${floodNav()}
 <main>
-<h1>Tienda</h1>
-<button id="offers">Ver ofertas</button>
+<h1>Store</h1>
+<button id="offers">View offers</button>
 <div id="panel"></div>
 </main>
 <script>
@@ -343,7 +343,7 @@ document.getElementById('offers').addEventListener('click', async () => {
   const r = await fetch('/flood/api/offers');
   const data = await r.json();
   const panel = document.getElementById('panel');
-  panel.innerHTML = '<div role="dialog" aria-label="Ofertas"><p>' + data.offers.length + ' ofertas</p><button id="claim">Reclamar oferta</button></div>';
+  panel.innerHTML = '<div role="dialog" aria-label="Offers"><p>' + data.offers.length + ' offers</p><button id="claim">Claim offer</button></div>';
   document.getElementById('claim').addEventListener('click', () => fetch('/flood/api/offers/claim?id=7'));
 });
 </script>`,
@@ -351,14 +351,14 @@ document.getElementById('offers').addEventListener('click', async () => {
 }
 
 function floodProductsPage(): string {
-  const links = Array.from({ length: 30 }, (_, i) => `<li><a href="/flood/products/${i + 1}">Producto ${i + 1}</a></li>`).join('\n');
+  const links = Array.from({ length: 30 }, (_, i) => `<li><a href="/flood/products/${i + 1}">Product ${i + 1}</a></li>`).join('\n');
   return page(
-    'Productos',
+    'Products',
     `${floodNav()}
 <main>
-<h1>Productos</h1>
-<label for="sort">Ordenar</label>
-<select id="sort"><option value="name">Nombre</option><option value="price">Precio</option></select>
+<h1>Products</h1>
+<label for="sort">Sort</label>
+<select id="sort"><option value="name">Name</option><option value="price">Price</option></select>
 <ul>${links}</ul>
 </main>
 <script>
@@ -369,11 +369,11 @@ document.getElementById('sort').addEventListener('change', (e) => fetch('/flood/
 
 function floodProductPage(id: string): string {
   return page(
-    `Producto ${id}`,
+    `Product ${id}`,
     `${floodNav()}
 <main>
-<h1>Producto ${id}</h1>
-<button id="order">Ver pedido</button>
+<h1>Product ${id}</h1>
+<button id="order">View order</button>
 </main>
 <script>
 document.getElementById('order').addEventListener('click', () => fetch('/flood/api/orders/${id}'));
@@ -383,14 +383,14 @@ document.getElementById('order').addEventListener('click', () => fetch('/flood/a
 
 function floodContactPage(): string {
   return page(
-    'Contacto',
+    'Contact',
     `${floodNav()}
 <main>
-<h1>Contacto</h1>
+<h1>Contact</h1>
 <form id="contact">
-<label for="email">Correo</label><input id="email" name="email" type="email" required>
-<label for="message">Mensaje</label><textarea id="message" name="message" required></textarea>
-<button type="submit">Enviar</button>
+<label for="email">Email</label><input id="email" name="email" type="email" required>
+<label for="message">Message</label><textarea id="message" name="message" required></textarea>
+<button type="submit">Send</button>
 </form>
 <p id="status"></p>
 </main>
@@ -400,7 +400,7 @@ document.getElementById('contact').addEventListener('submit', async (e) => {
   const body = JSON.stringify({ email: document.getElementById('email').value, message: document.getElementById('message').value });
   try {
     await fetch('/flood/api/contact', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
-    document.getElementById('status').textContent = 'enviado';
+    document.getElementById('status').textContent = 'sent';
   } catch {
     document.getElementById('status').textContent = 'error';
   }
@@ -461,8 +461,8 @@ export function startFixtureServer(): Promise<FixtureServer> {
     ): Promise<void> {
       const p = url.pathname;
 
-      if (method === 'GET' && p === '/') return sendHtml(res, simplePage('Inicio'));
-      if (method === 'GET' && p === '/help') return sendHtml(res, simplePage('Ayuda'));
+      if (method === 'GET' && p === '/') return sendHtml(res, simplePage('Home'));
+      if (method === 'GET' && p === '/help') return sendHtml(res, simplePage('Help'));
 
       if (method === 'GET' && p === '/login') return sendHtml(res, loginPage());
       if (method === 'POST' && p === '/login') {
@@ -512,10 +512,10 @@ export function startFixtureServer(): Promise<FixtureServer> {
 
       if (method === 'GET' && p === '/download') return sendHtml(res, downloadPage());
       if (method === 'GET' && p === '/upload') return sendHtml(res, uploadPage());
-      if (method === 'GET' && p === '/files/factura.pdf') {
+      if (method === 'GET' && p === '/files/invoice.pdf') {
         res.writeHead(200, {
           'content-type': 'application/pdf',
-          'content-disposition': 'attachment; filename="factura.pdf"',
+          'content-disposition': 'attachment; filename="invoice.pdf"',
         });
         res.end('%PDF-1.4\n%fixture\n');
         return;
@@ -548,7 +548,7 @@ export function startFixtureServer(): Promise<FixtureServer> {
 
       // A page whose own script POSTs on load, the way Moodle and Outlook do.
       if (method === 'GET' && p === '/chatty') {
-        return sendHtml(res, page('Chatty', `<main><p>hola</p></main><script>fetch('/api/save', { method: 'POST', body: '{}' })</script>`));
+        return sendHtml(res, page('Chatty', `<main><p>hello</p></main><script>fetch('/api/save', { method: 'POST', body: '{}' })</script>`));
       }
 
       // A mail client in miniature: the list is interactive, the body is
@@ -557,13 +557,13 @@ export function startFixtureServer(): Promise<FixtureServer> {
         return sendHtml(
           res,
           page(
-            'Correo',
-            `<aside aria-label="Lista"><ul role="listbox" aria-label="Lista de mensajes">
-<li role="option" aria-selected="true">No leído Nicol EV.2 Backend</li>
-<li role="option">Capacitación</li></ul></aside>
+            'Email',
+            `<aside aria-label="List"><ul role="listbox" aria-label="Message list">
+<li role="option" aria-selected="true">Unread Nicol EV.2 Backend</li>
+<li role="option">Training</li></ul></aside>
 <main><h1>EV.2 Backend</h1>
-<p>Hola profe, ¿qué nota me puso en la EV.2?</p>
-<p>Quedo atenta. Saludos, Nicol</p></main>`,
+<p>Hello, what grade did I get in EV.2?</p>
+<p>Thank you. Regards, Nicol</p></main>`,
           ),
         );
       }
@@ -574,10 +574,10 @@ export function startFixtureServer(): Promise<FixtureServer> {
         return sendHtml(
           res,
           page(
-            'Subir',
+            'Upload',
             `<iframe name="sink" title="sink"></iframe>
 <form target="sink" method="post" enctype="multipart/form-data" action="/iframe-upload">
-<input name="title" value="hola"><input type="file" id="f" name="repo_upload_file"><button id="b">Subir</button>
+<input name="title" value="hello"><input type="file" id="f" name="repo_upload_file"><button id="b">Upload</button>
 </form>`,
           ),
         );
@@ -610,7 +610,7 @@ export function startFixtureServer(): Promise<FixtureServer> {
         if (method === 'POST' && p === '/rt/note') {
           const form = new URLSearchParams(await readBody(req));
           const csrf = form.get('csrf') ?? '';
-          if (!issuedCsrf.delete(csrf)) return sendHtml(res, simplePage('CSRF inválido'), 403);
+          if (!issuedCsrf.delete(csrf)) return sendHtml(res, simplePage('invalid CSRF token'), 403);
           const note = { id: notes.length + 1, title: form.get('title') ?? '' };
           notes.push(note);
           res.writeHead(303, { location: `/rt/notes/${note.id}` });
@@ -620,7 +620,7 @@ export function startFixtureServer(): Promise<FixtureServer> {
         const noteMatch = /^\/rt\/notes\/(\d+)$/.exec(p);
         if (method === 'GET' && noteMatch) {
           const note = notes.find((n) => n.id === Number(noteMatch[1]));
-          if (note) return sendHtml(res, simplePage(`Nota ${note.title}`));
+          if (note) return sendHtml(res, simplePage(`Note ${note.title}`));
         }
       }
 
@@ -634,7 +634,7 @@ export function startFixtureServer(): Promise<FixtureServer> {
       const floodProduct = /^\/flood\/products\/(\d+)$/.exec(p);
       if (method === 'GET' && floodProduct) return sendHtml(res, floodProductPage(floodProduct[1]!));
       if (method === 'GET' && p === '/flood/contact') return sendHtml(res, floodContactPage());
-      if (method === 'GET' && p === '/flood/private') return sendHtml(res, simplePage('Privado'));
+      if (method === 'GET' && p === '/flood/private') return sendHtml(res, simplePage('Private'));
       if (method === 'GET' && p === '/flood/logout') return sendHtml(res, simplePage('Adiós'));
       if (method === 'GET' && p === '/flood/api/me') return sendJson(res, { user: /seeded=1/.test(req.headers.cookie ?? '') ? 'seeded' : 'anon' });
       if (method === 'GET' && p === '/flood/api/offers') return sendJson(res, { offers: [1, 2, 3] });
@@ -655,9 +655,16 @@ export function startFixtureServer(): Promise<FixtureServer> {
       socket.on('close', () => sockets.delete(socket));
     });
 
-    server.on('error', reject);
+    // Dual-stack so both origins answer; a host without IPv6 (some CI
+    // containers) refuses '::', and there localhost resolves to 127.0.0.1.
+    const onError = (err: NodeJS.ErrnoException): void => {
+      if (err.code === 'EAFNOSUPPORT') server.listen({ port: 0, host: '0.0.0.0' });
+      else reject(err);
+    };
+    server.on('error', onError);
 
-    server.listen({ port: 0, host: '::', ipv6Only: false }, () => {
+    server.listen({ port: 0, host: '::', ipv6Only: false });
+    server.once('listening', () => {
       const address = server.address();
       if (address === null || typeof address === 'string') {
         reject(new Error('fixture server did not bind to a port'));

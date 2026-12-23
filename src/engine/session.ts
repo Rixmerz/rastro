@@ -1,17 +1,49 @@
 // Browser/context/page lifecycle: tabs registry, dialog policy, downloads,
 // popups, crash detection with lazy relaunch, and the write guard.
 
-import { chmodSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 import type { SessionPaths } from '../core/paths.ts';
 import { assertProfileFree, backupSavedSession, loadBinding, restoreSavedSession, type ProfileBinding } from '../core/profiles.ts';
+import { copyNotes, createProfileCopy, currentProfileCopy, removeProfileCopy, sweepProfileCopies } from '../core/profile-copy.ts';
+import { resolveSettings, type HttpAuth, type Settings } from './settings.ts';
+import { connectAttached, leaveDialogsAlone, RequestOwner, type AttachTarget } from './attach.ts';
+import { writePrivateFile } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
+import { dirsBeyond, NO_POLICY, type Policy } from '../security/policy.ts';
+import { hostAllowed, isWriteMethod, requestAllowed } from '../security/rules.ts';
+import { HeldWrites, type HeldWrite } from './held.ts';
+import { guardBlobWorkers, guardWebSockets, WorkerGuard, type WebSocketGuard } from './websocket-guard.ts';
+import { loadProxy } from '../core/proxy.ts';
+import { within } from './deadline.ts';
+import { assertDisplay, explainLaunchError, sandboxDisabled } from './launch.ts';
+import { applyEmulation, type Emulation } from './viewport.ts';
+import { reserveFile } from './downloads.ts';
 
 export interface TabRecord {
   id: string;
   page: Page;
+  /** The tab that opened this one: where to go back to when it closes itself. */
+  openerId?: string;
+}
+
+/** How to answer the questions (`confirm`, `prompt`, leave-page) one action opens. */
+export interface DialogAnswer {
+  action: 'accept' | 'dismiss';
+  /** Typed into a `prompt`; the page's own default text when absent. */
+  text?: string;
+}
+
+export interface SeenDialog {
+  kind: string;
+  message: string;
+  handled: 'accepted' | 'dismissed';
+  /** What a prompt was answered. */
+  text?: string;
+  defaultText?: string;
 }
 
 export interface SessionOptions {
@@ -19,8 +51,21 @@ export interface SessionOptions {
   allowWrite?: string[];
   /** Absolute directories `upload` may read from, besides the session uploads dir. */
   allowUpload?: string[];
+  /** Hosts pages may talk to at all, reads included; absent, any. */
+  allowHosts?: string[];
+  /** Absolute directories whose files may be opened as pages. */
+  allowFiles?: string[];
+  /** Hold a write outside the allowlist for a person instead of blocking it. */
+  approveWrites?: boolean;
   dialogs?: 'accept' | 'dismiss';
+  /** Language, time zone, proxy…: what the browser starts with (settings.ts). */
+  settings?: Settings;
+  /** Work in this browser of the person's instead of launching one. */
+  attach?: AttachTarget;
 }
+
+/** The part of the options that says what the session may do. */
+export type Permissions = Required<Pick<SessionOptions, 'allowWrite' | 'allowUpload' | 'allowFiles' | 'approveWrites'>> & Pick<SessionOptions, 'allowHosts'>;
 
 /** Callbacks the engine wires up to turn session lifecycle moments into trace
  * events; session.ts has no store dependency of its own. */
@@ -28,20 +73,30 @@ export interface SessionHooks {
   onPageCreated(tab: TabRecord): void;
   onTabOpen(tabId: string, url: string): void;
   onTabClose(tabId: string): void;
-  onDialog(tabId: string, kind: string, message: string, handled: 'accepted' | 'dismissed'): void;
-  onDownload(tabId: string, filename: string, path: string, size: number | undefined): void;
+  onDialog(tabId: string, dialog: SeenDialog): void;
+  /** A download began. The page's navigation to it, if any, will be reported
+   * by the browser as cancelled: that is not a failure. */
+  onDownloadStart(tabId: string, key: number, filename: string, url: string): void;
+  /** It ended; `failure` says why when there is no file. */
+  onDownload(tabId: string, key: number, file: { filename: string; path: string; size?: number; failure?: string }): void;
+  /** The active tab closed itself and `backTo` is active now. */
+  onTabFallback(tabId: string, backTo: string): void;
   /** `body` and `contentType` are what the browser built for the aborted
    * request, when it exposes them; they never left the browser. */
   onBlockedWrite(tabId: string, method: string, url: string, host: string, body?: string, contentType?: string): void;
+  /** A request of any method to a place pages may not reach. */
+  onBlockedRequest?(tabId: string, method: string, url: string): void;
+  /** A WebSocket message that left from a worker, where no recorder listens. */
+  onWorkerSocketSent?(tabId: string, url: string, message: string): void;
+  /** A write waiting for a person; the server has received nothing. */
+  onHeldWrite?(write: HeldWrite): void;
   onCrash(tabId: string): void;
   /**
-   * Best-effort sighting of every context-wide request as Playwright's own
-   * router sees it: synchronous and active from the moment the context
-   * exists, so (unlike a per-page CDP session, which attaches lazily and can
-   * miss a popup's opening requests, R5) it never misses a popup's earliest
-   * traffic. Optional: callers that don't need it aren't forced to wire it.
+   * Every request the guard lets out, reads included. Unlike a per-page CDP
+   * session it misses neither a popup's first requests (R5) nor a worker's.
+   * `networkId` is what CDP's Network domain calls the same request.
    */
-  onRequestSeen?(tabId: string, method: string, url: string, resourceType: string): void;
+  onRequestSeen?(tabId: string, method: string, url: string, resourceType: string, networkId?: string): void;
   /**
    * The body of an allowed write, as the router saw it. CDP's Network domain
    * leaves some bodies out — a multipart form posted into an iframe (how
@@ -49,6 +104,13 @@ export interface SessionHooks {
    * it — but the router gets the full structure.
    */
   onWriteBody?(method: string, url: string, body: string): void;
+  /**
+   * Every write the guard let out, whichever frame, worker or tab sent it and
+   * whether or not the recorder is attached to that target. The one complete
+   * list of writes a session makes: "no write was sent" is only true if this
+   * never fired. `heldId` names the held write a person approved.
+   */
+  onWriteSent?(tabId: string, method: string, url: string, resourceType: string, networkId?: string, heldId?: string): void;
 }
 
 /**
@@ -114,34 +176,22 @@ function extensionArgs(): string[] {
   return dirs.length ? [`--load-extension=${dirs.join(',')}`] : [];
 }
 
-/** Strips a single trailing dot (a trailing-dot FQDN is the same host as its
- * bare form) and lowercases, so allowlist entries and hosts compare equal
- * regardless of case or a trailing-dot form. */
-function normalizeHost(host: string): string {
-  const lower = host.toLowerCase();
-  return lower.endsWith('.') ? lower.slice(0, -1) : lower;
-}
+/** WebMCP: tools a page declares for agents (page-tools.ts). A second
+ * --enable-features replaces Playwright's own, so its two go along. */
+const ENABLED_FEATURES = '--enable-features=WebMCP,CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies';
 
-/**
- * `host` matches the allowlist exactly or as a subdomain; `*` allows any
- * host. An empty host or an empty/blank allowlist entry never matches
- * anything (S10) — otherwise `host.endsWith('.' + '')` is true for every
- * host, silently turning `['']` into an allow-all.
- */
-export function hostAllowed(host: string, allowlist: string[]): boolean {
-  if (allowlist.includes('*')) return true;
-  const normalizedHost = normalizeHost(host);
-  if (!normalizedHost) return false;
-  return allowlist.some((raw) => {
-    if (!raw) return false;
-    const allowed = normalizeHost(raw);
-    if (!allowed) return false;
-    return normalizedHost === allowed || normalizedHost.endsWith(`.${allowed}`);
-  });
-}
+export { hostAllowed };
 
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+/** Whether a `file:` address is inside the session's directories and the policy's. */
+export function mayOpenFile(url: string, allowFiles: string[], policy: Policy): boolean {
+  let path: string;
+  try {
+    path = fileURLToPath(url);
+  } catch {
+    return false;
+  }
+  return dirsBeyond([path], allowFiles).length === 0 && dirsBeyond([path], policy.allowFiles).length === 0;
+}
 
 const EGL_VENDOR_DIR = '/usr/share/glvnd/egl_vendor.d';
 const VULKAN_ICD_DIR = '/usr/share/vulkan/icd.d';
@@ -154,7 +204,7 @@ const VULKAN_ICD_DIR = '/usr/share/vulkan/icd.d';
  * non-NVIDIA ones instead. Explicit user values win; RASTRO_KEEP_GPU_ENV=1
  * disables the override.
  */
-export function browserEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function browserEnv(base: NodeJS.ProcessEnv = process.env, dirs = { egl: EGL_VENDOR_DIR, vulkan: VULKAN_ICD_DIR }): Record<string, string> {
   const env = Object.fromEntries(Object.entries(base).filter((e): e is [string, string] => e[1] !== undefined));
   if (base.RASTRO_KEEP_GPU_ENV === '1') return env;
   const list = (dir: string): string[] => {
@@ -164,20 +214,24 @@ export function browserEnv(base: NodeJS.ProcessEnv = process.env): Record<string
       return [];
     }
   };
-  const egl = list(EGL_VENDOR_DIR);
+  const egl = list(dirs.egl);
   if (egl.some((f) => f.includes('nvidia')) && env.__EGL_VENDOR_LIBRARY_FILENAMES === undefined) {
-    const others = egl.filter((f) => !f.includes('nvidia')).map((f) => join(EGL_VENDOR_DIR, f));
+    const others = egl.filter((f) => !f.includes('nvidia')).map((f) => join(dirs.egl, f));
     if (others.length) env.__EGL_VENDOR_LIBRARY_FILENAMES = others.join(':');
     env.__GLX_VENDOR_LIBRARY_NAME ??= 'mesa';
   }
-  const icds = list(VULKAN_ICD_DIR);
+  const icds = list(dirs.vulkan);
   if (icds.some((f) => f.includes('nvidia')) && env.VK_ICD_FILENAMES === undefined && env.VK_DRIVER_FILES === undefined) {
-    const others = icds.filter((f) => !f.includes('nvidia')).map((f) => join(VULKAN_ICD_DIR, f));
+    const others = icds.filter((f) => !f.includes('nvidia')).map((f) => join(dirs.vulkan, f));
     if (others.length) env.VK_ICD_FILENAMES = others.join(':');
   }
   env.CUDA_VISIBLE_DEVICES ??= '';
   return env;
 }
+
+/** How long a browser gets to close by itself. Flushing a profile takes well
+ * under a second. */
+const CLOSE_MS = 3000;
 
 export class Session {
   context: BrowserContext;
@@ -185,69 +239,113 @@ export class Session {
   allowWrite: string[];
   /** Session uploads dir plus any `allowUpload` dirs from the latest options. */
   uploadDirs: string[];
+  allowHosts: string[] | undefined;
+  allowFiles: string[];
+  approveWrites: boolean;
+  /** The person's ceiling, checked on every request next to the session's own lists. */
+  readonly policy: Policy;
+  readonly held = new HeldWrites();
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
+  /** No write leaves, whatever the allowlist says: the caller of the run in progress is gone. */
+  writesHeld = false;
+  /** Set by a flood or a `flow check`, asked before any request that is not a write goes out:
+   * `blocked` holds it as a write would be, `silent` holds it unrecorded. */
+  refuse?: (request: { url: string; method: string; resourceType: string; mainFrame: boolean }) => 'blocked' | 'silent' | undefined;
+  /** Overrides `dialogs` for the action in progress. */
+  dialogAnswer: DialogAnswer | undefined;
+  /** Every dialog and download of the session, oldest first: an action compares
+   * lengths to know whether it caused one. */
+  readonly seenDialogs: SeenDialog[] = [];
+  downloadsStarted = 0;
+  /** A person is at the window (`record start`): they answer the dialogs. */
+  personAnswers = false;
+  /** Screen-size emulation every tab gets, new ones and relaunches included. */
+  emulation: Emulation | null = null;
 
+  private readonly emulationClients = new Map<Page, CDPSession>();
   private readonly tabs = new Map<string, TabRecord>();
   private readonly crashedTabs = new Set<string>();
   private readonly writeGuardReady = new Map<Page, Promise<void>>();
   private readonly hooks: SessionHooks;
   private readonly paths: SessionPaths;
   private headed: boolean;
+  private settings: Settings;
+  readonly attached: AttachTarget | undefined;
+  /** Tabs of the person's that they handed over: never closed by us. */
+  private readonly adopted = new Set<Page>();
+  private owner: RequestOwner | undefined;
   private nextTabSeq = 0;
   private closedByUs = false;
-  private recoveredFromCrash = false;
   private isDead = false;
+  /** Set while `openTab` waits for its page: that one is ours, not a popup. */
+  private openingTab: { id?: string } | undefined;
 
-  private constructor(context: BrowserContext, paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks) {
+  private constructor(context: BrowserContext, paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks, policy: Policy) {
     this.hooks = hooks;
+    this.policy = policy;
     this.context = context;
     this.paths = paths;
     this.downloadsPath = paths.downloads;
     this.allowWrite = opts.allowWrite ?? [];
     this.uploadDirs = [paths.uploads, ...(opts.allowUpload ?? [])];
-    this.dialogs = opts.dialogs ?? 'accept';
+    this.allowHosts = opts.allowHosts;
+    this.allowFiles = opts.allowFiles ?? [];
+    this.approveWrites = opts.approveWrites ?? false;
+    // Nobody was asked, so the answer that changes nothing: «Delete the
+    // account?» accepted by default did delete it.
+    this.dialogs = opts.dialogs ?? 'dismiss';
     this.headed = opts.headed ?? false;
+    this.settings = opts.settings ?? {};
+    this.attached = opts.attach;
   }
 
   /** True after an unexpected context or browser close (not our own
-   * `close()`), or after a page crash. Call `relaunch()` to recover. */
+   * `close()`). Call `relaunch()` to recover. */
   get dead(): boolean {
     return this.isDead;
   }
 
-  static async launch(paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks): Promise<Session> {
-    const context = await Session.createContext(paths, opts);
-    const session = new Session(context, paths, opts, hooks);
+  static async launch(paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks, policy: Policy = NO_POLICY): Promise<Session> {
+    sweepProfileCopies();
+    const context = await Session.createContext(paths, opts, true);
+    const session = new Session(context, paths, opts, hooks, policy);
     session.wireContext();
 
-    const initial = context.pages()[0] ?? (await context.newPage());
+    const initial = await session.firstPage();
     session.registerPage(initial, false);
     await session.whenWriteGuardReady(initial);
     return session;
   }
 
+  /** The tab the session starts in. In the person's browser, always a new one. */
+  private async firstPage(): Promise<Page> {
+    if (this.attached !== undefined) {
+      // The guard first: here nothing else stands between the tab and a write.
+      await this.guardInstalled;
+      return this.context.newPage();
+    }
+    return this.context.pages()[0] ?? (await this.context.newPage());
+  }
+
   /**
-   * Points the profile's omnibox at DuckDuckGo.
+   * Settles two preferences of Rastro's own profile before the browser starts
+   * (Chromium rewrites the file on exit and would drop a later edit).
    *
-   * Chromium's built-in default is Google, and Google refuses automated
-   * browsers: anything typed in the address bar that is not already a URL
-   * becomes a Google search and lands on a reCAPTCHA that will not validate no
-   * matter who clicks it — not even a human driving a recording. DuckDuckGo
-   * serves the same browser without complaint.
-   *
-   * Written before launch, because Chromium rewrites Preferences on exit and
-   * would drop an edit made while it is running. A profile that has no
-   * Preferences yet gets this on its second launch, which is soon enough: the
-   * first one has no omnibox history to search from either.
+   * - The omnibox searches DuckDuckGo: Google, the built-in default, answers
+   *   automated browsers with a CAPTCHA nobody can pass, not even a person
+   *   driving a recording.
+   * - No password leak check: with it on, Chromium asks a Google server about
+   *   every password submitted, traffic no trace of ours can show.
    */
-  private static seedSearchEngine(profile: string): void {
+  private static seedPreferences(profile: string): void {
     const file = join(profile, 'Default', 'Preferences');
-    if (!existsSync(file)) return;
     try {
-      const prefs = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-      if (prefs.default_search_provider_data !== undefined) return;
-      prefs.default_search_provider_data = {
+      const prefs = existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>) : {};
+      const inner = (prefs.profile ?? {}) as Record<string, unknown>;
+      if (prefs.default_search_provider_data !== undefined && inner.password_manager_leak_detection === false) return;
+      prefs.profile = { ...inner, password_manager_leak_detection: false };
+      prefs.default_search_provider_data ??= {
         template_url_data: {
           short_name: 'DuckDuckGo',
           keyword: 'duckduckgo.com',
@@ -260,34 +358,48 @@ export class Session {
           id: '2',
         },
       };
-      writeFileSync(file, JSON.stringify(prefs), { mode: 0o600 });
+      mkdirSync(join(profile, 'Default'), { recursive: true, mode: 0o700 });
+      writePrivateFile(file, JSON.stringify(prefs), { replace: true });
     } catch {
       // A corrupt or unreadable Preferences file is Chromium's to rebuild;
-      // the search engine is a convenience, never a reason not to launch.
+      // neither preference is a reason not to launch.
     }
   }
 
-  private static async createContext(paths: SessionPaths, opts: SessionOptions): Promise<BrowserContext> {
-    const borrowed = loadBinding(paths);
+  private static async createContext(paths: SessionPaths, opts: SessionOptions, first = false): Promise<BrowserContext> {
+    if (opts.attach !== undefined) return (await connectAttached(opts.attach, paths.downloads)).contexts()[0]!;
+    let borrowed = loadBinding(paths);
     if (borrowed === null) {
-      Session.seedSearchEngine(paths.profile);
+      Session.seedPreferences(paths.profile);
     } else {
       if (!existsSync(borrowed.executable)) {
         throw new RastroError(`${borrowed.label} is no longer installed at ${borrowed.executable}`, `bind the profile again: rastro profile use ${borrowed.browser}:${borrowed.profileDirectory}`);
       }
       // Checked on every launch, relaunches included: the user may have
       // reopened their browser while this session sat dead.
-      assertProfileFree(borrowed);
-      backupSavedSession(borrowed, paths.profileSessionsBackup);
+      if (borrowed.copy) {
+        // A relaunch goes on with the copy it has: the session's own logins are in it.
+        borrowed = (first ? undefined : currentProfileCopy(borrowed, paths)) ?? (await createProfileCopy(borrowed, paths));
+      } else {
+        assertProfileFree(borrowed);
+        backupSavedSession(borrowed, paths.profileSessionsBackup);
+      }
     }
     const headed = opts.headed ?? false;
+    assertDisplay(headed);
     const args = [
       '--disable-gpu',
       ...(headed && process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
       // Only a hint: a tiling compositor sizes the window itself.
       ...(headed ? ['--window-size=1280,900'] : []),
-      ...(borrowed === null ? [] : [`--profile-directory=${borrowed.profileDirectory}`]),
+      // The browser's own chatter with accounts.google.com, which no trace of
+      // ours shows. A borrowed profile keeps its account.
+      ...(borrowed === null ? ['--gaia-url=http://127.0.0.1:9'] : [`--profile-directory=${borrowed.profileDirectory}`]),
+      // WebRTC sends packets no guard can judge by host: off, unless every
+      // host may be written to. (WebTransport: websocket-guard.ts.)
+      ...(opts.allowWrite?.includes('*') ? [] : ['--webrtc-ip-handling-policy=disable_non_proxied_udp']),
       ...extensionArgs(),
+      ENABLED_FEATURES,
     ];
     /**
      * A borrowed profile's cookies and saved passwords are encrypted with the
@@ -300,10 +412,11 @@ export class Session {
      */
     const keyringArgs = borrowed === null ? [] : ['--password-store=basic', '--use-mock-keychain'];
     try {
-      return await Session.launchContext(paths, borrowed, headed, args, keyringArgs);
+      return await Session.launchContext(paths, borrowed, headed, args, keyringArgs, opts.settings ?? {});
     } catch (err) {
-      if (borrowed !== null) restoreSavedSession(borrowed, paths.profileSessionsBackup);
-      throw err;
+      if (borrowed?.copy) removeProfileCopy(paths);
+      else if (borrowed !== null) restoreSavedSession(borrowed, paths.profileSessionsBackup);
+      throw explainLaunchError(err);
     }
   }
 
@@ -313,7 +426,10 @@ export class Session {
     headed: boolean,
     args: string[],
     keyringArgs: string[],
+    settings: Settings,
   ): Promise<BrowserContext> {
+    // Only the session's own: the environment's reaches Chromium by itself.
+    const proxy = loadProxy(paths);
     return chromium.launchPersistentContext(borrowed?.userDataDir ?? paths.profile, {
       executablePath: borrowed?.executable ?? resolveExecutablePath(),
       headless: !headed,
@@ -335,8 +451,12 @@ export class Session {
        */
       ignoreDefaultArgs: ['--disable-extensions', '--disable-component-extensions-with-background-pages', ...keyringArgs],
       // Playwright defaults this off, which adds `--no-sandbox` — a renderer
-      // escape away from a profile holding live logins. Keep the sandbox.
-      chromiumSandbox: true,
+      // escape away from a profile holding live logins. Keep the sandbox,
+      // unless the user said otherwise for this machine (root in a container).
+      chromiumSandbox: !sandboxDisabled(),
+      // Without its login: Playwright would answer it by intercepting requests
+      // itself, and two interceptors stop each other. The guard answers.
+      ...(proxy ? { proxy: { server: proxy.server, ...(proxy.bypass === undefined ? {} : { bypass: proxy.bypass }) } } : {}),
       env: browserEnv(),
       acceptDownloads: true,
       downloadsPath: paths.downloads,
@@ -348,6 +468,7 @@ export class Session {
        * anyway and screenshots have to stay a predictable size.
        */
       viewport: headed ? null : { width: 1280, height: 900 },
+      ...resolveSettings(settings).options,
     });
   }
 
@@ -355,13 +476,24 @@ export class Session {
    * detection) that must be re-installed on every fresh context, whether
    * from `launch()` or `relaunch()`. */
   private wireContext(): void {
-    this.installWriteGuard();
-    this.context.on('page', (page) => this.registerPage(page, true));
-    this.context.on('close', () => {
-      if (this.closedByUs) return;
+    this.guardInstalled = this.installWriteGuard();
+    this.guardInstalled.catch(() => undefined); // surfaced by whenWriteGuardReady
+    const gone = (): void => {
+      if (this.closedByUs || this.isDead) return;
       this.isDead = true;
       this.safeHook(() => this.hooks.onCrash(this.activeTabId));
-    });
+    };
+    if (this.attached !== undefined) {
+      // Tabs the person opens are theirs; only popups of ours are ours, and
+      // those are registered from the opener (wirePage).
+      this.owner = new RequestOwner(this.context, (page) => this.tabIdForPage(page), this.tabByTarget);
+      for (const page of this.context.pages()) leaveDialogsAlone(page);
+      this.context.on('page', leaveDialogsAlone);
+      this.context.browser()?.on('disconnected', gone);
+      return;
+    }
+    this.context.on('page', (page) => this.registerPage(page, this.openingTab === undefined, this.openingTab?.id));
+    this.context.on('close', gone);
   }
 
   /**
@@ -370,40 +502,138 @@ export class Session {
    * reinstalls the write guard, and re-registers tabs. The engine re-attaches
    * the recorder to the new active page afterwards by reading `activePage()`.
    */
-  async relaunch(headed?: boolean): Promise<void> {
+  async relaunch(headed?: boolean, settings?: Settings): Promise<void> {
     // Headed is a property of the browser process, so it can only change by
     // relaunching — which means the new value has to arrive here. It used to
     // be set on the engine and never handed over, so `record start` on an
     // already-open headless session relaunched headless and the human watching
     // saw nothing while the CLI said "recording started".
+    assertDisplay(headed ?? this.headed); // before closing the browser that does work
+    const previous = this.headed;
     if (headed !== undefined) this.headed = headed;
+    if (settings !== undefined) this.settings = settings;
     // The old context may still be alive (e.g. a caller proactively
     // relaunching after a single tab crash without a context close): close it
     // ourselves so its 'close' handler doesn't fire a second, stale crash.
     this.closedByUs = true;
-    await this.context.close().catch(() => {});
+    await this.leave().catch(() => {});
     this.restoreBorrowedProfile();
 
     this.tabs.clear();
     this.crashedTabs.clear();
+    this.emulationClients.clear();
     this.activeTabId = '';
     this.closedByUs = false;
     this.isDead = false;
 
-    const opts: SessionOptions = { headed: this.headed, allowWrite: this.allowWrite, dialogs: this.dialogs };
-    this.context = await Session.createContext(this.paths, opts);
+    this.held.clear();
+    const opts: SessionOptions = {
+      headed: this.headed,
+      dialogs: this.dialogs,
+      settings: this.settings,
+      ...this.permissions(),
+      ...(this.attached !== undefined ? { attach: this.attached } : {}),
+    };
+    let failure: unknown;
+    try {
+      this.context = await Session.createContext(this.paths, opts);
+    } catch (err) {
+      this.isDead = true;
+      if (this.headed === previous) throw err;
+      // The visible browser does not start: go back to the one that did.
+      this.headed = previous;
+      this.context = await Session.createContext(this.paths, { ...opts, headed: previous });
+      this.isDead = false;
+      failure = err;
+    }
     this.wireContext();
 
-    const initial = this.context.pages()[0] ?? (await this.context.newPage());
+    const initial = await this.firstPage();
     this.registerPage(initial, false);
     await this.whenWriteGuardReady(initial);
+    if (failure !== undefined) throw failure;
   }
 
   /** Mutates the live session's allowlist/dialog policy in place. */
-  applyOptions(opts: { allowWrite?: string[]; allowUpload?: string[]; dialogs?: 'accept' | 'dismiss' }): void {
+  applyOptions(opts: Partial<Permissions> & { dialogs?: 'accept' | 'dismiss' }): void {
     if (opts.allowWrite !== undefined) this.allowWrite = opts.allowWrite;
     if (opts.allowUpload !== undefined) this.uploadDirs = [this.paths.uploads, ...opts.allowUpload];
+    if (opts.allowHosts !== undefined) this.allowHosts = opts.allowHosts;
+    if (opts.allowFiles !== undefined) this.allowFiles = opts.allowFiles;
+    if (opts.approveWrites !== undefined) this.approveWrites = opts.approveWrites;
     if (opts.dialogs !== undefined) this.dialogs = opts.dialogs;
+  }
+
+  /** What the session may do right now, as a copy: to report it, or to put it back. */
+  permissions(): Permissions {
+    return {
+      allowWrite: [...this.allowWrite],
+      allowUpload: this.uploadDirs.slice(1),
+      allowFiles: [...this.allowFiles],
+      approveWrites: this.approveWrites,
+      ...(this.allowHosts === undefined ? {} : { allowHosts: [...this.allowHosts] }),
+    };
+  }
+
+  private underCeiling(method: string, url: string): boolean {
+    return this.policy.allowWrite === undefined || requestAllowed(method, url, this.policy.allowWrite);
+  }
+
+  /** Whether a write may leave: the session's list says so and the policy does not object. */
+  mayWrite(method: string, url: string): boolean {
+    return !this.writesHeld && requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
+  }
+
+  /** Whether a page may talk to `url` at all. */
+  mayReach(url: string): boolean {
+    if (url.startsWith('file:')) return mayOpenFile(url, this.allowFiles, this.policy);
+    if (!/^(?:https?|wss?):/i.test(url)) return true;
+    return [this.allowHosts, this.policy.allowHosts].every((list) => list === undefined || requestAllowed('GET', url, list));
+  }
+
+  /** Changes that need no new browser: a place, an HTTP login (settings.ts
+   * says which those are). */
+  async applySettings(settings: Settings): Promise<void> {
+    this.settings = settings;
+    const { options } = resolveSettings(settings);
+    if (options.permissions !== undefined) await this.context.grantPermissions(options.permissions);
+    if (options.geolocation !== undefined) await this.context.setGeolocation(options.geolocation);
+  }
+
+  /** User and password for a site that asks for them before showing any page.
+   * Only that origin gets them: any other can answer 401 too. The guard answers
+   * for it, as Playwright would intercept requests a second time. */
+  private get httpAuth(): HttpAuth | undefined {
+    return resolveSettings(this.settings).httpAuth;
+  }
+
+  /** The login for `url` as a header, for a request sent outside any page. */
+  authHeader(url: string): Record<string, string> {
+    const login = this.httpAuth;
+    if (login === undefined || !URL.canParse(url) || new URL(url).origin !== login.origin) return {};
+    return { authorization: `Basic ${Buffer.from(`${login.username}:${login.password}`).toString('base64')}` };
+  }
+
+  /** Sets (or with null, clears) the screen-size emulation on every open tab. */
+  async setEmulation(emulation: Emulation | null): Promise<void> {
+    this.emulation = emulation;
+    await Promise.all(this.allTabs().map((tab) => this.reapplyEmulation(tab.page)));
+  }
+
+  /** Puts the session's emulation on `page`. A no-op when there is none and
+   * the page never had one. `afterPlaywright`: Playwright has just applied
+   * device metrics of its own (a full-page screenshot does), and Chromium
+   * ignores an override identical to the one this session already holds, so
+   * it is cleared first to make the re-send count. */
+  async reapplyEmulation(page: Page, afterPlaywright = false): Promise<void> {
+    if (!this.emulation && !this.emulationClients.has(page)) return;
+    let client = this.emulationClients.get(page);
+    if (!client) {
+      client = await page.context().newCDPSession(page);
+      this.emulationClients.set(page, client);
+    }
+    if (afterPlaywright && this.emulation) await client.send('Emulation.clearDeviceMetricsOverride');
+    await applyEmulation(client, this.emulation, this.headed);
   }
 
   browser(): Browser | null {
@@ -430,30 +660,48 @@ export class Session {
     return this.crashedTabs.has(this.activeTabId) || !this.tabs.has(this.activeTabId);
   }
 
-  /** Replaces a crashed active page with a fresh one, recording that the
-   * next action summary should mention the recovery. Only valid while the
+  /** Replaces a crashed active page with a fresh one. Only valid while the
    * context itself is still alive — once the whole session is `dead`, the
    * context is closed and `context.newPage()` would throw; call `relaunch()`
    * instead. */
   async recover(): Promise<Page> {
     if (this.isDead) throw new Error('session is dead; call relaunch() instead of recover()');
+    const crashed = this.tabs.get(this.activeTabId)?.page;
     this.crashedTabs.delete(this.activeTabId);
-    const page = await this.context.newPage();
-    const id = this.activeTabId || this.allocateTabId();
-    this.activeTabId = id;
-    this.tabs.set(id, { id, page });
-    this.writeGuardReady.set(page, this.wirePage(page, id));
-    this.safeHook(() => this.hooks.onPageCreated({ id, page }));
-    await this.whenWriteGuardReady(page);
-    this.recoveredFromCrash = true;
-    return page;
+    const tab = await this.openTab(this.activeTabId || undefined);
+    // A renderer that is gone may never confirm that it closed.
+    if (crashed) await within(2000, crashed.close(), () => new Error('not closed')).catch(() => undefined);
+    return tab.page;
   }
 
-  /** Reads and clears the "recovered from a crash" flag. */
-  consumeRecovered(): boolean {
-    const value = this.recoveredFromCrash;
-    this.recoveredFromCrash = false;
-    return value;
+  /** Opens a blank tab and makes it the active one, under `id` when given. */
+  async openTab(id?: string): Promise<TabRecord> {
+    this.openingTab = { ...(id === undefined ? {} : { id }) };
+    try {
+      const page = await this.context.newPage(); // registered by the `page` listener
+      if (this.tabIdForPage(page) === undefined) this.registerPage(page, false, id); // there is none in the person's browser
+      await this.whenWriteGuardReady(page);
+      return this.tabs.get(this.activeTabId)!;
+    } finally {
+      this.openingTab = undefined;
+    }
+  }
+
+  /** Learns how a person answered a dialog that was left to them. */
+  private async watchAnswer(page: Page, tabId: string, seen: SeenDialog): Promise<void> {
+    try {
+      const client = await page.context().newCDPSession(page);
+      client.once('Page.javascriptDialogClosed', (e) => {
+        if (e.result) seen.handled = 'accepted';
+        if (seen.kind === 'prompt' && e.result) seen.text = e.userInput;
+        this.seenDialogs.push(seen);
+        this.safeHook(() => this.hooks.onDialog(tabId, seen));
+        void client.detach().catch(() => undefined);
+      });
+      await client.send('Page.enable');
+    } catch (err) {
+      console.error('rastro: could not follow a dialog', err);
+    }
   }
 
   tabIdForPage(page: Page): string | undefined {
@@ -463,13 +711,73 @@ export class Session {
     return undefined;
   }
 
+  /** Ends the browser, by force when it does not go by itself: a page in a
+   * loop must not keep a closed session's browser alive. */
   async close(): Promise<void> {
     this.closedByUs = true;
     try {
-      await this.context.close();
+      await this.leave();
     } finally {
       this.restoreBorrowedProfile();
+      removeProfileCopy(this.paths);
     }
+  }
+
+  /** What to say of a copied profile, right after launching it. Its cookies are
+   * encrypted, so having them is not yet being able to read them. */
+  async describeCopy(): Promise<string> {
+    const notes = copyNotes(this.paths);
+    if (notes === undefined) return '';
+    const readable = Math.min((await this.context.cookies()).filter((c) => c.expires > 0).length, notes.cookies);
+    const logins = readable < notes.cookies ? `only ${String(readable)} of its ${String(notes.cookies)} saved cookies can be read here: some logins are missing` : `${String(readable)} saved cookies`;
+    const stores = notes.unsettled > 0 ? ` · ${String(notes.unsettled)} site stores kept changing while copied and may be incomplete` : '';
+    // The browser saves cookies every half minute, and only the disk is read.
+    return `${logins} (not those of the last half minute), no extensions${stores}`;
+  }
+
+  /** Closes the browser, by force when it does not go by itself; in the
+   * person's own, only our tabs, and we hang up. */
+  private async leave(): Promise<void> {
+    if (this.attached !== undefined) {
+      const mine = this.allTabs().map((t) => t.page).filter((p) => !this.adopted.has(p));
+      const gone = Promise.all(mine.map((page) => page.close().catch(() => undefined)));
+      await within(CLOSE_MS, gone, () => new Error('no answer')).catch(() => undefined);
+      await this.context.browser()?.close();
+      return;
+    }
+    const pid = await within(1000, this.browserPid(), () => new Error('no answer')).catch(() => undefined);
+    await within(CLOSE_MS, this.context.close(), () => new Error('no answer')).catch(() => {
+      if (pid !== undefined) process.kill(pid, 'SIGKILL');
+    });
+  }
+
+  /** The person's own tabs, by the name `tabs --select` takes. */
+  theirTabs(): TabRecord[] {
+    if (this.attached === undefined) return [];
+    return this.context.pages().filter((p) => this.tabIdForPage(p) === undefined).map((page, i) => ({ id: `p${String(i + 1)}`, page }));
+  }
+
+  isAdopted(page: Page): boolean {
+    return this.adopted.has(page);
+  }
+
+  /** Takes over a tab the person hands to the session; from here on it is
+   * guarded like the others. It is still theirs when the session closes. */
+  async adopt(page: Page): Promise<TabRecord> {
+    this.adopted.add(page);
+    page.removeAllListeners('dialog');
+    const tab = this.registerPage(page, false);
+    this.owner?.forget();
+    await guardLoadedPage(page);
+    await this.whenWriteGuardReady(page);
+    return tab;
+  }
+
+  private async browserPid(): Promise<number | undefined> {
+    const client = await this.context.browser()?.newBrowserCDPSession();
+    if (!client) return undefined;
+    const { processInfo } = (await client.send('SystemInfo.getProcessInfo')) as { processInfo: { type: string; id: number }[] };
+    return processInfo.find((p) => p.type === 'browser')?.id;
   }
 
   /** Gives a borrowed profile its user's saved tabs back once the browser
@@ -478,7 +786,7 @@ export class Session {
   private restoreBorrowedProfile(): void {
     try {
       const borrowed = loadBinding(this.paths);
-      if (borrowed !== null) restoreSavedSession(borrowed, this.paths.profileSessionsBackup);
+      if (borrowed !== null && !borrowed.copy) restoreSavedSession(borrowed, this.paths.profileSessionsBackup);
     } catch {
       // Kept for the next launch; see backupSavedSession.
     }
@@ -501,8 +809,8 @@ export class Session {
     }
   }
 
-  private registerPage(page: Page, isPopup: boolean): TabRecord {
-    const id = this.allocateTabId();
+  private registerPage(page: Page, isPopup: boolean, reuse?: string): TabRecord {
+    const id = reuse ?? this.allocateTabId();
     const tab: TabRecord = { id, page };
     this.tabs.set(id, tab);
     if (!isPopup) this.activeTabId = id;
@@ -513,7 +821,16 @@ export class Session {
     // Recorded immediately (not after the popup's own load settles) so it
     // lands inside the opening action's attribution window; the URL is
     // best-effort and may still be about:blank at this instant.
-    if (isPopup) this.safeHook(() => this.hooks.onTabOpen(id, page.url()));
+    if (isPopup) {
+      // The tab in use is almost always the opener; the browser's own answer
+      // corrects it, and is null for a `noopener` link.
+      tab.openerId = this.activeTabId;
+      void page.opener().then((opener) => {
+        const openerId = opener === null ? undefined : this.tabIdForPage(opener);
+        if (openerId !== undefined) tab.openerId = openerId;
+      }).catch(() => undefined);
+      this.safeHook(() => this.hooks.onTabOpen(id, page.url()));
+    }
 
     return tab;
   }
@@ -527,31 +844,66 @@ export class Session {
    * session never registered.
    */
   private async whenWriteGuardReady(page: Page): Promise<void> {
+    await this.guardInstalled; // throws: a session without its guard must not open
     await this.writeGuardReady.get(page);
   }
 
+  private guardInstalled: Promise<void> = Promise.resolve();
+  private sockets: WebSocketGuard | undefined;
+  private workers: WorkerGuard | undefined;
+  /** Main-frame (target) id → tab id, to credit a write to its tab. */
+  private readonly tabByTarget = new Map<string, string>();
+
   private wirePage(page: Page, id: string): Promise<void> {
+    if (this.owner !== undefined) {
+      this.owner.track(page);
+      page.on('popup', (popup) => {
+        if (this.tabIdForPage(popup) === undefined) this.registerPage(popup, true);
+      });
+    }
     page.on('crash', () => {
+      // Only this page is gone: the browser, its other tabs and the session
+      // cookies are still there, so `recover()` is enough.
       this.crashedTabs.add(id);
-      this.isDead = true;
       this.safeHook(() => this.hooks.onCrash(id));
     });
 
     page.on('close', () => {
       this.writeGuardReady.delete(page);
-      if (this.tabs.get(id)?.page !== page) return;
+      this.emulationClients.delete(page);
+      const tab = this.tabs.get(id);
+      if (tab?.page !== page) return;
       this.tabs.delete(id);
-      if (!this.crashedTabs.has(id)) this.safeHook(() => this.hooks.onTabClose(id));
+      if (this.crashedTabs.has(id)) return;
+      this.safeHook(() => this.hooks.onTabClose(id));
+      if (this.activeTabId !== id || this.closedByUs || this.isDead) return;
+      // A login popup closes itself when it is done: go back to who opened it.
+      const next = (tab.openerId === undefined ? undefined : this.tabs.get(tab.openerId)) ?? this.allTabs().at(-1);
+      if (next === undefined) return;
+      this.activeTabId = next.id;
+      this.safeHook(() => this.hooks.onTabFallback(id, next.id));
     });
 
     page.on('dialog', (dialog) => {
-      const accept = this.dialogs !== 'dismiss';
-      const handled = accept ? 'accepted' : 'dismissed';
       const kind = dialog.type();
-      const message = dialog.message();
-      void (accept ? dialog.accept() : dialog.dismiss())
+      if (this.personAnswers) {
+        void this.watchAnswer(page, id, { kind, message: dialog.message(), handled: 'dismissed', ...(kind === 'prompt' ? { defaultText: dialog.defaultValue() } : {}) });
+        return;
+      }
+      // An alert asks nothing: closing it is all there is to do. In a flood,
+      // dismissing «leave this page?» would undo a navigation it asked for.
+      const nothingToAsk = kind === 'alert' || (kind === 'beforeunload' && this.refuse !== undefined);
+      const answer: DialogAnswer = nothingToAsk ? { action: 'accept' } : (this.dialogAnswer ?? { action: this.dialogs });
+      const accept = answer.action === 'accept';
+      const seen: SeenDialog = { kind, message: dialog.message(), handled: accept ? 'accepted' : 'dismissed' };
+      if (kind === 'prompt') {
+        seen.defaultText = dialog.defaultValue();
+        if (accept) seen.text = answer.text ?? seen.defaultText;
+      }
+      this.seenDialogs.push(seen);
+      void (accept ? dialog.accept(seen.text) : dialog.dismiss())
         .then(() => {
-          this.safeHook(() => this.hooks.onDialog(id, kind, message, handled));
+          this.safeHook(() => this.hooks.onDialog(id, seen));
         })
         .catch((err: unknown) => {
           // The page/context can close between the dialog firing and us
@@ -562,10 +914,21 @@ export class Session {
     });
 
     page.on('download', (download) => {
+      this.downloadsStarted += 1;
+      const key = this.downloadsStarted;
+      const suggested = download.suggestedFilename();
+      this.safeHook(() => this.hooks.onDownloadStart(id, key, suggested, download.url()));
       void (async () => {
-        const filename = download.suggestedFilename();
-        const dest = join(this.downloadsPath, filename);
-        await download.saveAs(dest);
+        const dest = reserveFile(this.downloadsPath, suggested);
+        const filename = basename(dest);
+        try {
+          await download.saveAs(dest);
+        } catch (err) {
+          rmSync(dest, { force: true });
+          const why = (await download.failure().catch(() => null)) ?? (err instanceof Error ? err.message.split('\n')[0]! : String(err));
+          this.safeHook(() => this.hooks.onDownload(id, key, { filename, path: dest, failure: why }));
+          return;
+        }
         try {
           chmodSync(dest, 0o600);
         } catch {
@@ -579,13 +942,13 @@ export class Session {
         } catch {
           // best effort only: the 0600 copy is already in place.
         }
-        let size: number | undefined;
+        const file: { filename: string; path: string; size?: number } = { filename, path: dest };
         try {
-          size = statSync(dest).size;
+          file.size = statSync(dest).size;
         } catch {
           // best effort only; the download event still fires without a size.
         }
-        this.safeHook(() => this.hooks.onDownload(id, filename, dest, size));
+        this.safeHook(() => this.hooks.onDownload(id, key, file));
       })().catch((err: unknown) => {
         console.error('rastro: download handling failed', err);
       });
@@ -596,121 +959,270 @@ export class Session {
     // page, including popups, and adding both would register each popup as
     // two tabs.
 
-    return this.installRedirectGuard(page).catch((err: unknown) => {
-      console.error('rastro: redirect guard failed to attach', err);
+    const noted = this.noteTarget(page, id).catch((err: unknown) => {
+      console.error('rastro: could not read the target id of a page', err);
     });
+    // Before the first navigation, like the guard: a phone-sized session's
+    // new tab must not load its first page at desktop size.
+    const emulated = this.reapplyEmulation(page).catch((err: unknown) => {
+      console.error('rastro: viewport emulation failed to attach', err);
+    });
+    return Promise.all([noted, emulated]).then(() => {});
   }
 
-  /**
-   * Blocks unsafe methods to hosts outside the allowlist, for every request
-   * the context routes.
-   *
-   * Blind spot: what the context routes is page traffic. An extension's
-   * background service worker is its own target, so its requests bypass this
-   * entirely — they are not blocked and not traced. Extensions are enabled
-   * (see `createContext`), so a session is only as trustworthy as the
-   * extensions in its profile.
-   */
-  private installWriteGuard(): void {
-    void this.context.route('**/*', async (route) => {
-      const request = route.request();
-      const method = request.method();
-
-      let tabId: string | undefined;
-      try {
-        tabId = this.tabIdForPage(request.frame().page());
-      } catch {
-        // requests without an owning frame (e.g. from a worker) fall back below.
-      }
-      const resolvedTabId = tabId ?? this.activeTabId;
-      this.safeHook(() => this.hooks.onRequestSeen?.(resolvedTabId, method, request.url(), request.resourceType()));
-
-      if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-        await route.continue();
-        return;
-      }
-
-      let host = '';
-      try {
-        host = new URL(request.url()).hostname;
-      } catch {
-        // malformed URL: falls through to blocked below.
-      }
-
-      if (hostAllowed(host, this.allowWrite)) {
-        const body = request.postData();
-        if (body !== null) this.safeHook(() => this.hooks.onWriteBody?.(method, request.url(), body));
-        await route.continue();
-        return;
-      }
-
-      const blockedBody = request.postData() ?? undefined;
-      const contentType = request.headers()['content-type'];
-      this.safeHook(() => this.hooks.onBlockedWrite(resolvedTabId, method, request.url(), host, blockedBody, contentType));
-      await route.abort('blockedbyclient');
-    });
-  }
-
-  /**
-   * `context.route()` only sees the leg it was given: a POST to an allowed
-   * host that 301/302/303/307/308-redirects to a disallowed host is
-   * delivered with its method and body intact, because Chromium's network
-   * stack follows the redirect itself without re-invoking Playwright's route
-   * handler for the new leg (verified against this project's Chromium build
-   * — a POST redirected cross-host reached the second host unblocked). The
-   * CDP Fetch domain, unlike `route()`, does re-pause at the *response*
-   * stage of a redirect, so it can inspect the `Location` header before the
-   * browser follows it (S6).
-   */
-  private async installRedirectGuard(page: Page): Promise<void> {
+  private async noteTarget(page: Page, id: string): Promise<void> {
     const client = await page.context().newCDPSession(page);
-    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Response' }] });
+    const { targetInfo } = (await client.send('Target.getTargetInfo')) as { targetInfo: { targetId: string } };
+    this.tabByTarget.set(targetInfo.targetId, id);
+    await this.guardInstalled.catch(() => undefined); // it makes the socket guard
+    if (this.sockets === undefined) return;
+    if (this.attached !== undefined) await guardWebSockets(page, this.sockets);
+    await guardBlobWorkers(client, this.sockets);
+    // A frame from another site runs in its own process, workers included.
+    const sockets = this.sockets;
+    const seen = new WeakSet<object>();
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame() || seen.has(frame)) return;
+      void (async () => {
+        const own = await page.context().newCDPSession(frame);
+        seen.add(frame);
+        await guardBlobWorkers(own, sockets);
+      })().catch(() => undefined); // same process as the page: its session covers it
+    });
+  }
+
+  /**
+   * Blocks unsafe methods to hosts outside the allowlist.
+   *
+   * One Fetch session on the *browser*, not on a page and not through
+   * `context.route`. Chromium pauses here every request of every target:
+   * cross-site iframes, a popup's first script, workers, shared and service
+   * workers, and the beacons a page fires while it unloads or its tab closes,
+   * which `route` never sees (Playwright continues any paused request without
+   * a networkId). Each redirect hop comes back too, with the method the
+   * browser will really use, so a 302 after a login goes on as the GET it is
+   * and a 307 to another host is judged as the write it is.
+   *
+   * Not requests, so not seen here: WebSocket messages (websocket-guard.ts),
+   * WebRTC (switched off in `createContext`) and WebTransport (removed there too).
+   */
+  private async installWriteGuard(): Promise<void> {
+    const browser = this.context.browser();
+    if (browser === null) throw new RastroError('cannot install the write guard: no browser handle');
+    const client = await browser.newBrowserCDPSession();
     client.on('Fetch.requestPaused', (event) => {
-      void this.handleRedirectPaused(client, page, event as CdpFetchRequestPaused).catch((err: unknown) => {
-        console.error('rastro: redirect guard failed to resolve a paused request', err);
+      void this.guardRequest(client, event as CdpFetchRequestPaused).catch(() => {
+        // The request died with its page before we answered: nothing was sent.
       });
     });
+    const answered = new Set<string>();
+    client.on('Fetch.authRequired', (event) => {
+      const { requestId, authChallenge } = event as { requestId: string; authChallenge: { source?: string; origin: string } };
+      const proxy = loadProxy(this.paths);
+      const site = this.httpAuth;
+      const login =
+        authChallenge.source === 'Proxy' ? (proxy?.username === undefined ? undefined : { username: proxy.username, password: proxy.password ?? '' })
+        : site?.origin === authChallenge.origin ? { username: site.username, password: site.password }
+        : undefined;
+      // Once each: asked again for the same request, the login was wrong.
+      const go = login !== undefined && !answered.has(requestId);
+      answered.add(requestId);
+      const authChallengeResponse = go ? { response: 'ProvideCredentials' as const, ...login } : { response: login === undefined ? ('Default' as const) : ('CancelAuth' as const) };
+      void client.send('Fetch.continueWithAuth', { requestId, authChallengeResponse }).catch(() => undefined);
+    });
+    const sockets: WebSocketGuard = {
+      maySend: (url) => this.mayWrite('GET', url) || this.mayWrite('POST', url),
+      mayConnect: (url) => this.mayReach(url),
+      onBlocked: (url, message) => {
+        const host = URL.canParse(url) ? new URL(url).hostname : '';
+        if (message === undefined) this.safeHook(() => this.hooks.onBlockedRequest?.(this.activeTabId, 'WEBSOCKET', url));
+        else this.safeHook(() => this.hooks.onBlockedWrite(this.activeTabId, 'WEBSOCKET', url, host, message));
+      },
+      onWorkerSent: (url, message) => this.safeHook(() => this.hooks.onWorkerSocketSent?.(this.activeTabId, url, message)),
+    };
+    this.sockets = sockets;
+    // In the person's browser only our tabs are routed (wirePage).
+    if (this.attached === undefined) await guardWebSockets(this.context, sockets);
+    this.workers = new WorkerGuard(await browser.newBrowserCDPSession(), sockets);
+    await this.workers.watch((url) => this.owner?.visited(url) ?? true);
+    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }], handleAuthRequests: true });
+    // Workers already running (an extension's starts with the browser) keep the
+    // unguarded loader they were born with: stop them, the next event starts
+    // them again behind the guard.
+    const page = this.context.pages()[0] ?? (await this.context.newPage());
+    // In the person's browser too: a site's worker is made to be stopped at
+    // any time, and one left running would write unseen for our tab.
+    const local = await this.context.newCDPSession(page);
+    await local.send('ServiceWorker.enable');
+    await local.send('ServiceWorker.stopAllWorkers');
+    await local.detach();
   }
 
-  private async handleRedirectPaused(client: CDPSession, page: Page, event: CdpFetchRequestPaused): Promise<void> {
-    const { requestId, request, responseStatusCode, responseHeaders } = event;
-    const isRedirect = responseStatusCode !== undefined && REDIRECT_STATUSES.has(responseStatusCode);
-    const nonIdempotent = !IDEMPOTENT_METHODS.has(request.method);
+  /** Approved form posts on their way, by address: the navigation that
+   * `replayable` starts is a GET until the guard gives it its body back. */
+  private readonly replays = new Map<string, { id: string; method: string; headers: Record<string, string>; postData: string }>();
 
-    if (isRedirect && nonIdempotent) {
-      const location = responseHeaders?.find((h) => h.name.toLowerCase() === 'location')?.value;
-      if (location) {
-        let host = '';
-        try {
-          host = new URL(location, request.url).hostname;
-        } catch {
-          // malformed Location: treat as blocked below, same as an unresolvable host anywhere else.
-        }
-        if (!hostAllowed(host, this.allowWrite)) {
-          const tabId = this.tabIdForPage(page) ?? this.activeTabId;
-          this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, location, host));
-          await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
-          return;
-        }
+  /** How to send a cancelled form post later, exactly as captured. Undefined
+   * for one with a file in it, whose bytes the browser does not hand over. */
+  private replayable(event: CdpFetchRequestPaused): ((id: () => string) => Promise<number | undefined>) | undefined {
+    const { request, frameId } = event;
+    const parts = request.postDataEntries ?? [];
+    if (request.hasPostData && (parts.length === 0 || parts.some((p) => p.bytes === undefined))) return undefined;
+    const tabId = frameId === undefined ? undefined : this.tabByTarget.get(frameId);
+    const page = tabId === undefined ? undefined : this.tab(tabId)?.page;
+    if (page === undefined) return undefined; // inside a frame: nothing to navigate from outside
+    const from = page.url();
+    return async (id) => {
+      if (page.isClosed() || page.url() !== from) throw new Error('page gone');
+      const postData = Buffer.concat(parts.map((p) => Buffer.from(p.bytes ?? '', 'base64'))).toString('base64');
+      // The guard sees addresses without their fragment.
+      const url = request.url.replace(/#.*$/, '');
+      this.replays.set(url, { id: id(), method: request.method, headers: request.headers, postData });
+      try {
+        return (await page.goto(url, { waitUntil: 'commit' }))?.status();
+      } catch {
+        // Sent already, or not: the entry is taken when the request leaves.
+        if (this.replays.has(url)) throw new Error('page gone');
+        return undefined;
+      } finally {
+        this.replays.delete(url);
       }
+    };
+  }
+
+  private async guardRequest(client: CDPSession, event: CdpFetchRequestPaused): Promise<void> {
+    const { requestId, request } = event;
+    const resourceType = event.resourceType.toLowerCase();
+    let tabId = (event.frameId === undefined ? undefined : this.tabByTarget.get(event.frameId)) ?? this.activeTabId;
+    if (this.owner !== undefined) {
+      // The person's own browsing passes untouched and unrecorded. Only a
+      // write, or a worker that could write, is worth finding out whose it is.
+      const mine = isWriteMethod(request.method)
+        ? await this.owner.tabFor(event, this.activeTabId)
+        : (this.owner.known(event) ?? (isWorkerScript(event) && this.owner.visited(request.url) ? this.activeTabId : null));
+      if (mine === null) {
+        await client.send('Fetch.continueRequest', { requestId });
+        return;
+      }
+      tabId = mine;
+    }
+    const seen = (): void => this.safeHook(() => this.hooks.onRequestSeen?.(tabId, request.method, request.url, resourceType, event.networkId));
+
+    const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
+    if (!this.mayReach(request.url)) {
+      this.safeHook(() => this.hooks.onBlockedRequest?.(tabId, request.method, request.url));
+      await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+      return;
+    }
+    const replay = resourceType === 'document' ? this.replays.get(request.url) : undefined;
+    if (replay !== undefined) {
+      this.replays.delete(request.url);
+      this.safeHook(() => this.hooks.onWriteSent?.(tabId, replay.method, request.url, resourceType, event.networkId, replay.id));
+      seen();
+      await client.send('Fetch.continueRequest', { requestId, method: replay.method, postData: replay.postData, headers: headerList({ ...request.headers, ...replay.headers }) });
+      return;
+    }
+    if (!isWriteMethod(request.method)) {
+      const mainFrame = event.frameId !== undefined && this.tabByTarget.has(event.frameId);
+      const refused = this.refuse?.({ url: request.url, method: request.method, resourceType, mainFrame });
+      if (refused !== undefined) {
+        if (refused === 'blocked') this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host));
+        await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+        return;
+      }
+      seen();
+      if (isWorkerScript(event)) await this.workers?.attach(event.networkId!);
+      await client.send('Fetch.continueRequest', { requestId });
+      return;
     }
 
-    await client.send('Fetch.continueResponse', { requestId });
+    const body = postDataOf(request);
+    if (!this.mayWrite(request.method, request.url)) {
+      const contentType = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+      // Approving one write is a way past the session's list, never past the
+      // policy's: a write beyond that one is blocked like any other.
+      const navigation = resourceType === 'document' ? this.replayable(event) : undefined;
+      if (this.approveWrites && !this.writesHeld && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
+        const write = this.held.add(
+          { tabId, method: request.method, url: request.url, host, body, contentType, ...(navigation === undefined && event.networkId !== undefined ? { networkId: event.networkId } : {}) },
+          async (go) => {
+            if (navigation !== undefined) return go ? navigation(() => write.id) : undefined;
+            if (go) {
+              seen();
+              await client.send('Fetch.continueRequest', { requestId });
+              if (body !== undefined) this.safeHook(() => this.hooks.onWriteBody?.(request.method, request.url, body));
+              this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType, event.networkId, write.id));
+            } else await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+            return undefined;
+          },
+        );
+        this.safeHook(() => this.hooks.onHeldWrite?.(write));
+        // `Aborted` leaves the page where it was; any other reason would put
+        // an error page in its place.
+        if (navigation !== undefined) await client.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' });
+        return;
+      }
+      this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host, body, contentType));
+      await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+      return;
+    }
+    if (body !== undefined) this.safeHook(() => this.hooks.onWriteBody?.(request.method, request.url, body));
+    seen();
+    // Noted before it leaves: a write nobody knows about is worse than one
+    // noted and lost with its page.
+    this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType, event.networkId));
+    await client.send('Fetch.continueRequest', { requestId });
   }
+}
+
+/** A page loaded before the guard keeps fetching around it until something
+ * makes the browser build its loaders again; switching interception on and off
+ * in each of its targets does, without touching the page. */
+async function guardLoadedPage(page: Page): Promise<void> {
+  for (const frame of page.frames()) {
+    // Throws for a frame that shares its parent's target, which covers it.
+    const client = await page.context().newCDPSession(frame === page.mainFrame() ? page : frame).catch(() => undefined);
+    if (client === undefined) continue;
+    await client.send('Fetch.enable', { patterns: [] });
+    await client.send('Fetch.disable');
+    await client.detach();
+  }
+}
+
+/** The main script of a worker: the browser asks for it itself, so it lacks the
+ * User-Agent every request of a page carries, and its id is the worker's. */
+function isWorkerScript(event: CdpFetchRequestPaused): boolean {
+  return event.resourceType === 'Other' && event.networkId !== undefined && !Object.keys(event.request.headers).some((n) => n.toLowerCase() === 'user-agent');
+}
+
+function headerList(headers: Record<string, string>): { name: string; value: string }[] {
+  return Object.entries(headers).map(([name, value]) => ({ name, value }));
+}
+
+function postDataOf(request: CdpFetchRequest): string | undefined {
+  if (request.postData !== undefined) return request.postData;
+  const parts = request.postDataEntries?.map((e) => e.bytes ?? '').filter(Boolean);
+  return parts?.length ? parts.map((b) => Buffer.from(b, 'base64').toString('utf8')).join('') : undefined;
 }
 
 // --- Minimal shape of the CDP Fetch payload this module reads; see the note
 // atop recorder.ts's own CDP interfaces for why these are hand-written rather
 // than imported from playwright-core's unexported protocol module.
 
-interface CdpFetchHeaderEntry {
-  name: string;
-  value: string;
+interface CdpFetchRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  postData?: string;
+  hasPostData?: boolean;
+  postDataEntries?: { bytes?: string }[];
 }
 
 interface CdpFetchRequestPaused {
   requestId: string;
-  request: { url: string; method: string };
-  responseStatusCode?: number;
-  responseHeaders?: CdpFetchHeaderEntry[];
+  /** The Network domain's id for the same request. */
+  networkId?: string;
+  frameId?: string;
+  resourceType: string;
+  request: CdpFetchRequest;
 }

@@ -3,7 +3,8 @@
 // Set-Cookie updates. Seeded from the browser session's cookies and saved with
 // mode 0600, since what it holds is a logged-in session.
 
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { replacePrivateFile } from '../core/private-file.ts';
 
 export interface JarCookie {
   name: string;
@@ -15,6 +16,12 @@ export interface JarCookie {
   secure: boolean;
   /** Seconds since the epoch; -1 for a session cookie. */
   expires: number;
+  httpOnly?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+  /** Set by an HTTP run and not in the browser yet. */
+  fresh?: true;
+  /** Given for one run only: never written to a cookie file. */
+  transient?: true;
 }
 
 /** The shape Playwright's `context.cookies()` returns. */
@@ -38,6 +45,12 @@ function pathMatches(path: string, cookiePath: string): boolean {
   return cookiePath.endsWith('/') || path[cookiePath.length] === '/';
 }
 
+/** `com`, `co.uk`: a cookie for one of these would go to every site under it.
+ * The real list has thousands of entries; this covers the shape of most. */
+function isPublicSuffix(domain: string): boolean {
+  return !domain.includes('.') || /^(ac|co|com|edu|gob|gov|gub|mil|net|nom|org)\.[a-z]{2}$/.test(domain);
+}
+
 function defaultPath(url: URL): string {
   const path = url.pathname;
   if (!path.startsWith('/') || path === '/') return '/';
@@ -47,6 +60,8 @@ function defaultPath(url: URL): string {
 
 export class CookieJar {
   cookies: JarCookie[];
+  /** A server set or cleared a cookie since the jar was made. */
+  changed = false;
 
   constructor(cookies: JarCookie[] = []) {
     this.cookies = cookies;
@@ -71,16 +86,17 @@ export class CookieJar {
     return jar;
   }
 
+  forHosts(hosts: string[]): JarCookie[] {
+    return this.cookies.filter((c) => hosts.some((h) => domainMatches(h, c)));
+  }
+
   static load(file: string): CookieJar {
     if (!existsSync(file)) return new CookieJar();
     return new CookieJar(JSON.parse(readFileSync(file, 'utf8')) as JarCookie[]);
   }
 
   save(file: string): void {
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.cookies), { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, file);
+    replacePrivateFile(file, JSON.stringify(this.cookies.filter((c) => !c.transient)));
   }
 
   private live(now: number): JarCookie[] {
@@ -121,22 +137,33 @@ export class CookieJar {
         path: defaultPath(u),
         secure: false,
         expires: -1,
+        fresh: true,
       };
       let maxAge: number | undefined;
+      let refused = false;
       for (const attr of attrs) {
         const [rawKey, ...rest] = attr.split('=');
         const key = rawKey?.trim().toLowerCase();
         const value = rest.join('=').trim();
         if (key === 'domain' && value) {
           const domain = value.replace(/^\./, '').toLowerCase();
-          // A server may only set cookies for itself or a parent domain.
-          if (u.hostname !== domain && !u.hostname.endsWith(`.${domain}`)) continue;
-          cookie.domain = domain;
-          cookie.hostOnly = false;
+          if (domain === u.hostname) {
+            cookie.hostOnly = isPublicSuffix(domain);
+          } else if (u.hostname.endsWith(`.${domain}`) && !isPublicSuffix(domain)) {
+            cookie.domain = domain;
+            cookie.hostOnly = false;
+          } else {
+            // For another site, or for a whole top-level domain: browsers drop the cookie.
+            refused = true;
+          }
         } else if (key === 'path' && value.startsWith('/')) {
           cookie.path = value;
         } else if (key === 'secure') {
           cookie.secure = true;
+        } else if (key === 'httponly') {
+          cookie.httpOnly = true;
+        } else if (key === 'samesite' && /^(strict|lax|none)$/i.test(value)) {
+          cookie.sameSite = (value[0]!.toUpperCase() + value.slice(1).toLowerCase()) as 'Strict' | 'Lax' | 'None';
         } else if (key === 'max-age' && /^-?\d+$/.test(value)) {
           maxAge = Number(value);
         } else if (key === 'expires') {
@@ -144,6 +171,8 @@ export class CookieJar {
           if (!Number.isNaN(t)) cookie.expires = Math.floor(t / 1000);
         }
       }
+      if (refused) continue;
+      this.changed = true;
       if (maxAge !== undefined) cookie.expires = maxAge <= 0 ? 0 : Math.floor(now / 1000) + maxAge;
 
       this.cookies = this.cookies.filter(

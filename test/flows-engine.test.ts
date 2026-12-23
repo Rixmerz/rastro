@@ -1,10 +1,10 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { secretRemove, secretSet } from '../src/security/vault.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import type { Page } from 'playwright-core';
 import { createEngine, EngineCore } from '../src/engine/engine.ts';
 import { startFixtureServer } from './fixtures/server.ts';
 import type { FixtureServer } from './fixtures/server.ts';
@@ -70,6 +70,12 @@ async function waitForActionCount(
   }
 }
 
+/** What a person's keyboard does. Playwright's `selectOption` makes up its events, and a recording only takes real ones. */
+async function chooseByKeyboard(page: Page, selector: string, text: string): Promise<void> {
+  await page.focus(selector);
+  await page.keyboard.type(text);
+}
+
 // ---------------------------------------------------------------------------
 // Human capture: recordStart/recordStop driven by Playwright's own page API
 // (never real input injection) on the session's live page.
@@ -96,17 +102,17 @@ describe('human capture', () => {
         //
         // `fill()` only dispatches `input`, not `change` (a real user fires
         // `change` by moving focus away); `.blur()` reproduces that.
-        await page.fill('input[name="nombre"]', 'Ana');
-        await page.locator('input[name="nombre"]').blur();
+        await page.fill('input[name="name"]', 'Ana');
+        await page.locator('input[name="name"]').blur();
         await waitForActionCount(engine, 2);
-        await page.fill('input[name="clave"]', 'hunter2');
-        await page.locator('input[name="clave"]').blur();
+        await page.fill('input[name="password"]', 'hunter2');
+        await page.locator('input[name="password"]').blur();
         await waitForActionCount(engine, 3);
-        await page.selectOption('select[name="pais"]', { label: 'AR' });
+        await chooseByKeyboard(page, 'select[name="country"]', 'AR');
         await waitForActionCount(engine, 4);
-        await page.check('input[name="acepto"]');
+        await page.check('input[name="agree"]');
         await waitForActionCount(engine, 5);
-        await page.click('[data-testid="guardar"]');
+        await page.click('[data-testid="save"]');
         await page.waitForURL('**/record/done');
 
         // 1 (initial open) + 5 human actions.
@@ -119,13 +125,13 @@ describe('human capture', () => {
         expect(stopRes.text).toContain(`saved to ${savePath}`);
 
         const historyRes = await engine.history({});
-        expect(historyRes.text).toContain('[human] fill «Nombre»');
-        expect(historyRes.text).toContain('[human] fill «Clave»');
+        expect(historyRes.text).toContain('[human] fill «Name»');
+        expect(historyRes.text).toContain('[human] fill «Password»');
         expect(historyRes.text).toContain('•••');
         expect(historyRes.text).not.toContain('hunter2');
-        expect(historyRes.text).toContain('[human] select «País»');
-        expect(historyRes.text).toContain('[human] check «Acepto»');
-        expect(historyRes.text).toContain('[human] click «Guardar»');
+        expect(historyRes.text).toContain('[human] select «Country»');
+        expect(historyRes.text).toContain('[human] check «I agree»');
+        expect(historyRes.text).toContain('[human] click «Save»');
 
         const savedYaml = readFileSync(savePath, 'utf8');
         expect(savedYaml).not.toContain('hunter2');
@@ -145,7 +151,7 @@ describe('human capture', () => {
       // Run the captured flow in a fresh session, supplying the secret param.
       const replay = await createEngine(nextSession('replay'));
       try {
-        const result = await replay.flowRun({ file: savePath, params: { clave: 'hunter2' } });
+        const result = await replay.flowRun({ file: savePath, params: { password: 'hunter2' } });
         const data = result.data as { ok: boolean; lines: string[] };
         expect(data.ok, data.lines.join('\n')).toBe(true);
       } finally {
@@ -172,16 +178,16 @@ describe('human capture: overlapping fast gestures (R4)', () => {
         const page = engine.session!.activePage();
 
         // No waits between these: the fill's own quiet-wait (up to 5s) is
-        // still running its internal poll when the clave field's change and
+        // still running its internal poll when the password field's change and
         // the click's DOM notifications arrive, exactly the overlap a fast
         // real human gesture produces.
-        await page.fill('input[name="nombre"]', 'Ana');
-        await page.fill('input[name="clave"]', 'hunter2');
-        await page.locator('input[name="clave"]').blur();
-        await page.click('[data-testid="guardar"]');
+        await page.fill('input[name="name"]', 'Ana');
+        await page.fill('input[name="password"]', 'hunter2');
+        await page.locator('input[name="password"]').blur();
+        await page.click('[data-testid="save"]');
         await page.waitForURL('**/record/done');
 
-        // 1 (initial open) + fill nombre + fill clave + click.
+        // 1 (initial open) + fill name + fill password + click.
         await waitForActionCount(engine, 4);
 
         const stopRes = await engine.recordStop({ save: savePath });
@@ -209,7 +215,7 @@ describe('human capture: overlapping fast gestures (R4)', () => {
       // sits on the step that can actually satisfy it.
       const replay = await createEngine(nextSession('overlap-replay'));
       try {
-        const result = await replay.flowRun({ file: savePath, params: { clave: 'hunter2' } });
+        const result = await replay.flowRun({ file: savePath, params: { password: 'hunter2' } });
         const data = result.data as { ok: boolean; lines: string[] };
         expect(data.ok, data.lines.join('\n')).toBe(true);
       } finally {
@@ -233,9 +239,9 @@ describe('human capture: popup gestures record against their own tab (R15)', () 
         await engine.recordStart({ url: `${server.origin}/popup` });
         const opener = engine.session!.activePage();
 
-        const [popup] = await Promise.all([opener.waitForEvent('popup'), opener.click('#abrir')]);
+        const [popup] = await Promise.all([opener.waitForEvent('popup'), opener.click('#open')]);
         await popup.waitForLoadState();
-        await waitForActionCount(engine, 2); // open + click "Abrir"
+        await waitForActionCount(engine, 2); // open + click "Open"
 
         await popup.click('h1');
         await waitForActionCount(engine, 3);
@@ -257,73 +263,62 @@ describe('human capture: popup gestures record against their own tab (R15)', () 
 });
 
 // ---------------------------------------------------------------------------
-// S9 (CWE-346): a forged capture call from a child frame is dropped, and
-// masking never trusts the page's own `isPassword` flag.
+// S9 (CWE-346): only what the browser saw a person do is recorded. A page has
+// no way to reach the recorder, and an event it makes up is not a gesture.
 // ---------------------------------------------------------------------------
 
 describe('capture trust boundary (S9)', () => {
-  test(
-    'a __rastroCapture call from a child frame is ignored',
-    async () => {
-      const engine = await EngineCore.create(nextSession('frame-forge'));
-      try {
-        await engine.recordStart({ url: `${server.origin}/captcha` });
-        const page = engine.session!.activePage();
-        await waitForActionCount(engine, 1); // just the open
+  /** Everything a hostile page can try. Runs in the page's own world. */
+  const forge = (): string[] => {
+    const event = { kind: 'click', bundle: { role: 'button', name: 'Forged' }, secret: false, ts: Date.now(), url: location.href };
+    const reachable: string[] = [];
+    for (const name of ['__rastroCapture', '__rastroGesture', '__rastroFlush', '__rastroCleanup']) {
+      const found = (window as unknown as Record<string, unknown>)[name];
+      if (found === undefined) continue;
+      reachable.push(name);
+      if (typeof found === 'function') (found as (e: unknown) => void)(JSON.stringify(event));
+    }
+    const button = document.createElement('button');
+    button.textContent = 'Forged';
+    const field = document.createElement('input');
+    field.setAttribute('aria-label', 'Forged');
+    document.body.append(button, field);
+    button.click();
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    button.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    field.value = 'forged';
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    return reachable;
+  };
 
-        const child = page.frames().find((f) => f !== page.mainFrame());
-        expect(child).toBeDefined();
-        await child!.evaluate(() => {
-          (window as unknown as { __rastroCapture: (e: unknown) => void }).__rastroCapture({
-            kind: 'click',
-            bundle: { role: 'button', name: 'Forged' },
-            isPassword: false,
-            ts: Date.now(),
-          });
-        });
+  test('neither the page nor a foreign frame can write a step into the recording', async () => {
+    const engine = await EngineCore.create(nextSession('forge'));
+    const savePath = join(home, 'forged.yaml');
+    try {
+      await engine.recordStart({ url: `${server.origin}/record` });
+      const page = engine.session!.activePage();
+      await page.evaluate(() => {
+        const f = document.createElement('iframe');
+        f.setAttribute('sandbox', 'allow-scripts');
+        f.src = '/login';
+        return new Promise((r) => { f.onload = r; document.body.append(f); });
+      });
+      const child = page.frames().find((f) => f.url().endsWith('/login'))!;
+      expect(await page.evaluate(forge)).toEqual([]);
+      expect(await child.evaluate(forge)).toEqual([]);
 
-        // Give the (should-be-rejected) call a moment to land if it weren't filtered.
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        await engine.recordStop({});
-        const historyRes = await engine.history({});
-        const actions = historyRes.data as { targetName?: string }[];
-        expect(actions.some((a) => a.targetName === 'Forged')).toBe(false);
-      } finally {
-        await engine.shutdown();
-      }
-    },
-    30000,
-  );
-
-  test(
-    'secret masking is decided from the bundle inputType, not a forged isPassword flag',
-    async () => {
-      const engine = await EngineCore.create(nextSession('mask-trust'));
-      try {
-        await engine.recordStart({ url: `${server.origin}/record` });
-        const page = engine.session!.activePage();
-        await waitForActionCount(engine, 1);
-
-        await page.evaluate(() => {
-          (window as unknown as { __rastroCapture: (e: unknown) => void }).__rastroCapture({
-            kind: 'fill',
-            bundle: { role: 'textbox', name: 'Clave', inputType: 'password' },
-            value: 'realsecret123',
-            isPassword: false,
-            ts: Date.now(),
-          });
-        });
-        await waitForActionCount(engine, 2);
-
-        const historyRes = await engine.history({});
-        expect(historyRes.text).not.toContain('realsecret123');
-        expect(historyRes.text).toContain('•••');
-      } finally {
-        await engine.shutdown();
-      }
-    },
-    30000,
-  );
+      // A real gesture afterwards arrives alone: gestures are delivered in order.
+      await page.click('input[name="name"]');
+      await page.keyboard.type('Ana');
+      const stopped = await engine.recordStop({ save: savePath });
+      expect(stopped.text).toContain('recorded 2 steps');
+      expect(readFileSync(savePath, 'utf8')).not.toMatch(/forged/i);
+    } finally {
+      await engine.shutdown();
+    }
+  }, 30000);
 });
 
 // ---------------------------------------------------------------------------
@@ -340,9 +335,9 @@ function loginFlow(name: string, requestPattern: string): Flow {
     steps: [
       { open: `${server.origin}/login`, id: 's1' },
       { fill: { label: 'Email' }, value: 'a@b.com', id: 's2' },
-      { fill: { label: 'Contraseña' }, value: '{{password}}', id: 's3' },
+      { fill: { label: 'Password' }, value: '{{password}}', id: 's3' },
       {
-        click: { role: 'button', name: 'Entrar' },
+        click: { role: 'button', name: 'Sign in' },
         expect: { requests: [requestPattern] },
         id: 's4',
       },
@@ -401,9 +396,9 @@ describe('flow run from', () => {
             // Unreachable: proves this step is skipped, not just fast.
             { open: 'http://127.0.0.1:1/unreachable', id: 's1' },
             { fill: { label: 'Email' }, value: 'a@b.com', id: 's2' },
-            { fill: { label: 'Contraseña' }, value: '{{password}}', id: 's3' },
+            { fill: { label: 'Password' }, value: '{{password}}', id: 's3' },
             {
-              click: { role: 'button', name: 'Entrar' },
+              click: { role: 'button', name: 'Sign in' },
               expect: { requests: ['POST /login 3xx'] },
               id: 's4',
             },
@@ -432,7 +427,7 @@ describe('flow conditionals', () => {
           steps: [
             { open: `${server.origin}/login`, id: 's1' },
             {
-              if: { text: 'Iniciar sesión' },
+              if: { text: 'Log in' },
               then: [{ fill: { label: 'Email' }, value: 'a@b.com', id: 's2a' }],
               else: [{ goto: `${server.origin}/help`, id: 's2b' }],
               id: 's2',
@@ -461,7 +456,7 @@ describe('flow conditionals', () => {
           steps: [
             { open: `${server.origin}/login`, id: 's1' },
             {
-              if: { text: 'texto que no existe en la página' },
+              if: { text: 'text that is not on the page' },
               then: [{ fill: { label: 'Email' }, value: 'a@b.com', id: 's2a' }],
               else: [{ goto: `${server.origin}/help`, id: 's2b' }],
               id: 's2',
@@ -493,7 +488,7 @@ describe('continue recording', () => {
         name: 'continued',
         steps: [
           { open: `${server.origin}/record`, id: 's1' },
-          { fill: { label: 'Nombre' }, value: 'Beto', id: 's2' },
+          { fill: { label: 'Name' }, value: 'Beto', id: 's2' },
         ],
       };
       const prefixFile = writeFlow('continue', prefix);
@@ -506,9 +501,9 @@ describe('continue recording', () => {
         await waitForActionCount(engine, 2);
 
         const page = engine.session!.activePage();
-        await page.selectOption('select[name="pais"]', { label: 'CL' });
+        await chooseByKeyboard(page, 'select[name="country"]', 'AR');
         await waitForActionCount(engine, 3);
-        await page.click('[data-testid="guardar"]');
+        await page.click('[data-testid="save"]');
         await page.waitForURL('**/record/done');
 
         await waitForActionCount(engine, 4);
@@ -519,7 +514,7 @@ describe('continue recording', () => {
         const flow = parseFlow(readFileSync(savePath, 'utf8'));
         expect(flow.steps).toHaveLength(4);
         expect(flow.steps[0]).toMatchObject({ open: `${server.origin}/record`, id: 's1' });
-        expect(flow.steps[1]).toMatchObject({ fill: { label: 'Nombre' }, value: 'Beto', id: 's2' });
+        expect(flow.steps[1]).toMatchObject({ fill: { label: 'Name' }, value: 'Beto', id: 's2' });
         const kinds = flow.steps.slice(2).map((s) => Object.keys(s as unknown as Record<string, unknown>)[0]);
         expect(kinds).toContain('select');
         expect(kinds).toContain('click');
@@ -543,13 +538,13 @@ describe('flow export/import', () => {
         name: 'export-me',
         steps: [
           { open: `${server.origin}/record`, id: 's1' },
-          { click: { role: 'button', name: 'Guardar', testId: 'guardar' }, id: 's2' },
+          { click: { role: 'button', name: 'Save', testId: 'save' }, id: 's2' },
         ],
       };
       const file = writeFlow('export', flow);
       const result = await engine.flowExport({ file, format: 'playwright' });
       const code = readFileSync((result.data as { file: string }).file, 'utf8');
-      expect(code).toMatch(/getByRole\("button", \{ name: "Guardar", exact: true \}\)|getByTestId\("guardar"\)/);
+      expect(code).toMatch(/getByRole\("button", \{ name: "Save", exact: true \}\)|getByTestId\("save"\)/);
     } finally {
       await engine.shutdown();
     }
@@ -565,7 +560,7 @@ describe('flow export/import', () => {
           { type: 'navigate', url: `${server.origin}/login` },
           { type: 'change', value: 'a@b.com', selectors: [['input[name="email"]']] },
           { type: 'change', value: 'right', selectors: [['input[name="password"]']] },
-          { type: 'click', selectors: [['aria/Entrar[role="button"]']] },
+          { type: 'click', selectors: [['aria/Sign in[role="button"]']] },
         ],
       };
       const jsonFile = flowPath('chrome-recording').replace(/\.yaml$/, '.json');
@@ -575,7 +570,7 @@ describe('flow export/import', () => {
       const importRes = await engine.flowImport({ file: jsonFile, out });
       expect((importRes.data as { file: string }).file).toBe(out);
 
-      const runRes = await engine.flowRun({ file: out, params: {} });
+      const runRes = await engine.flowRun({ file: out, params: { password: 'right' } });
       const data = runRes.data as { ok: boolean; lines: string[] };
       expect(data.ok, data.lines.join('\n')).toBe(true);
     } finally {
@@ -584,9 +579,7 @@ describe('flow export/import', () => {
   });
 });
 
-const hasKeyring = spawnSync('sh', ['-c', 'command -v secret-tool'], { stdio: 'ignore' }).status === 0;
-
-describe.runIf(hasKeyring)('a vault value never reaches the trace', () => {
+describe('a vault value never reaches the trace', () => {
   const ENTRY = 'rastro.flowtest.pw';
   afterAll(() => {
     secretRemove(ENTRY);
@@ -695,23 +688,20 @@ describe('upload as a flow step', () => {
         writeFileSync(allowed, 'contenido');
 
         const flow: Flow = {
-          name: 'subir',
-          params: { archivo: { description: 'recorded as material.txt' } },
+          name: 'upload-file',
+          params: { file: { description: 'recorded as material.txt' } },
           steps: [
             { open: `${server.origin}/upload`, id: 's1' },
-            { upload: { label: 'Adjunto' }, value: '{{archivo}}', id: 's2' },
+            { upload: { label: 'Attachment' }, value: '{{file}}', id: 's2' },
           ] as unknown as Flow['steps'],
         };
         const file = writeFlow('flow-upload', flow);
 
-        const ok = await engine.flowRun({ file, params: { archivo: allowed } });
+        const ok = await engine.flowRun({ file, params: { file: allowed } });
         expect((ok.data as { ok: boolean; lines: string[] }).ok, (ok.data as { lines: string[] }).lines.join('\n')).toBe(true);
 
         // The same flow pointed outside the sandbox must refuse, not attach.
-        const refused = await engine.flowRun({ file, params: { archivo: '/etc/hostname' } });
-        const data = refused.data as { ok: boolean; reason?: string };
-        expect(data.ok).toBe(false);
-        expect(data.reason).toMatch(/upload outside allowed dirs/);
+        await expect(engine.flowRun({ file, params: { file: '/etc/hostname' } })).rejects.toThrow(/upload outside allowed dirs/);
       } finally {
         await engine.shutdown();
       }

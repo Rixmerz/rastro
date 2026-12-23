@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { call } from '../src/daemon/client.ts';
 import { parseFlow } from '../src/flow/format.ts';
 
@@ -23,6 +24,8 @@ beforeAll(() => {
   process.env.RASTRO_HOME = home;
   process.env.XDG_RUNTIME_DIR = runtime;
   process.env.RASTRO_ENGINE_MODULE = FAKE_ENGINE;
+  // Node writes it as a daemon exits, into the folder being deleted.
+  process.env.NODE_DISABLE_COMPILE_CACHE = '1';
 });
 
 afterAll(async () => {
@@ -36,8 +39,9 @@ afterAll(async () => {
   delete process.env.RASTRO_HOME;
   delete process.env.XDG_RUNTIME_DIR;
   delete process.env.RASTRO_ENGINE_MODULE;
-  rmSync(home, { recursive: true, force: true });
-  rmSync(runtime, { recursive: true, force: true });
+  delete process.env.NODE_DISABLE_COMPILE_CACHE;
+  removeTree(home);
+  removeTree(runtime);
 });
 
 function track(session: string): string {
@@ -82,11 +86,11 @@ describe('rastro CLI', () => {
 
   test('fill shorthand maps to act with secret', async () => {
     const session = track('cli-fill');
-    const { stdout, code } = await runCli(['-s', session, 'fill', 'e3', 'hola', '--secret', '--json']);
+    const { stdout, code } = await runCli(['-s', session, 'fill', 'e3', 'hello', '--secret', '--json']);
     expect(code).toBe(0);
     const data = dataOf(stdout) as { method: string; params: Record<string, unknown> };
     expect(data.method).toBe('act');
-    expect(data.params).toMatchObject({ ref: 'e3', kind: 'fill', value: 'hola', secret: true });
+    expect(data.params).toMatchObject({ ref: 'e3', kind: 'fill', value: 'hello', secret: true });
   });
 
   test('open maps --allow-upload to absolute allowUpload paths', async () => {
@@ -121,6 +125,28 @@ describe('rastro CLI', () => {
     // trace's fake response is 10 KB of text, but --json only carries `data`.
     const data = dataOf(stdout) as { method: string; params: Record<string, unknown> };
     expect(data.params).toMatchObject({ type: ['request', 'console'] });
+  });
+
+  test('trace search flags and a time limit per call', async () => {
+    const session = track('cli-search');
+    const { stdout } = await runCli(['-s', session, 'trace', '--find', '19,90', '--url', '/api', '--method', 'POST', '--status', '4xx', '--json']);
+    expect((dataOf(stdout) as { params: unknown }).params).toMatchObject({ find: '19,90', url: '/api', method: 'POST', status: '4xx' });
+    const clicked = await runCli(['-s', session, 'click', 'e1', '--timeout-ms', '900', '--json']);
+    expect((dataOf(clicked.stdout) as { params: unknown }).params).toEqual({ ref: 'e1', kind: 'click' });
+    expect((await runCli(['-s', session, 'click', 'e1', '--timeout-ms', 'soon'])).code).toBe(2);
+  });
+
+  test('gc and purge spare a running session, and purge asks first', async () => {
+    const session = track('cli-purge');
+    await runCli(['-s', session, 'view']);
+    expect(await runCli(['gc', '--dry-run'])).toEqual({ stdout: 'nothing to clean\n', stderr: '', code: 0 });
+    expect((await runCli(['purge', session, '--yes'])).stderr).toContain(`session ${session} is running`);
+    await runCli(['-s', session, 'close']);
+    const asked = await runCli(['purge', session]);
+    expect(asked.code).toBe(1);
+    expect(asked.stderr).toContain(`rastro purge ${session} --yes`);
+    expect((await runCli(['purge', session, '--yes'])).stdout).toContain(`purged ${session}`);
+    expect(existsSync(join(home, 'sessions', session))).toBe(false);
   });
 
   test('flow run collects repeated --param into an object', async () => {
@@ -240,6 +266,28 @@ describe('rastro CLI', () => {
     expect(written.length).toBeGreaterThan(4096);
     const printedBody = stdout.split('\n').slice(1);
     expect(printedBody.length).toBeLessThanOrEqual(20);
+  });
+
+  test('a --json answer over its limit says so and where the whole is', async () => {
+    const session = track('cli-large-json');
+    process.env.RASTRO_JSON_MAX = '300';
+    try {
+      const { stdout } = await runCli(['-s', session, '--json', 'eval', 'x'.repeat(5000)]);
+      const answer = JSON.parse(stdout) as { ok: boolean; truncated: { file: string; chars: number } };
+      expect(answer.ok).toBe(true);
+      expect(stdout.length).toBeLessThan(1000);
+      expect(readFileSync(answer.truncated.file, 'utf8')).toHaveLength(answer.truncated.chars);
+      expect(readFileSync(answer.truncated.file, 'utf8')).toContain('x'.repeat(5000));
+    } finally {
+      delete process.env.RASTRO_JSON_MAX;
+    }
+  });
+
+  test('a mistyped command is answered with the likely one, not the whole help', async () => {
+    const { stderr, code } = await runCli(['veiw']);
+    expect(code).toBe(2);
+    expect(stderr).toContain('unknown command "veiw", did you mean "view"?');
+    expect(stderr.split('\n').length).toBeLessThan(5);
   });
 
   test('an engine error exits 1 and prints the hint on stderr', async () => {

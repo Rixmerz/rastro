@@ -29,7 +29,7 @@ describe('login flow', () => {
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain('<form method="post" action="/login">');
-    expect(html).toContain('Iniciar sesión');
+    expect(html).toContain('Log in');
   });
 
   test('POST /login with valid credentials redirects and sets cookies', async () => {
@@ -57,7 +57,7 @@ describe('login flow', () => {
   test('/panel has 18 buttons and loads panel.js', async () => {
     const res = await fetch(`${server.origin}/panel`);
     const html = await res.text();
-    expect(html.match(/<button>Producto \d+<\/button>/g)?.length).toBe(18);
+    expect(html.match(/<button>Product \d+<\/button>/g)?.length).toBe(18);
     expect(html).toContain('/static/panel.js');
 
     const js = await fetch(`${server.origin}/static/panel.js`);
@@ -90,9 +90,9 @@ describe('hits tracking', () => {
 
 describe('other fixture pages', () => {
   test('/download link has attachment headers', async () => {
-    const res = await fetch(`${server.origin}/files/factura.pdf`);
+    const res = await fetch(`${server.origin}/files/invoice.pdf`);
     expect(res.status).toBe(200);
-    expect(res.headers.get('content-disposition')).toBe('attachment; filename="factura.pdf"');
+    expect(res.headers.get('content-disposition')).toBe('attachment; filename="invoice.pdf"');
     const buf = new Uint8Array(await res.arrayBuffer());
     expect(new TextDecoder().decode(buf.slice(0, 8))).toBe('%PDF-1.4');
   });

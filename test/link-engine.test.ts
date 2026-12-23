@@ -43,7 +43,7 @@ test(
       `name: rt-login
 steps:
   - open: ${server.origin}/rt/login
-  - click: { role: button, name: Entrar }
+  - click: { role: button, name: Sign in }
     expect: { url: /rt/form }
 `,
     );
@@ -61,14 +61,21 @@ params:
   title: { type: string, description: the note title }
 steps:
   - open: ${server.origin}/rt/form
-  - fill: { role: textbox, name: Título }
+  - fill: { role: textbox, name: Title }
     value: "{{title}}"
-  - click: { role: button, name: Guardar }
+  - click: { role: button, name: Save }
     expect: { url: /rt/notes/* }
 `,
     );
 
     const session = 'link-1';
+    const recipeFile = join(flowsDir, 'add-note.link.yaml');
+    const jarFile = sessionPaths(session).cookies;
+    const browserCalls: string[] = [];
+    const fakeBrowser: CallFn = (_s, method) => {
+      browserCalls.push(method);
+      return Promise.resolve({ text: 'browser ran', data: { routine: 'add-note', ok: true, engine: 'browser', stepsRun: 3, writes: [], verified: true } });
+    };
     const engine = await EngineCore.create(session);
     try {
       await engine.open({ timeoutMs: 3000 });
@@ -76,42 +83,42 @@ steps:
       // only the attempt that worked.
       const linked = await engine.flowLink({ file, params: { title: 'Primera' } });
       expect(linked.text).toMatch(/linked 2 requests \(1 writes\)/);
-      expect(linked.text).toContain('extracted per run: csrf');
+      expect(linked.text).toContain('forms filled in from the page of each run: q2 from q1');
+      expect(linked.text).toContain('not verified yet: needs a browser run with other values of title');
+
+      const recipeText = readFileSync(recipeFile, 'utf8');
+      const recipe = parseRecipe(recipeText);
+      expect(recipe.requests.map((r) => `${r.method} ${new URL(r.url).pathname} ${r.expect}`)).toEqual(['GET /rt/form 2xx', 'POST /rt/note 3xx']);
+      // The hidden token is the page's own business: only what the flow filled in is named.
+      expect(recipe.requests[1]!.submit).toEqual({ page: 'q1', form: { action: '/rt/note' }, set: [{ name: 'title', value: '{{title}}' }] });
+      expect(recipeText).not.toContain('rt_auth');
+      expect(statSync(recipeFile).mode & 0o777).toBe(0o600);
+      expect(statSync(jarFile).mode & 0o777).toBe(0o600);
+
+      // Unverified recipe: auto still goes to the browser.
+      await dispatchRoutine(routine(file), { title: 'x' }, session, { engine: 'auto', callFn: fakeBrowser, timeoutMs: 1000 });
+      expect(browserCalls).toEqual(['routineRun']);
+
+      // Explicit http: no browser, a new title, the server's fresh CSRF accepted.
+      const before = server.notes().length;
+      const http = await dispatchRoutine(routine(file), { title: 'Segunda' }, session, { engine: 'http', callFn: noBrowser, timeoutMs: 1000 });
+      const result = http.data as RoutineResult;
+      expect(result).toMatchObject({ ok: true, engine: 'http', stepsRun: 2 });
+      expect(server.notes().slice(before)).toEqual([{ id: before + 1, title: 'Segunda' }]);
+      expect(http.text).toContain('add-note ok · 2 steps · http');
+      // The site said yes, which does not prove the recipe sent the right thing.
+      expect(routine(file).link).toMatchObject({ state: 'fresh', verified: false, missing: 'needs a browser run with other values of title' });
+
+      // A browser run with another title sends what the recipe would have sent.
+      const real: CallFn = (_s, method, p) => (engine as unknown as Record<string, (q: unknown) => ReturnType<CallFn>>)[method]!(p);
+      const repeated = await dispatchRoutine(routine(file), { title: 'Primera' }, session, { engine: 'browser', callFn: real, timeoutMs: 60_000 });
+      expect(repeated.text).toContain('recipe: sends what the browser sent; to verify it, needs a browser run with other values of title');
+      const other = await dispatchRoutine(routine(file), { title: 'Segunda bis' }, session, { engine: 'auto', callFn: real, timeoutMs: 60_000 });
+      expect(other.text).toContain('recipe: sends what the browser sent; verified, so auto runs it over http');
+      expect(routine(file).link).toMatchObject({ verified: true });
     } finally {
       await engine.shutdown();
     }
-
-    const recipeFile = join(flowsDir, 'add-note.link.yaml');
-    const recipeText = readFileSync(recipeFile, 'utf8');
-    const recipe = parseRecipe(recipeText);
-    expect(recipe.requests.map((r) => `${r.method} ${new URL(r.url).pathname} ${r.expect}`)).toEqual(['GET /rt/form 2xx', 'POST /rt/note 3xx']);
-    expect(recipe.requests[0]!.extract).toEqual({ csrf: { input: 'csrf' } });
-    expect(recipe.requests[1]!.form).toEqual([
-      { name: 'csrf', value: '{{csrf}}' },
-      { name: 'title', value: '{{title}}' },
-    ]);
-    expect(recipeText).not.toContain('rt_auth');
-    expect(statSync(recipeFile).mode & 0o777).toBe(0o600);
-    const jarFile = sessionPaths(session).cookies;
-    expect(statSync(jarFile).mode & 0o777).toBe(0o600);
-
-    // Unverified recipe: auto still goes to the browser.
-    const browserCalls: string[] = [];
-    const fakeBrowser: CallFn = (_s, method) => {
-      browserCalls.push(method);
-      return Promise.resolve({ text: 'browser ran', data: { routine: 'add-note', ok: true, engine: 'browser', stepsRun: 3, writes: [], verified: true } });
-    };
-    await dispatchRoutine(routine(file), { title: 'x' }, session, { engine: 'auto', callFn: fakeBrowser, timeoutMs: 1000 });
-    expect(browserCalls).toEqual(['routineRun']);
-
-    // Explicit http: no browser, a new title, the server's fresh CSRF accepted.
-    const before = server.notes().length;
-    const http = await dispatchRoutine(routine(file), { title: 'Segunda' }, session, { engine: 'http', callFn: noBrowser, timeoutMs: 1000 });
-    const result = http.data as RoutineResult;
-    expect(result).toMatchObject({ ok: true, engine: 'http', stepsRun: 2 });
-    expect(server.notes().slice(before)).toEqual([{ id: before + 1, title: 'Segunda' }]);
-    expect(http.text).toContain('add-note ok · 2 steps · http');
-    expect(routine(file).link).toMatchObject({ state: 'fresh', verified: true });
 
     // Verified: auto now replays over http on its own.
     const auto = await dispatchRoutine(routine(file), { title: 'Tercera' }, session, { engine: 'auto', callFn: noBrowser, timeoutMs: 1000 });

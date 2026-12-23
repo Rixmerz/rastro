@@ -124,7 +124,7 @@ describe('rastro e2e: CLI -> daemon -> real engine', () => {
       expect(code).toBe(0);
       expect(stdout).toMatch(/\[e[^\]]*\]/);
       expect(stdout).toContain('textbox «Email»');
-      expect(stdout).toContain('button «Entrar»');
+      expect(stdout).toContain('button «Sign in»');
       expect(Math.ceil(stdout.length / 4)).toBeLessThanOrEqual(400);
     },
     60000,
@@ -135,8 +135,8 @@ describe('rastro e2e: CLI -> daemon -> real engine', () => {
     async () => {
       const emailRef = await findRef(session, 'Email');
       staleEmailRef = emailRef;
-      const passwordRef = await findRef(session, 'Contraseña');
-      const entrarRef = await findRef(session, 'Entrar');
+      const passwordRef = await findRef(session, 'Password');
+      const signInRef = await findRef(session, 'Sign in');
 
       const fillEmail = await runCli(['-s', session, 'fill', emailRef, 'test@example.com']);
       expect(fillEmail.code).toBe(0);
@@ -144,7 +144,7 @@ describe('rastro e2e: CLI -> daemon -> real engine', () => {
       const fillPassword = await runCli(['-s', session, 'fill', passwordRef, 'hunter22']);
       expect(fillPassword.code).toBe(0);
 
-      const clickResult = await runCli(['-s', session, 'click', entrarRef]);
+      const clickResult = await runCli(['-s', session, 'click', signInRef]);
       expect(clickResult.code).toBe(0);
       expect(clickResult.stdout).toMatch(/→ \/panel · \d+ req \(1× 500\)/);
       expect(clickResult.stdout).toContain('+2 cookies');
@@ -207,11 +207,11 @@ describe('rastro e2e: CLI -> daemon -> real engine', () => {
   );
 
   test(
-    'snapshot --before still shows the Entrar button',
+    'snapshot --before still shows the Sign in button',
     async () => {
       const { stdout, code } = await runCli(['-s', session, 'snapshot', String(clickActionId), '--before']);
       expect(code).toBe(0);
-      expect(stdout).toContain('«Entrar»');
+      expect(stdout).toContain('«Sign in»');
     },
     60000,
   );
@@ -262,7 +262,7 @@ describe('rastro e2e: CLI -> daemon -> real engine', () => {
   test(
     '--json click prints a single JSON object with an action number',
     async () => {
-      const productoRef = await findRef(session, 'Producto 1');
+      const productoRef = await findRef(session, 'Product 1');
       const { stdout, code } = await runCli(['-s', session, 'click', productoRef, '--json']);
       expect(code).toBe(0);
       expect(stdout.trim().split('\n')).toHaveLength(1);
@@ -289,7 +289,7 @@ describe('rastro e2e: CLI -> daemon -> real engine', () => {
 
 describe('write guard blocks a cross-origin fetch', () => {
   test(
-    'clicking Comprar reports a blocked write and never reaches the server',
+    'clicking Buy reports a blocked write and never reaches the server',
     async () => {
       const session = track('shop');
       server.resetHits();
@@ -297,8 +297,8 @@ describe('write guard blocks a cross-origin fetch', () => {
       const open = await runCli(['-s', session, 'open', `${server.origin}/shop`, '--allow-write', '127.0.0.1']);
       expect(open.code).toBe(0);
 
-      const comprarRef = await findRef(session, 'Comprar');
-      const click = await runCli(['-s', session, 'click', comprarRef]);
+      const buyRef = await findRef(session, 'Buy');
+      const click = await runCli(['-s', session, 'click', buyRef]);
       expect(click.code).toBe(0);
       expect(click.stdout).toContain('1 write blocked (localhost)');
       expect(server.hits().some((h) => h.method === 'POST' && h.path === '/api/buy')).toBe(false);
@@ -325,8 +325,8 @@ describe('daemon restart keeps one continuous timeline', () => {
       const action2 = actionIdOf(openTracking.stdout);
       expect(action2).toBeGreaterThan(action1);
 
-      const buscarRef = await findRef(session, 'Buscar');
-      const click = await runCli(['-s', session, 'click', buscarRef]);
+      const searchRef = await findRef(session, 'Search');
+      const click = await runCli(['-s', session, 'click', searchRef]);
       expect(click.code).toBe(0);
       const action3 = actionIdOf(click.stdout);
       expect(action3).toBeGreaterThan(action2);

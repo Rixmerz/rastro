@@ -7,12 +7,12 @@ import type { AriaNode } from '../src/core/types.ts';
 
 describe('read helpers', () => {
   test('normalizes text: trims, drops icon glyphs, collapses blank runs', () => {
-    expect(normalizeText('  Hola profe,  \n\n\n\n  ¿qué nota?  \n\n')).toBe('Hola profe,\n\n¿qué nota?');
+    expect(normalizeText('  Hello there,  \n\n\n\n  what grade?  \n\n')).toBe('Hello there,\n\nwhat grade?');
   });
 
   test('find keeps matching lines with two lines of context', () => {
-    const text = ['a', 'b', 'c', 'EV.2 Backend', 'd', 'e', 'f', 'g', 'h', 'EV.2 otra', 'i'].join('\n');
-    expect(filterLines(text, 'ev.2')).toBe(['b', 'c', 'EV.2 Backend', 'd', 'e', '…', 'g', 'h', 'EV.2 otra', 'i'].join('\n'));
+    const text = ['a', 'b', 'c', 'EV.2 Backend', 'd', 'e', 'f', 'g', 'h', 'EV.2 again', 'i'].join('\n');
+    expect(filterLines(text, 'ev.2')).toBe(['b', 'c', 'EV.2 Backend', 'd', 'e', '…', 'g', 'h', 'EV.2 again', 'i'].join('\n'));
   });
 
   test('region roots are the outermost landmarks of that region', () => {
@@ -31,11 +31,11 @@ describe('read helpers', () => {
 describe('json path', () => {
   const inbox = { Body: { Conversations: [
     { Topic: 'EV.2 Backend', From: { Name: 'Nicol' }, Unread: 1 },
-    { Topic: 'Capacitación', From: { Name: 'María' }, Unread: 0 },
+    { Topic: 'Training', From: { Name: 'María' }, Unread: 0 },
   ] } };
 
   test('dotted names, indexes and [*]', () => {
-    expect(selectJson(inbox, 'Body.Conversations[1].Topic')).toBe('Capacitación');
+    expect(selectJson(inbox, 'Body.Conversations[1].Topic')).toBe('Training');
     expect(selectJson(inbox, 'Body.Conversations[*].From.Name')).toEqual(['Nicol', 'María']);
     expect(selectJson(inbox, 'Body.Missing')).toBeUndefined();
   });
@@ -43,7 +43,7 @@ describe('json path', () => {
   test('fields project each element', () => {
     expect(project(selectJson(inbox, 'Body.Conversations'), { from: 'From.Name', subject: 'Topic' })).toEqual([
       { from: 'Nicol', subject: 'EV.2 Backend' },
-      { from: 'María', subject: 'Capacitación' },
+      { from: 'María', subject: 'Training' },
     ]);
   });
 
@@ -60,21 +60,21 @@ steps:
       request: "POST /owa/service.svc?action=FindConversation* 2xx"
       json: Body.Conversations
       fields: { from: From.Name, subject: Topic }
-    as: bandeja
-  - read: { region: main, find: "{{asunto}}" }
-    as: cuerpo
+    as: inbox
+  - read: { region: main, find: "{{subject}}" }
+    as: body
 `;
 
   test('read and capture parse, round-trip and keep their names', () => {
     const flow = parseFlow(FLOW);
-    expect(flow.steps[1]).toMatchObject({ as: 'bandeja', capture: { json: 'Body.Conversations' } });
-    expect(flow.steps[2]).toMatchObject({ as: 'cuerpo', read: { region: 'main', find: '{{asunto}}' } });
+    expect(flow.steps[1]).toMatchObject({ as: 'inbox', capture: { json: 'Body.Conversations' } });
+    expect(flow.steps[2]).toMatchObject({ as: 'body', read: { region: 'main', find: '{{subject}}' } });
     expect(parseFlow(stringifyFlow(flow))).toEqual(flow);
   });
 
   test('an output needs a name, a unique one, and only read or capture have one', () => {
-    expect(() => parseFlow(FLOW.replace('    as: cuerpo\n', ''))).toThrow(/read step names its output/);
-    expect(() => parseFlow(FLOW.replace('as: cuerpo', 'as: bandeja'))).toThrow(/bandeja: named twice/);
+    expect(() => parseFlow(FLOW.replace('    as: body\n', ''))).toThrow(/read step names its output/);
+    expect(() => parseFlow(FLOW.replace('as: body', 'as: inbox'))).toThrow(/inbox: named twice/);
     expect(() => parseFlow('name: x\nsteps:\n  - reload: true\n    as: y\n')).toThrow(/only read and capture/);
   });
 
@@ -86,6 +86,6 @@ steps:
   });
 
   test('outputs print a string as a block and a list one line per item', () => {
-    expect(formatOutputs({ cuerpo: 'Hola\nprofe', bandeja: [{ from: 'Nicol' }] })).toEqual(['cuerpo:', 'Hola\nprofe', 'bandeja: 1 item', '{"from":"Nicol"}']);
+    expect(formatOutputs({ body: 'Hello\nthere', inbox: [{ from: 'Nicol' }] })).toEqual(['body:', 'Hello\nthere', 'inbox: 1 item', '{"from":"Nicol"}']);
   });
 });

@@ -62,7 +62,7 @@ steps:
     id: s2
   - click:
       role: button
-      name: Entrar
+      name: Sign in
     expect:
       url: /panel
       requests:
@@ -73,7 +73,7 @@ steps:
   expect(flow.name).toBe('login');
   expect(flow.params).toEqual({ password: { secret: true } });
   expect(flow.steps).toHaveLength(3);
-  expect(flow.steps[2]).toMatchObject({ click: { role: 'button', name: 'Entrar' } });
+  expect(flow.steps[2]).toMatchObject({ click: { role: 'button', name: 'Sign in' } });
 
   const restringified = stringifyFlow(flow);
   const reparsed = parseFlow(restringified);
@@ -134,22 +134,22 @@ steps:
     value: "{{password}}"
   - click:
       role: button
-      name: Entrar
+      name: Sign in
     expect:
       url: /panel
       requests:
         - "POST /api/login 2xx"
   - if:
-      text: "Aceptar cookies"
+      text: "Accept cookies"
     then:
       - click:
           role: button
-          name: Aceptar
+          name: Accept
 `;
   const flow = parseFlow(yaml);
   expect(flow.steps).toHaveLength(5);
   expect(flow.steps[3]).toMatchObject({
-    click: { role: 'button', name: 'Entrar' },
+    click: { role: 'button', name: 'Sign in' },
     expect: { url: '/panel', requests: ['POST /api/login 2xx'] },
   });
 });
@@ -168,7 +168,7 @@ test('parseFlow rejects an if step whose then is not a list', () => {
 name: x
 steps:
   - if:
-      text: "Aceptar"
+      text: "Accept"
     then: not-a-list
 `;
   expect(() => parseFlow(yaml)).toThrow('steps[0].then: expected a list of steps');
@@ -179,18 +179,18 @@ test('parseFlow accepts a conditional step with then/else', () => {
 name: x
 steps:
   - if:
-      text: "Aceptar cookies"
+      text: "Accept cookies"
     then:
       - click:
           role: button
-          name: Aceptar
+          name: Accept
     else:
       - wait:
           ms: 100
 `;
   const flow = parseFlow(yaml);
   const step = flow.steps[0]!;
-  expect(step).toMatchObject({ if: { text: 'Aceptar cookies' } });
+  expect(step).toMatchObject({ if: { text: 'Accept cookies' } });
   if ('if' in step) {
     expect(step.then).toHaveLength(1);
     expect(step.else).toHaveLength(1);
@@ -321,7 +321,7 @@ test('actionsToFlow turns a secret password action into a param', () => {
       kind: 'click',
       urlBefore: 'https://app.test/login',
       urlAfter: 'https://app.test/panel',
-      target: { role: 'button', name: 'Entrar' },
+      target: { role: 'button', name: 'Sign in' },
     }),
   ];
   const attributedByAction = new Map<number, RequestRecord[]>([
@@ -351,10 +351,11 @@ test('actionsToFlow skips actions with an error and unmapped kinds', () => {
   const actions: ActionRecord[] = [
     action({ id: 1, kind: 'click', urlBefore: 'https://a', target: { css: '#a' }, error: 'timeout' }),
     action({ id: 2, kind: 'submit', urlBefore: 'https://a' }),
-    action({ id: 3, kind: 'scroll', urlBefore: 'https://a' }),
+    action({ id: 3, kind: 'replay', urlBefore: 'https://a' }),
   ];
   const flow = actionsToFlow('x', actions, new Map());
   expect(flow.steps).toHaveLength(0);
+  expect(actionsToFlow('x', [action({ id: 4, kind: 'scroll', urlBefore: 'https://a' })], new Map()).steps).toEqual([{ scroll: 'down', id: 's1' }]);
 });
 
 // ---------------------------------------------------------------------------
@@ -369,7 +370,7 @@ function loginFlow(): Flow {
       { open: 'https://app.test/login', id: 's1' },
       { fill: { label: 'Password' }, value: '{{password}}', id: 's2' },
       {
-        click: { role: 'button', name: 'Entrar' },
+        click: { role: 'button', name: 'Sign in' },
         expect: { url: '/panel', requests: ['POST /api/login 2xx'] },
         id: 's3',
       },
@@ -378,24 +379,24 @@ function loginFlow(): Flow {
 }
 
 test('bundleToLocator prefers role+name', () => {
-  expect(bundleToLocator({ role: 'button', name: 'Entrar' })).toBe(
-    `page.getByRole("button", { name: "Entrar", exact: true })`,
+  expect(bundleToLocator({ role: 'button', name: 'Sign in' })).toBe(
+    `page.getByRole("button", { name: "Sign in", exact: true })`,
   );
 });
 
 test('bundleToLocator falls back through label, testId, placeholder, text, css, id', () => {
-  expect(bundleToLocator({ label: 'Email' })).toBe(`page.getByLabel("Email")`);
+  expect(bundleToLocator({ label: 'Email' })).toBe(`page.getByLabel("Email", { exact: true })`);
   expect(bundleToLocator({ testId: 'submit' })).toBe(`page.getByTestId("submit")`);
-  expect(bundleToLocator({ placeholder: 'Search' })).toBe(`page.getByPlaceholder("Search")`);
+  expect(bundleToLocator({ placeholder: 'Search' })).toBe(`page.getByPlaceholder("Search", { exact: true })`);
   expect(bundleToLocator({ text: 'Hello' })).toBe(`page.getByText("Hello", { exact: true })`);
   expect(bundleToLocator({ css: '.btn' })).toBe(`page.locator(".btn")`);
-  expect(bundleToLocator({ id: 'submit' })).toBe(`page.locator("#submit")`);
+  expect(bundleToLocator({ id: 'submit' })).toBe(`page.locator("[id=\\"submit\\"]")`);
 });
 
-test('bundleToLocator wraps a frame target in frameLocator', () => {
+test('bundleToLocator looks a frame target up by the address the frame has', () => {
   const locator = bundleToLocator({ role: 'button', name: 'Pay', frame: 'https://pay.example.com/checkout' });
   expect(locator).toBe(
-    `page.frameLocator("iframe[src*=\\"pay.example.com/checkout\\"]").getByRole("button", { name: "Pay", exact: true })`,
+    `(await frameAt(page, "https://pay.example.com/checkout")).getByRole("button", { name: "Pay", exact: true })`,
   );
 });
 
@@ -404,11 +405,11 @@ test('flowToPlaywright exports a 3-step login flow', () => {
   expect(spec).toContain(`import { test, expect } from '@playwright/test';`);
   expect(spec).toContain('const password = process.env.PASSWORD;');
   expect(spec).not.toMatch(/PASSWORD.*\?\?/);
-  expect(spec).toContain(`page.getByRole("button", { name: "Entrar", exact: true })`);
+  expect(spec).toContain(`page.getByRole("button", { name: "Sign in", exact: true })`);
   expect(spec).toContain('page.waitForResponse((r) => r.request().method() === "POST"');
   expect(spec).toContain("new URL(r.url()).pathname === \"/api/login\"");
   expect(spec).toContain('r.status() >= 200 && r.status() < 300');
-  expect(spec).toContain('await expect(page).toHaveURL(new RegExp("/panel" + \'(\\?|$|#)\'));');
+  expect(spec).toContain('await expect(page).toHaveURL(new RegExp("^[^/]+//[^/]+/panel" + \'(\\\\?|$|#)\'));');
 });
 
 test('flowToPlaywright uses an exact status check for a non-class request pattern', () => {
@@ -442,16 +443,16 @@ test('flowToPlaywright exports if/else as a conditional block', () => {
     name: 'cookies',
     steps: [
       {
-        if: { text: 'Aceptar cookies' },
-        then: [{ click: { role: 'button', name: 'Aceptar' }, id: 's2' }],
+        if: { text: 'Accept cookies' },
+        then: [{ click: { role: 'button', name: 'Accept' }, id: 's2' }],
         else: [{ click: { role: 'button', name: 'Rechazar' }, id: 's3' }],
         id: 's1',
       },
     ],
   };
   const spec = flowToPlaywright(flow);
-  expect(spec).toContain(`if (await page.getByText("Aceptar cookies").isVisible()) {`);
-  expect(spec).toContain(`page.getByRole("button", { name: "Aceptar", exact: true })`);
+  expect(spec).toContain(`if ((await page.getByText("Accept cookies").filter({ visible: true }).first().waitFor({ timeout: 1000 }).then(() => true, () => false))) {`);
+  expect(spec).toContain(`page.getByRole("button", { name: "Accept", exact: true })`);
   expect(spec).toContain('} else {');
   expect(spec).toContain(`page.getByRole("button", { name: "Rechazar", exact: true })`);
 });
@@ -476,7 +477,7 @@ test('flowToPlaywright keeps an if-condition request pattern to one line, even w
     steps: [
       {
         if: { request: 'GET /x 200\nprocess.exit(1); //' },
-        then: [{ click: { role: 'button', name: 'Aceptar' }, id: 's2' }],
+        then: [{ click: { role: 'button', name: 'Accept' }, id: 's2' }],
         id: 's1',
       },
     ],
@@ -492,9 +493,9 @@ test('flowToPlaywright keeps an if-condition request pattern to one line, even w
 // ---------------------------------------------------------------------------
 
 test('selectorsToTarget reads aria role/name and a plain css selector', () => {
-  const target = selectorsToTarget([['aria/Entrar[role="button"]'], ['#submit']]);
+  const target = selectorsToTarget([['aria/Sign in[role="button"]'], ['#submit']]);
   expect(target.role).toBe('button');
-  expect(target.name).toBe('Entrar');
+  expect(target.name).toBe('Sign in');
   expect(target.css).toBe('#submit');
   expect(target.id).toBe('submit');
 });
@@ -512,7 +513,7 @@ test('importChromeRecording converts navigate + change + click + keyDown', () =>
       },
       {
         type: 'click',
-        selectors: [['aria/Entrar[role="button"]'], ['#submit']],
+        selectors: [['aria/Sign in[role="button"]'], ['#submit']],
         assertedEvents: [{ type: 'navigation', url: 'https://app.test/panel' }],
       },
       { type: 'keyDown', key: 'Enter' },
@@ -520,12 +521,12 @@ test('importChromeRecording converts navigate + change + click + keyDown', () =>
     ],
   };
 
-  const flow = importChromeRecording(recording);
+  const { flow } = importChromeRecording(recording);
   expect(flow.name).toBe('Login recording');
   expect(flow.steps[0]).toMatchObject({ open: 'https://app.test/login' });
   expect(flow.steps[1]).toMatchObject({ fill: { css: '#email' }, value: 'a@b.com' });
   const clickStep = flow.steps[2]!;
-  expect(clickStep).toMatchObject({ click: { role: 'button', name: 'Entrar', css: '#submit' } });
+  expect(clickStep).toMatchObject({ click: { role: 'button', name: 'Sign in', css: '#submit' } });
   if ('click' in clickStep) {
     expect(clickStep.expect).toEqual({ url: '/panel' });
   }
@@ -539,23 +540,23 @@ test('importChromeRecording rejects a recording missing steps', () => {
 
 test('an upload step parses, round-trips and keeps its parameter description', () => {
   const yaml = [
-    'name: subir',
+    'name: upload-file',
     'params:',
-    '  archivo:',
-    '    description: recorded as Instrucciones.pdf',
+    '  file:',
+    '    description: recorded as Instructions.pdf',
     'steps:',
     '  - upload:',
-    '      label: Adjunto',
-    '    value: "{{archivo}}"',
+    '      label: Attachment',
+    '    value: "{{file}}"',
     '    id: s1',
   ].join('\n');
 
   const flow = parseFlow(yaml);
   expect(stepKind(flow.steps[0]!)).toBe('upload');
-  expect(flow.params?.archivo?.description).toBe('recorded as Instrucciones.pdf');
+  expect(flow.params?.file?.description).toBe('recorded as Instructions.pdf');
 
   const again = parseFlow(stringifyFlow(flow));
-  expect(again.params?.archivo?.description).toBe('recorded as Instrucciones.pdf');
+  expect(again.params?.file?.description).toBe('recorded as Instructions.pdf');
   expect(stepKind(again.steps[0]!)).toBe('upload');
 });
 
@@ -563,7 +564,7 @@ test('a recorded file pick becomes a parameter, never the browser placeholder pa
   // What the page actually reports is the name; `C:\fakepath\...` is all a page
   // is ever shown, so a flow that stored it would attach nothing on replay.
   const flow = actionsToFlow(
-    'subir',
+    'upload-file',
     [
       {
         id: 1,
@@ -572,8 +573,8 @@ test('a recorded file pick becomes a parameter, never the browser placeholder pa
         t0: 0,
         t1: 1,
         urlBefore: 'https://x.test/f',
-        target: { label: 'Adjunto', role: 'textbox' },
-        value: 'Instrucciones.pdf',
+        target: { label: 'Attachment', role: 'textbox' },
+        value: 'Instructions.pdf',
       } as unknown as ActionRecord,
     ],
     new Map(),
@@ -581,7 +582,7 @@ test('a recorded file pick becomes a parameter, never the browser placeholder pa
 
   const raw = flow.steps[0] as unknown as { upload: unknown; value: string };
   expect(stepKind(flow.steps[0]!)).toBe('upload');
-  expect(raw.value).toBe('{{archivo}}');
+  expect(raw.value).toBe('{{file}}');
   expect(stringifyFlow(flow)).not.toContain('fakepath');
-  expect(flow.params?.archivo?.description).toContain('Instrucciones.pdf');
+  expect(flow.params?.file?.description).toContain('Instructions.pdf');
 });

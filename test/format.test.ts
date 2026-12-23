@@ -127,17 +127,17 @@ describe('buildSummary + formatSummary — normative examples', () => {
     expect(formatSummary(7, summary, { error: 'timed out' })).toBe('#7 ✗ timed out · 1 req (1× 500)');
   });
 
-  test('dialog «¿Seguro?» accepted', () => {
+  test('dialog «Are you sure?» accepted', () => {
     const act = action();
     const summary = buildSummary({
       action: act,
       attributedRequests: [],
-      attributedEvents: [event({ type: 'dialog', data: { message: '¿Seguro?', handled: 'accepted' } })],
+      attributedEvents: [event({ type: 'dialog', data: { message: 'Are you sure?', handled: 'accepted' } })],
       hiddenBackground: 0,
       hiddenUnattributed: 0,
       newElements: 0,
     });
-    expect(formatSummary(1, summary)).toBe('#1 · dialog «¿Seguro?» accepted');
+    expect(formatSummary(1, summary)).toBe('#1 · dialog «Are you sure?» accepted');
   });
 
   test('opened tab t2', () => {
@@ -150,7 +150,7 @@ describe('buildSummary + formatSummary — normative examples', () => {
       hiddenUnattributed: 0,
       newElements: 0,
     });
-    expect(formatSummary(1, summary)).toBe('#1 · opened tab t2');
+    expect(formatSummary(1, summary)).toBe('#1 · opened tab t2 (rastro tabs --select t2)');
   });
 
   test('blocked write summary: 1 write blocked (shop.test)', () => {
@@ -232,7 +232,8 @@ describe('buildSummary + formatSummary — normative examples', () => {
       hiddenUnattributed: 2,
       newElements: 0,
     });
-    expect(formatSummary(1, summary)).toBe('#1 · no effects');
+    // Background traffic is explained; the two nobody claimed are not.
+    expect(formatSummary(1, summary)).toBe('#1 · no attributed effects · 2 unattributed (rastro effects 1 --all)');
   });
 });
 
@@ -263,7 +264,7 @@ describe('formatHistory', () => {
     const a = action({
       id: 4,
       kind: 'click',
-      targetName: 'Entrar',
+      targetName: 'Sign in',
       t0: 1000,
       t1: 2200,
       urlBefore: 'https://example.test/login',
@@ -277,7 +278,7 @@ describe('formatHistory', () => {
         newElements: 0,
       }),
     });
-    expect(formatHistory([a], new SecretRegistry())).toBe('#4 click «Entrar» · 1.2s · → /panel · 1× 500');
+    expect(formatHistory([a], new SecretRegistry())).toBe('#4 click «Sign in» · 1.2s · → /panel · 1× 500');
   });
 
   test('human source prefix and masked secret value', () => {
@@ -359,9 +360,9 @@ describe('formatEffects', () => {
       event({ type: 'cookie_diff', data: { added: ['session'], changed: ['csrf'], removed: ['old'] } }),
       event({ type: 'storage_diff', data: { area: 'local', added: ['key'], changed: [], removed: [] } }),
       event({ type: 'console', data: { level: 'error', text: 'Cannot read cart', url: 'https://x/panel.js', line: 88 } }),
-      event({ type: 'dialog', data: { message: '¿Seguro?', handled: 'accepted' } }),
+      event({ type: 'dialog', data: { kind: 'confirm', message: 'Are you sure?', handled: 'accepted' } }),
       event({ type: 'tab_open', data: { tabId: 't2', url: 'https://example.test/help' } }),
-      event({ type: 'download', data: { filename: 'factura.pdf', path: '/tmp/factura.pdf' } }),
+      event({ type: 'download', data: { filename: 'invoice.pdf', path: '/tmp/invoice.pdf', size: 2048 } }),
       event({ type: 'blocked_write', data: { method: 'POST', url: 'https://shop.test/api/buy', host: 'shop.test' } }),
       event({ type: 'dom_delta', data: { added: 12, removed: 3, attributes: 0 } }),
     ];
@@ -374,9 +375,9 @@ describe('formatEffects', () => {
         'cook +session ~csrf -old',
         'stor local +key',
         'cons error «Cannot read cart» panel.js:88',
-        'dlg  «¿Seguro?» accepted',
+        'dlg  confirm «Are you sure?» accepted',
         'tab  t2 → /help',
-        'dl   «factura.pdf»',
+        'dl   «/tmp/invoice.pdf» 2.0 KB',
         'blk  POST shop.test/api/buy',
         'dom  +12 -3 nodes',
       ].join('\n'),
@@ -458,14 +459,14 @@ describe('formatTrace', () => {
   });
 
   test('action_start/action_end lines resolve the target from the actions list', () => {
-    const a = action({ id: 4, kind: 'click', targetName: 'Entrar', t0: 0, t1: 500 });
+    const a = action({ id: 4, kind: 'click', targetName: 'Sign in', t0: 0, t1: 500 });
     const events: TraceEvent[] = [
       event({ id: 1, t: 0, type: 'action_start', actionId: 4, data: { kind: 'click', source: 'agent' } }),
       event({ id: 2, t: 500, type: 'action_end', actionId: 4, data: { kind: 'click', source: 'agent' } }),
     ];
     const text = formatTrace({ actions: [a], events, requests: new Map() }, new SecretRegistry());
     const lines = text.split('\n');
-    expect(lines[0]).toBe('+0.000  agent    #4 click «Entrar»');
+    expect(lines[0]).toBe('+0.000  agent    #4 click «Sign in»');
     expect(lines[1]).toBe('+0.500  agent    ── #4 closed ──');
   });
 });
@@ -533,13 +534,13 @@ describe('toCurl', () => {
       method: 'POST',
       url: 'https://example.test/api/login',
       requestHeaders: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      postData: 'usuario=jp&otro=p%40ss+word',
+      postData: 'user=jp&other=p%40ss+word',
     });
     const secrets = new SecretRegistry();
     secrets.add('p@ss word');
     const text = toCurl(r, false, secrets);
     expect(text).not.toContain('p%40ss+word');
-    expect(text).toContain(`otro=${MASK}`);
+    expect(text).toContain(`other=${MASK}`);
   });
 
   test('GET has no -X flag', () => {
@@ -554,14 +555,14 @@ describe('toCurl', () => {
 });
 
 describe('formatConsole', () => {
-  test('one error per line: «text» file:line', () => {
+  test('one message per line: level «text» file:line', () => {
     const events: TraceEvent[] = [
       event({ type: 'console', data: { level: 'error', text: 'Cannot read cart', url: 'https://x/panel.js', line: 88 } }),
-      event({ type: 'console', data: { level: 'log', text: 'ignored' } }),
+      event({ type: 'console', data: { level: 'log', text: 'ready' } }),
       event({ type: 'exception', data: { text: 'boom', url: 'https://x/app.js', line: 1 } }),
     ];
     const text = formatConsole(events, new SecretRegistry());
-    expect(text).toBe(['error «Cannot read cart» panel.js:88', 'error «boom» app.js:1'].join('\n'));
+    expect(text).toBe(['error «Cannot read cart» panel.js:88', 'log «ready»', 'error «boom» app.js:1'].join('\n'));
   });
 });
 
@@ -612,14 +613,14 @@ describe('formatDetail', () => {
     const text = formatDetail({
       ref: 'e5',
       role: 'button',
-      name: 'Entrar',
+      name: 'Sign in',
       tag: 'button',
       formMethod: 'POST',
       formAction: '/login',
       css: 'form#login button[type=submit]',
       testId: 'login-submit',
     });
-    expect(text).toBe('[e5] button «Entrar» · <button> · form POST /login · css: form#login button[type=submit] · testid: login-submit');
+    expect(text).toBe('[e5] button «Sign in» · <button> · form POST /login · css: form#login button[type=submit] · testid: login-submit');
   });
 
   test('disabled suffix and omitted absent parts', () => {

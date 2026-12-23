@@ -32,6 +32,7 @@ function options(name: string, overrides: Partial<FloodOptions> = {}): FloodOpti
     ignoreRobots: false,
     skip: [],
     include: [],
+    hosts: [],
     fill: true,
     mdBudget: 4000,
     quietMs: 250,
@@ -104,8 +105,8 @@ describe('flood', () => {
     expect(server.hits().some((h) => h.path === '/flood/private')).toBe(false);
     const home = map.states[0]!;
     const outcome = (name: string) => home.elements.find((e) => e.name === name)?.outcome;
-    expect(outcome('Cerrar sesión')).toBe('skipped:denylist');
-    expect(outcome('Privado')).toBe('skipped:robots');
+    expect(outcome('Log out')).toBe('skipped:denylist');
+    expect(outcome('Private')).toBe('skipped:robots');
     expect(outcome('Docs')).toBe('external');
   });
 
@@ -117,11 +118,11 @@ describe('flood', () => {
   });
 
   test('an SPA dialog is its own state, reached by its path', () => {
-    const dialog = map.states.find((s) => s.via === 'Ver ofertas');
+    const dialog = map.states.find((s) => s.via === 'View offers');
     expect(dialog).toBeDefined();
     expect(dialog!.path.keys.length).toBe(1);
     // Claiming fetches but leaves the screen as it was.
-    expect(dialog!.elements.find((e) => e.name === 'Reclamar oferta')?.outcome).toBe('same');
+    expect(dialog!.elements.find((e) => e.name === 'Claim offer')?.outcome).toBe('same');
   });
 
   test('every endpoint can be drilled into from its worker session', async () => {
@@ -136,7 +137,7 @@ describe('flood', () => {
     const md = readFileSync(join(floodDir('shop'), 'map.md'), 'utf8');
     expect(md).toContain('## Writes');
     expect(md).toContain('POST');
-    expect(md).toContain('«Enviar»');
+    expect(md).toContain('«Send»');
   });
 });
 
@@ -165,7 +166,7 @@ describe('flood CLI', () => {
     const show = await runCli(['flood', 'show', 'cli']);
     expect(show.stdout).toContain('## Reads');
     const one = await runCli(['flood', 'show', 'cli', 'S1']);
-    expect(one.stdout).toMatch(/^S1 http:\/\/127\.0\.0\.1:\d+\/flood\/ «Tienda»/);
+    expect(one.stdout).toMatch(/^S1 http:\/\/127\.0\.0\.1:\d+\/flood\/ «Store»/);
     const status = await runCli(['flood', 'status', 'cli']);
     expect(status.stdout).toMatch(/^cli: limit \(depth\)/);
   }, 120_000);
