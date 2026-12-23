@@ -19,7 +19,7 @@ import { reviewRoutine, revokeTrust } from '../routines/trust.ts';
 import type { McpLimits } from '../mcp/limits.ts';
 import { contentHash, lastRun } from '../routines/state.ts';
 import { secretGet, secretList, secretRemove, secretSet } from '../security/vault.ts';
-import { loadPolicy } from '../security/policy.ts';
+import { assertMethodAllowed, loadPolicy } from '../security/policy.ts';
 import { readSecretInteractively, requirePerson } from './prompt.ts';
 import {
   UsageError,
@@ -265,10 +265,10 @@ function dispatch(command: string, argv: string[]): Dispatch {
       return { method: 'snapshot', params: { action: toNumber(id, 'id'), phase } };
     }
     case 'screenshot': {
-      const { values, positionals } = sub(argv, { full: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { full: { type: 'boolean' }, force: { type: 'boolean' } });
       return {
         method: 'screenshot',
-        params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]), full: bool(values.full) },
+        params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]), full: bool(values.full), force: bool(values.force) },
       };
     }
     case 'console': {
@@ -319,7 +319,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
       return { method: 'approve', params: { id, deny: command === 'deny' } };
     }
     case 'export': {
-      const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' }, force: { type: 'boolean' } });
       const format = requirePositional(positionals, 0, 'format', USAGE.export ?? '');
       return {
         method: 'export',
@@ -328,6 +328,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
           path: positionals[1] === undefined ? undefined : resolvePath(positionals[1]),
           bodies: bool(values.bodies),
           reveal: bool(values.reveal),
+          force: bool(values.force),
         },
       };
     }
@@ -719,6 +720,7 @@ function runSecret(args: string[], json: boolean): void {
 
   if (sub === 'get') {
     if (!reveal) throw new RastroError('refusing to print a secret', 'add --reveal if you really mean it (human use only)');
+    assertMethodAllowed(loadPolicy(), 'secret', { reveal });
     const value = secretGet(name);
     if (value === null) throw new RastroError(`no secret ${name}`);
     if (json) printJson({ name, value });

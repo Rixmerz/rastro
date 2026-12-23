@@ -2,7 +2,7 @@
 // issue against a session. Orchestrates session.ts (browser lifecycle),
 // recorder.ts (trace capture) and the pure attribution/format modules.
 
-import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { Locator, Page } from 'playwright-core';
@@ -21,9 +21,12 @@ import { ensureSessionDirs, sessionPaths, type SessionPaths } from '../core/path
 import { describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
 import { TraceStore } from '../store/db.ts';
 import { BodyStore } from '../store/bodies.ts';
-import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
+import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskDeep, maskHeaders, maskText } from '../security/redact.ts';
+import { playwrightError } from '../perception/pw-error.ts';
+import { writePrivateFile } from '../core/files.ts';
+import { heldSecrets, secretValues } from './secret-fields.ts';
 import { assertMethodAllowed, assertProfileAllowed, loadPolicy, type Policy } from '../security/policy.ts';
-import { quote, sanitize } from '../format/text.ts';
+import { fence, quote, sanitize } from '../format/text.ts';
 import { buildView, findRef, formatView, newInteractiveCount } from '../perception/view.ts';
 import { captureBundle } from '../perception/locators.ts';
 import { attributeEvent, attributeRequests, type ActionWindow } from '../attribution/attribute.ts';
@@ -129,6 +132,7 @@ const ExportParamsSchema = z.object({
   path: z.string().optional(),
   bodies: z.boolean().optional(),
   reveal: z.boolean().optional(),
+  force: z.boolean().optional(),
 });
 const ActionIdSchema = z.object({ action: z.union([z.number(), z.string()]).transform((v) => Number(v)) });
 const RoutineRunParamsSchema = z.object({
@@ -197,8 +201,8 @@ async function selectOption(locator: Locator, value: string, timeout: number): P
   );
   if (options && !options.some((o) => o.value === value || o.label === value)) {
     throw new RastroError(
-      `no option «${value}»`,
-      `available: ${options.map((o) => o.value).join(', ') || '(none)'}`,
+      `no option ${quote(value)}`,
+      `available: ${options.slice(0, 30).map((o) => quote(o.value)).join(', ') || '(none)'}${options.length > 30 ? ` +${options.length - 30}` : ''}`,
     );
   }
   await locator.selectOption(value, { timeout });
@@ -242,17 +246,6 @@ export interface RunActionInput {
   secret?: boolean;
   targetName?: string;
   perform: (page: Page, ctx: RunActionCtx) => Promise<void>;
-}
-
-/** Playwright's message plus the one line of its call log that explains it.
- * The log repeats the typed value (`fill("…")`) and quotes page markup, so
- * it is never passed on whole; what it says about the page goes in «». */
-function playwrightError(err: unknown): string {
-  const message = err instanceof Error ? err.message : String(err);
-  // eslint-disable-next-line no-control-regex
-  const [head = '', log = ''] = message.replace(/\u001b\[[0-9;]*m/g, '').split(/\n*Call log:\n/);
-  const why = log.split('\n').map((l) => l.replace(/^[\s-]+/, '')).filter((l) => /intercepts pointer events|not visible|not enabled|not editable|not stable|outside of the viewport|detached/.test(l)).at(-1);
-  return why ? `${head.trim()} · ${quote(why, 160)}` : head.trim();
 }
 
 /** The engine's actual logic; `createEngine` wraps it into the RPC-shaped
@@ -356,11 +349,9 @@ export class EngineCore implements Engine {
 
   private maskData<T>(value: T, reveal = false): T {
     if (reveal) return value;
-    const walk = (node: unknown): unknown => {
-      if (typeof node === 'string') return this.secrets.mask(node);
-      if (Array.isArray(node)) return node.map(walk);
-      if (node !== null && typeof node === 'object') {
-        const obj = { ...(node as Record<string, unknown>) };
+    return maskDeep(value, (text) => this.secrets.mask(text), {
+      object: (node) => {
+        const obj = { ...node };
         if (isRequestRecordLike(obj)) {
           const headers = obj.requestHeaders;
           obj.requestHeaders = maskHeaders(headers, false);
@@ -370,13 +361,9 @@ export class EngineCore implements Engine {
           }
         }
         if (isCookieRecordLike(obj)) obj.value = MASK;
-        const out: Record<string, unknown> = {};
-        for (const [key, val] of Object.entries(obj)) out[key] = walk(val);
-        return out;
-      }
-      return node;
-    };
-    return walk(value) as T;
+        return obj;
+      },
+    });
   }
 
   /**
@@ -657,8 +644,14 @@ export class EngineCore implements Engine {
     }
   }
 
+  /** Before a page is read: what its secret fields hold must not come out of it. */
+  private async learnSecrets(page: Page): Promise<void> {
+    for (const value of await heldSecrets(page)) this.secrets.add(value);
+  }
+
   async snapshotNow(): Promise<{ url: string; title: string; tree: AriaNode[] }> {
     const page = await this.ensureAlive();
+    await this.learnSecrets(page);
     const tree = (await page.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
     return { url: page.url(), title: await this.safeTitle(page), tree };
   }
@@ -676,7 +669,7 @@ export class EngineCore implements Engine {
       // the file owner-only.
       const yamlText = await page.ariaSnapshot({ mode: 'ai' });
       const filePath = join(this.paths.out, `view-${Date.now()}.yaml`);
-      writeFileSync(filePath, this.secrets.mask(yamlText), { mode: 0o600 });
+      writePrivateFile(filePath, maskText(this.secrets.mask(yamlText)));
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
@@ -696,10 +689,11 @@ export class EngineCore implements Engine {
       await page.ariaSnapshotJSON({ mode: 'ai' });
       opts.locator = await this.resolveRef(page, params.ref);
     }
+    await this.learnSecrets(page);
     const result = await readText(page, opts);
-    const text = this.secrets.mask(result.text);
-    const header = `${page.url()} · «${await this.safeTitle(page)}» · ${result.region} · ${result.chars} chars`;
-    return { text: `${header}\n${text}`, data: { url: page.url(), region: result.region, chars: result.chars, truncated: result.truncated, text } };
+    const text = maskText(this.secrets.mask(result.text));
+    const header = `${sanitize(page.url())} · ${quote(await this.safeTitle(page))} · ${result.region} · ${result.chars} chars`;
+    return { text: `${header}\n${fence(text)}`, data: { url: page.url(), region: result.region, chars: result.chars, truncated: result.truncated, text } };
   }
 
   /** Resolves a ref against the page's current aria tree. Callers must have
@@ -774,6 +768,7 @@ export class EngineCore implements Engine {
     const t0 = this.now();
     const urlBefore = page.url();
 
+    await this.learnSecrets(page);
     const beforeTree = (await page.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
     // S3: snapshots are at-rest data; mask before storing, not before use —
     // `beforeTree` itself stays raw for ref lookups and the diff below.
@@ -851,6 +846,7 @@ export class EngineCore implements Engine {
 
       t1 = this.now();
       urlAfter = session.tab(tabId)?.page.url() ?? urlBefore;
+      await this.learnSecrets(currentPage);
       try {
         afterTree = (await currentPage.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
       } catch {
@@ -1046,7 +1042,8 @@ export class EngineCore implements Engine {
         } catch {
           // best effort: an unresolvable bundle just means detail()/flows lose a fallback locator.
         }
-        if (ctx.target?.inputType === 'password') ctx.secret = true;
+        const typed = params.kind === 'fill' || params.kind === 'type';
+        if (ctx.target?.inputType === 'password' || (typed && (await locator.evaluateAll(secretValues))[0] != null)) ctx.secret = true;
 
         const timeout = this.config.timeoutMs;
         switch (params.kind) {
@@ -1229,7 +1226,7 @@ export class EngineCore implements Engine {
         const buf = this.bodies.read(rec.bodyHash);
         if (buf) {
           const filePath = join(this.paths.out, `${rec.id}-body`);
-          writeFileSync(filePath, reveal ? buf : this.maskBodyBytes(buf, rec.mimeType), { mode: 0o600 });
+          writePrivateFile(filePath, reveal ? buf : this.maskBodyBytes(buf, rec.mimeType), { replace: true });
           files.push(filePath);
         }
       } else {
@@ -1245,6 +1242,10 @@ export class EngineCore implements Engine {
     // headers and nothing else. Carry whatever the text form carries.
     const data = { ...this.maskData(rec, reveal), ...(body ? { body: body.text, bodyTruncated: body.truncated } : {}) };
     return { text, data, ...(files.length ? { files } : {}) };
+  }
+
+  private maskedJson(value: unknown): string {
+    return JSON.stringify(maskDeep(value, (text) => maskText(this.secrets.mask(text)), { keys: true }));
   }
 
   /** A stored body with its credential fields masked; binary content as is. */
@@ -1268,10 +1269,11 @@ export class EngineCore implements Engine {
   }
 
   async screenshot(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    const params = parse(z.object({ path: z.string().optional(), full: z.boolean().optional() }), rawParams);
+    const params = parse(z.object({ path: z.string().optional(), full: z.boolean().optional(), force: z.boolean().optional() }), rawParams);
     const page = await this.ensureAlive();
     const filePath = params.path ?? join(this.paths.out, `screenshot-${Date.now()}.png`);
-    await page.screenshot({ path: filePath, fullPage: params.full ?? false });
+    const type = /\.jpe?g$/i.test(filePath) ? 'jpeg' : 'png';
+    writePrivateFile(filePath, await page.screenshot({ type, fullPage: params.full ?? false }), { replace: params.force });
     if (params.full) await this.session!.reapplyEmulation(page, true);
     return { text: filePath, data: { file: filePath }, files: [filePath] };
   }
@@ -1281,7 +1283,7 @@ export class EngineCore implements Engine {
     let events = this.store.events({ types: ['console', 'exception'] });
     if (params.errors) events = events.filter((e) => e.type === 'exception' || e.data.level === 'error');
     if (params.limit !== undefined) events = events.slice(-params.limit);
-    return { text: formatConsole(events, this.secrets), data: events };
+    return { text: formatConsole(events, this.secrets), data: this.maskData(events) };
   }
 
   async cookies(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1304,8 +1306,8 @@ export class EngineCore implements Engine {
     // Same rule the formatted text already applies: a field named like a
     // credential is masked even if its value was never typed through `act`
     // (so never registered in `secrets`) — e.g. a token the page set itself.
-    const masked = entries.map((e) => (!reveal && isSensitiveFieldName(e.key) ? { ...e, value: MASK } : e));
-    return { text: formatStorage(entries, reveal, this.secrets), data: this.maskData(masked, reveal) };
+    const masked = entries.map((e) => (!reveal && isSensitiveFieldName(e.key) ? { ...e, value: MASK } : reveal ? e : { ...e, value: maskBody(e.value, undefined, false) }));
+    return { text: formatStorage(masked, reveal, this.secrets), data: this.maskData(masked, reveal) };
   }
 
   async tabs(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1443,7 +1445,7 @@ export class EngineCore implements Engine {
       const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.har`);
       // Belt-and-suspenders: also scrub any typed secret that slipped past
       // the structural header/body masking above (e.g. echoed into a URL).
-      writeFileSync(filePath, maskUrlSecrets(this.secrets.mask(JSON.stringify(har))), { mode: 0o600 });
+      writePrivateFile(filePath, this.maskedJson(har), { replace: params.force });
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
@@ -1455,28 +1457,28 @@ export class EngineCore implements Engine {
         sessionName: sessionRec?.name ?? 'default',
       });
       const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.json`);
-      writeFileSync(filePath, maskUrlSecrets(this.secrets.mask(JSON.stringify(perfetto))), { mode: 0o600 });
+      writePrivateFile(filePath, this.maskedJson(perfetto), { replace: params.force });
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
     if (!this.config.pwTrace) {
       throw new RastroError('pw-trace export requires the session to be opened with --pw-trace');
     }
-    // S4: a Playwright trace zip embeds screenshots/DOM snapshots with
-    // whatever was typed and the live cookie jar — it cannot be redacted
-    // after the fact the way HAR/perfetto can. Refuse once a secret has been
-    // typed this session unless the caller explicitly accepts that.
-    if (this.secrets.size > 0 && !params.reveal) {
-      throw new RastroError(
-        'export pw-trace refused: a secret was typed this session and the trace cannot be redacted',
-        'pass --reveal to export anyway',
-      );
+    // S4: a Playwright trace holds the cookies, headers and bodies of the whole
+    // session and cannot be redacted, whether or not a password was typed.
+    if (!params.reveal) {
+      throw new RastroError('export pw-trace refused: it holds cookies, headers and typed text in clear', 'pass --reveal to export it anyway, or export har');
     }
     const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.zip`);
-    await session.context.tracing.stop({ path: filePath });
-    chmodSync(filePath, 0o600);
+    const zip = join(this.paths.out, `trace-${Date.now()}.zip`);
+    await session.context.tracing.stop({ path: zip });
     // tracing.stop ends the recording; restart it so later actions keep being traced.
     await session.context.tracing.start({ screenshots: true, snapshots: true });
+    try {
+      writePrivateFile(filePath, readFileSync(zip), { replace: params.force });
+    } finally {
+      rmSync(zip, { force: true });
+    }
     const warning = 'warning: pw-trace is NOT redacted; it contains typed text and cookies';
     return { text: `${filePath}\n${warning}`, data: { file: filePath }, files: [filePath] };
   }

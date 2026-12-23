@@ -13,7 +13,7 @@ import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
 import { CookieJar } from '../link/jar.ts';
 import { isWriteRequest, type Recipe } from '../link/recipe.ts';
 import { runRecipe } from '../link/run.ts';
-import { SecretRegistry } from '../security/redact.ts';
+import { maskDeep, SecretRegistry } from '../security/redact.ts';
 import { assertWithin, loadPolicy, policyError, type Policy } from '../security/policy.ts';
 import { hostAllowed, requestAllowed } from '../security/rules.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
@@ -135,20 +135,12 @@ async function replayLocked(routine: Routine, session: string, values: Record<st
   // Nothing a replay prints may carry a secret the routine resolved.
   const registry = new SecretRegistry();
   for (const name of secret) registry.add(values[name]!);
-  if (http.outputs) result.outputs = maskDeep(http.outputs, (t) => registry.mask(t)) as Record<string, unknown>;
+  if (http.outputs) result.outputs = maskDeep(http.outputs, (t) => registry.mask(t), { keys: true });
   if (result.reason) result.reason = registry.mask(result.reason);
   if (result.finalUrl) result.finalUrl = registry.mask(result.finalUrl);
 
   recordRun(routine.name, { at: new Date().toISOString(), ok: http.ok, engine: 'http', hash: link.hash!, ...(http.ok ? {} : { reason: result.reason ?? '' }) });
   return result;
-}
-
-function maskDeep(v: unknown, mask: (t: string) => string): unknown {
-  if (typeof v === 'string') return mask(v);
-  if (typeof v === 'number') { const m = mask(String(v)); return m === String(v) ? v : m; }
-  if (Array.isArray(v)) return v.map((x) => maskDeep(x, mask));
-  if (v !== null && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [mask(k), maskDeep(x, mask)]));
-  return v;
 }
 
 function asRpc(result: RoutineResult): RpcResult {

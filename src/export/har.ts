@@ -2,7 +2,7 @@
 // caller (the CLI/engine resolves bodies and masking before calling this).
 
 import type { ActionRecord, RequestRecord } from '../core/types.ts';
-import { maskBody, maskHeaders } from '../security/redact.ts';
+import { maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
 
 const ACTIONS_WITH_OWN_PAGE = new Set(['open', 'goto', 'back', 'forward', 'reload']);
 
@@ -86,12 +86,13 @@ function buildEntry(req: RequestRecord, input: HarInput): Record<string, unknown
   const requestHeaders = maskHeadersFn(req.requestHeaders);
   const responseHeaders = req.responseHeaders ? maskHeadersFn(req.responseHeaders) : {};
 
+  const url = input.reveal === true ? req.url : maskUrlSecrets(req.url);
   const request: Record<string, unknown> = {
     method: req.method,
-    url: req.url,
+    url,
     httpVersion: 'HTTP/1.1',
     headers: toHeaderArray(requestHeaders),
-    queryString: queryStringOf(req.url),
+    queryString: queryStringOf(url),
     cookies: [],
     headersSize: -1,
     bodySize: req.postData !== undefined ? req.postData.length : 0,

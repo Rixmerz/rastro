@@ -3,7 +3,7 @@
 // landmark region, collapsed when a region is too large to read at once.
 
 import type { AriaNode, ViewParams } from '../core/types.ts';
-import { quote } from '../format/text.ts';
+import { quote, sanitize } from '../format/text.ts';
 
 export const INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
   'link',
@@ -210,12 +210,12 @@ function formatItem(item: ViewItem, opts: { urls?: boolean }): string {
   if (item.value !== undefined) text += ` =${quote(item.value.length > 40 ? `${item.value.slice(0, 39)}…` : item.value)}`;
   if (item.pressed) text += ' (pressed)';
   if (item.invalid) text += ' (invalid)';
-  if (opts.urls && item.url) text += ` → ${item.url}`;
+  if (opts.urls && item.url) text += ` → ${sanitize(item.url, 2000)}`;
   return text;
 }
 
 export function formatView(view: MinimalView, opts: { urls?: boolean; expanded?: boolean } = {}): string {
-  const lines = [`${view.url} · ${quote(view.title)}`];
+  const lines = [`${sanitize(view.url, 2000)} · ${quote(view.title)}`];
 
   if (view.regions.length === 0) {
     lines.push('(no interactive elements)');

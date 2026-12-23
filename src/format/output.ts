@@ -3,7 +3,7 @@
 // callers resolve the data, these only format it.
 
 import type { ActionRecord, CookieRecord, RequestRecord, TraceEvent } from '../core/types.ts';
-import { plural, quote, sanitize } from './text.ts';
+import { fence, plural, quote, sanitize, visible } from './text.ts';
 import {
   MASK,
   isSensitiveFieldName,
@@ -448,7 +448,7 @@ export function formatRequest(
 ): string {
   const statusPart = r.failed ? `failed ${r.failed}` : `${r.status ?? ''} ${r.statusText ?? ''}`.trim();
   const lines = [
-    `${r.id} ${r.method} ${r.url} → ${statusPart} · ${r.resourceType} · ${requestDurationMs(r)} ms · ${attributionLabel(r)}`,
+    `${r.id} ${sanitize(r.method, 40)} ${sanitize(r.url, 2000)} → ${statusPart} · ${r.resourceType} · ${requestDurationMs(r)} ms · ${attributionLabel(r)}`,
   ];
 
   if (r.initiator.type === 'script') {
@@ -456,21 +456,21 @@ export function formatRequest(
   }
 
   const requestHeaders = maskHeaders(pickHeaders(r.requestHeaders, REQUEST_HEADER_ALLOW), opts.reveal);
-  for (const [name, value] of Object.entries(requestHeaders)) lines.push(`> ${name}: ${value}`);
+  for (const [name, value] of Object.entries(requestHeaders)) lines.push(`> ${sanitize(name)}: ${sanitize(value, 2000)}`);
 
   if (r.responseHeaders) {
     const responseHeaders = maskHeaders(pickHeaders(r.responseHeaders, RESPONSE_HEADER_ALLOW), opts.reveal);
-    for (const [name, value] of Object.entries(responseHeaders)) lines.push(`< ${name}: ${value}`);
+    for (const [name, value] of Object.entries(responseHeaders)) lines.push(`< ${sanitize(name)}: ${sanitize(value, 2000)}`);
   }
 
   if (r.postData !== undefined) {
     const contentType = r.requestHeaders['content-type'] ?? r.requestHeaders['Content-Type'];
-    lines.push(`postData: ${maskBody(r.postData, contentType, opts.reveal)}`);
+    lines.push(`postData: ${visible(maskBody(r.postData, contentType, opts.reveal)).replace(/\r?\n/g, '\\n')}`);
   }
 
   if (opts.body) {
     lines.push(opts.body.truncated ? '--- body (truncated to 1 KB)' : '--- body');
-    lines.push(opts.body.text);
+    lines.push(fence(opts.body.text));
   }
 
   const text = lines.join('\n');
@@ -521,7 +521,7 @@ export function formatCookies(cookies: CookieRecord[], reveal: boolean): string 
       const value = reveal ? c.value : MASK;
       const flags = [c.httpOnly ? 'httpOnly' : '', c.secure ? 'secure' : ''].filter(Boolean);
       const flagsPart = flags.length > 0 ? ` ${flags.join(' ')}` : '';
-      return `${c.name}=${value} ${c.domain} ${c.path}${flagsPart}`;
+      return `${sanitize(c.name)}=${sanitize(value, 5000)} ${sanitize(c.domain)} ${sanitize(c.path)}${flagsPart}`;
     })
     .join('\n');
 }
@@ -538,7 +538,7 @@ export function formatStorage(
 }
 
 export function formatTabs(tabs: { id: string; url: string; title: string; active: boolean }[]): string {
-  return tabs.map((t) => `${t.active ? '*' : ' '} ${t.id} ${quote(t.title)} ${t.url}`).join('\n');
+  return tabs.map((t) => `${t.active ? '*' : ' '} ${t.id} ${quote(t.title)} ${sanitize(t.url)}`).join('\n');
 }
 
 export function formatDetail(d: {
@@ -561,9 +561,9 @@ export function formatDetail(d: {
     const action = d.formAction !== undefined ? sanitize(d.formAction) : d.formAction;
     parts.push(`form ${[d.formMethod, action].filter(Boolean).join(' ')}`);
   }
-  if (d.inputType) parts.push(`type ${d.inputType}`);
-  if (d.css) parts.push(`css: ${d.css}`);
-  if (d.testId) parts.push(`testid: ${d.testId}`);
+  if (d.inputType) parts.push(`type ${sanitize(d.inputType)}`);
+  if (d.css) parts.push(`css: ${sanitize(d.css)}`);
+  if (d.testId) parts.push(`testid: ${sanitize(d.testId)}`);
 
   const text = parts.join(' · ');
   return d.disabled ? `${text} (disabled)` : text;

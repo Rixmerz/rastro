@@ -4,11 +4,13 @@
 
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
-import { appendFileSync, chmodSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, rmSync, writeFileSync } from 'node:fs';
 import type { Engine, RpcRequest, RpcResponse, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
 import { assertSocketPathFits, ensurePrivateDir, runtimeDir, sessionPaths } from '../core/paths.ts';
-import { maskUrlSecrets, type SecretRegistry } from '../security/redact.ts';
+import { maskDeep, maskText, type SecretRegistry } from '../security/redact.ts';
+import { assertMethodAllowed, type Policy } from '../security/policy.ts';
+import { openPrivateLog } from '../core/files.ts';
 
 export interface RunDaemonOptions {
   idleMs?: number;
@@ -23,7 +25,12 @@ function defaultIdleMs(): number {
 
 function logLine(logPath: string, line: string): void {
   try {
-    appendFileSync(logPath, `${new Date().toISOString()} ${line}\n`);
+    const fd = openPrivateLog(logPath);
+    try {
+      appendFileSync(fd, `${new Date().toISOString()} ${line}\n`);
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     // Logging is best-effort; a failed write here must not crash the daemon.
   }
@@ -37,16 +44,7 @@ function toResponse(id: number, result: RpcResult): RpcResponse {
  * mask is a bug here, not a leak. */
 function scrub<T>(engine: Engine, value: T): T {
   const secrets = (engine as { secrets?: SecretRegistry }).secrets;
-  const clean = (text: string): string => maskUrlSecrets(secrets ? secrets.mask(text) : text);
-  const walk = (node: unknown): unknown => {
-    if (typeof node === 'string') return clean(node);
-    if (Array.isArray(node)) return node.map(walk);
-    if (node !== null && typeof node === 'object') {
-      return Object.fromEntries(Object.entries(node as Record<string, unknown>).map(([k, v]) => [k, walk(v)]));
-    }
-    return node;
-  };
-  return walk(value) as T;
+  return maskDeep(value, (text) => maskText(secrets ? secrets.mask(text) : text));
 }
 
 function errorResponse(id: number, err: unknown): RpcResponse {
@@ -131,6 +129,9 @@ export async function runDaemon(
           if (typeof fn !== 'function') {
             response = { id: request.id, ok: false, error: { message: `unknown method ${request.method}` } };
           } else {
+            // Here, and not in each method: a new `reveal` cannot forget it.
+            const policy = (engine as { policy?: Policy }).policy;
+            if (policy) assertMethodAllowed(policy, request.method, request.params ?? {});
             const result = await fn.call(engine, request.params);
             response = toResponse(request.id, request.params?.['reveal'] === true ? result : scrub(engine, result));
           }
