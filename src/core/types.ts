@@ -131,6 +131,8 @@ export type ActionKind =
   | 'scroll'
   | 'upload'
   | 'submit'
+  /** A tool the page declares (WebMCP). */
+  | 'tool'
   | 'replay';
 
 export interface CookieDiff {
@@ -246,15 +248,33 @@ export interface RpcRequest {
 
 export type RpcResponse =
   | { id: number; ok: true; result: RpcResult }
-  | { id: number; ok: false; error: { message: string; hint?: string } };
+  | { id: number; ok: false; error: { message: string; hint?: string; kind?: ErrorKind } };
+
+/** What went wrong, for a caller that decides by program: take another look
+ * (`stale_ref`), wait (`timeout`), ask the person (`blocked`), fix the call
+ * (`usage`). Everything else is `runtime`. */
+export type ErrorKind = 'usage' | 'stale_ref' | 'timeout' | 'blocked' | 'runtime';
 
 export class RastroError extends Error {
   readonly hint: string | undefined;
-  constructor(message: string, hint?: string) {
+  readonly kind: ErrorKind | undefined;
+  constructor(message: string, hint?: string, kind?: ErrorKind) {
     super(message);
     this.name = 'RastroError';
     this.hint = hint;
+    this.kind = kind;
   }
+}
+
+/** The kind of any error: the one it carries, or the one its message gives away
+ * (Playwright and the socket client only have a message). */
+export function errorKind(err: unknown): ErrorKind {
+  if (err instanceof RastroError && err.kind !== undefined) return err.kind;
+  const message = err instanceof Error ? err.message : String(err);
+  if (/\bref \S+ not found\b/.test(message)) return 'stale_ref';
+  if (/^timed out|\btimeout \d+ms exceeded\b/i.test(message)) return 'timeout';
+  if (/^blocked\b|\bcaptcha\b/i.test(message)) return 'blocked';
+  return 'runtime';
 }
 
 export interface OpenParams {
@@ -319,6 +339,11 @@ export type RpcMethod =
   | 'floodStep'
   | 'floodExport'
   | 'floodImport'
+  | 'pageTool'
+  | 'downloads'
+  | 'report'
+  | 'stateExport'
+  | 'stateImport'
   | 'status'
   | 'close';
 

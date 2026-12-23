@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { Locator, Page } from 'playwright-core';
 import type { ActionKind, ActionRecord, AriaNode, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
+import { parseParams } from '../core/params.ts';
 import { interactiveItems, findRef } from '../perception/view.ts';
 import { captureBundle } from '../perception/locators.ts';
 import { elementKeys, stateHash, structureHash, type FloodElement } from '../flood/state.ts';
@@ -283,9 +284,7 @@ function headerValue(headers: Record<string, string> | undefined, name: string):
 const seeds = new WeakMap<EngineCore, { state: SeedState; context: unknown }>();
 
 export async function floodStep(core: EngineCore, raw: Record<string, unknown>): Promise<RpcResult> {
-  const parsed = StepParamsSchema.safeParse(raw);
-  if (!parsed.success) throw new RastroError(`invalid params: ${parsed.error.message}`);
-  const params = parsed.data;
+  const params = parseParams(StepParamsSchema, raw);
   const timeout = params.timeoutMs ?? 5_000;
   const fill = params.fill ?? true;
 
