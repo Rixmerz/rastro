@@ -153,3 +153,24 @@ test('a second browser run that sends something else unlinks the recipe for good
   await expect(dispatchRoutine(readRoutine(file) as never, {}, 'live', { engine: 'http', callFn: call, timeoutMs: 1000 })).rejects.toThrow(/its recipe is wrong: POST \/save/);
   expect((await run(file, {}, 'auto')).result.engine).toBe('browser');
 });
+
+test('a session rotated over http does not log the browser out', { timeout: 60_000 }, async () => {
+  let sid = 0;
+  const seen: boolean[] = [];
+  server.serve((r, res) => {
+    if (r.url === '/favicon.ico') return void res.writeHead(404).end();
+    // Each answer replaces the session; only the newest one is known.
+    seen.push(sid === 0 || (r.headers.cookie ?? '').split('; ').includes(`sid=${sid}`));
+    res.setHeader('set-cookie', `sid=${++sid}; Path=/`);
+    site(r, res);
+  });
+  const file = flow('rotating', 'write', '', '  - open: SITE/form\n  - click: { role: button, name: Save }\n    expect: { url: /done }\n');
+  await engine.flowLink({ file });
+  await run(file, {}, 'browser');
+  const http = await run(file, {}, 'auto');
+  expect(http.result, http.text).toMatchObject({ ok: true, engine: 'http' });
+  await run(file, {}, 'browser');
+  server.serve(site);
+  expect(seen.length).toBeGreaterThan(8);
+  expect(seen).not.toContain(false);
+});
