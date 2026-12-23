@@ -7,6 +7,7 @@
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { sessionFetch } from '../core/proxy.ts';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
@@ -111,7 +112,7 @@ async function replayLocked(routine: Routine, session: string, values: Record<st
     jar,
     assertUploadAllowed: (p) => assertInsideDirs(p, uploadDirs),
     allowHost: (host) => hostAllowed(host, allowed),
-    ...(fetchImpl ? { fetchImpl } : {}),
+    fetchImpl: fetchImpl ?? sessionFetch(paths),
   });
   jar.save(paths.cookies);
   if (http.ok) markVerified(link.hash!, link.file, 'verified-links');

@@ -9,7 +9,7 @@ import { basename, dirname, join } from 'node:path';
 import { RastroError } from '../core/types.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import type { RpcMethod } from '../core/types.ts';
-import { call, listSessions } from '../daemon/client.ts';
+import { call, listSessions, type CallOptions } from '../daemon/client.ts';
 import { ensurePrivateDir, resolveFlowRef, sessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
 import { describeLink, findRoutine, loadRoutines, readLink } from '../routines/registry.ts';
@@ -26,11 +26,13 @@ import {
   parseKeyValues,
   resolvePath,
   splitList,
+  takeTimeout,
   toNumber,
 } from './args.ts';
 import type { Dispatch } from './args.ts';
 import { VERSION } from '../version.ts';
 import { runFloodCommand } from './flood.ts';
+import { runGc, runPurge } from './clean.ts';
 
 const MAX_INLINE_BYTES = 4096;
 
@@ -84,6 +86,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         'allow-upload': { type: 'string' },
         dialogs: { type: 'string' },
         'pw-trace': { type: 'boolean' },
+        proxy: { type: 'string' },
         'quiet-ms': { type: 'string' },
         'max-window-ms': { type: 'string' },
         'timeout-ms': { type: 'string' },
@@ -100,6 +103,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
           allowUpload: splitList(str(values['allow-upload']))?.map((p) => resolvePath(p)),
           dialogs: str(values.dialogs),
           pwTrace: bool(values['pw-trace']),
+          proxy: str(values.proxy),
           quietMs: toNumber(str(values['quiet-ms']), '--quiet-ms'),
           maxWindowMs: toNumber(str(values['max-window-ms']), '--max-window-ms'),
           timeoutMs: toNumber(str(values['timeout-ms']), '--timeout-ms'),
@@ -224,6 +228,10 @@ function dispatch(command: string, argv: string[]): Dispatch {
         type: { type: 'string' },
         bg: { type: 'boolean' },
         limit: { type: 'string' },
+        find: { type: 'string' },
+        url: { type: 'string' },
+        method: { type: 'string' },
+        status: { type: 'string' },
       });
       return {
         method: 'trace',
@@ -233,6 +241,10 @@ function dispatch(command: string, argv: string[]): Dispatch {
           type: splitList(str(values.type)),
           bg: bool(values.bg),
           limit: toNumber(str(values.limit), '--limit'),
+          find: str(values.find),
+          url: str(values.url),
+          method: str(values.method),
+          status: str(values.status),
         },
       };
     }
@@ -696,7 +708,8 @@ async function main(): Promise<void> {
     return;
   }
 
-  const [command, ...args] = rest;
+  const [command, ...allArgs] = rest;
+  const args = allArgs;
 
   if (help || command === undefined) {
     if (command !== undefined && USAGE[command] !== undefined) {
@@ -736,6 +749,17 @@ async function main(): Promise<void> {
   if (command === 'flood') {
     try {
       await runFloodCommand(session, args, json, argv);
+    } catch (err) {
+      process.exitCode = printError(err, json);
+    }
+    return;
+  }
+
+  if (command === 'gc' || command === 'purge') {
+    try {
+      const { text, data } = command === 'gc' ? await runGc(args) : await runPurge(args);
+      if (json) printJson(data);
+      else console.log(text);
     } catch (err) {
       process.exitCode = printError(err, json);
     }
@@ -862,6 +886,8 @@ async function main(): Promise<void> {
 
   try {
     let target: Dispatch;
+    // `open` keeps its own: there it is the session's default.
+    const { args, timeoutMs: actionTimeoutMs } = command === 'open' ? { args: allArgs, timeoutMs: undefined } : takeTimeout(allArgs);
     if (command === 'record') {
       const [sub_, ...subArgs] = args;
       target = dispatchRecord(sub_ ?? '', subArgs);
@@ -892,7 +918,9 @@ async function main(): Promise<void> {
     const method: RpcMethod = target.method;
     // A whole flow is given the time a routine is: the daemon would go on writing after the caller gave up.
     const wholeFlow = method === 'flowRun' || method === 'flowLink';
-    const result = await call(session, method, target.params, wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {});
+    const callOptions: CallOptions = wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {};
+    if (actionTimeoutMs !== undefined) callOptions.actionTimeoutMs = actionTimeoutMs;
+    const result = await call(session, method, target.params, callOptions);
     printResult(session, command, json, result);
     if ((result.data as { ok?: boolean } | null)?.ok === false) process.exitCode = 1;
   } catch (err) {
