@@ -4,7 +4,7 @@
 
 import type { AriaNode, ViewParams } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import { quote } from '../format/text.ts';
+import { quote, sanitize } from '../format/text.ts';
 import type { ExtraControls } from './controls.ts';
 
 export const INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
@@ -323,7 +323,7 @@ function formatItem(item: ViewItem, opts: { urls?: boolean }): string {
   if (item.pressed) text += ' (pressed)';
   if (item.invalid) text += item.hint ? ` (invalid: ${short(item.hint, 100)})` : ' (invalid)';
   else if (item.hint) text += ` looks like ${short(item.hint, 40)}`;
-  if (opts.urls && item.url) text += ` → ${item.url}`;
+  if (opts.urls && item.url) text += ` → ${sanitize(item.url, 2000)}`;
   return text;
 }
 
@@ -367,7 +367,7 @@ function formatItems(items: ViewItem[], named: Set<ViewRow>, opts: { urls?: bool
 }
 
 export function formatView(view: MinimalView, opts: { urls?: boolean; find?: string } = {}): string {
-  const lines = [`${view.url} · ${quote(view.title)}`];
+  const lines = [`${sanitize(view.url, 2000)} · ${quote(view.title)}`];
 
   if (view.regions.length === 0) {
     const miss = view.notFound;

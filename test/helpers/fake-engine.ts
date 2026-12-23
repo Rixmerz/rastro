@@ -35,6 +35,8 @@ export async function createEngine(_session: string): Promise<Engine & { shutdow
     'tabs',
     'eval',
     'replay',
+    'allow',
+    'approve',
     'export',
     'recordStart',
     'recordStop',

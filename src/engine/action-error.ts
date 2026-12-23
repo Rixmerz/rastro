@@ -61,7 +61,7 @@ const NETWORK: Record<string, [string, string]> = {
   ERR_CERT_COMMON_NAME_INVALID: ['the certificate is for another host', 'rastro view shows the browser warning page'],
   ERR_CERT_DATE_INVALID: ['the certificate has expired', 'rastro view shows the browser warning page'],
   ERR_TOO_MANY_REDIRECTS: ['the site redirects in a loop', 'it may need a login or a cookie'],
-  ERR_BLOCKED_BY_CLIENT: ['blocked by the write guard', 'reopen with --allow-write <host>'],
+  ERR_BLOCKED_BY_CLIENT: ['blocked by Rastro: outside what this session may reach', 'the person can allow it with rastro allow; rastro trace --type blocked_request,blocked_write says what was stopped'],
   ERR_FILE_NOT_FOUND: ['no such file', 'check the path'],
 };
 
@@ -115,15 +115,4 @@ export function explainActionError(err: unknown, action: FailedAction): RastroEr
   // First line only: the rest is Playwright talking to whoever writes tests.
   const line = head.split('\n')[0]!.replace(/^(?:locator|page|frame|elementHandle|keyboard)\.\w+: (?:Error: )?/, '').trim();
   return new RastroError(quote(line, 200).slice(1, -1) || 'the action failed');
-}
-
-/** Playwright's message plus the one line of its call log that explains it.
- * The log repeats the typed value (`fill("…")`) and quotes page markup, so
- * it is never passed on whole; what it says about the page goes in «». */
-export function playwrightError(err: unknown): string {
-  const message = err instanceof Error ? err.message : String(err);
-  // eslint-disable-next-line no-control-regex
-  const [head = '', log = ''] = message.replace(/\u001b\[[0-9;]*m/g, '').split(/\n*Call log:\n/);
-  const why = log.split('\n').map((l) => l.replace(/^[\s-]+/, '')).filter((l) => /intercepts pointer events|not visible|not enabled|not editable|not stable|outside of the viewport|detached/.test(l)).at(-1);
-  return why ? `${head.trim()} · ${quote(why, 160)}` : head.trim();
 }

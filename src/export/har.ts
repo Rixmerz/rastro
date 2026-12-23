@@ -2,7 +2,7 @@
 // caller (the CLI/engine resolves bodies and masking before calling this).
 
 import type { ActionRecord, RequestRecord } from '../core/types.ts';
-import { isSensitiveFieldName, MASK, maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
+import { maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
 
 const ACTIONS_WITH_OWN_PAGE = new Set(['open', 'goto', 'back', 'forward', 'reload']);
 
@@ -46,9 +46,9 @@ function httpVersionOf(req: RequestRecord): string {
   return req.protocol === undefined ? 'unknown' : (HTTP_VERSIONS[req.protocol] ?? req.protocol);
 }
 
-function queryStringOf(url: string, reveal: boolean): { name: string; value: string }[] {
+function queryStringOf(url: string): { name: string; value: string }[] {
   if (!URL.canParse(url)) return [];
-  return [...new URL(url).searchParams].map(([name, value]) => ({ name, value: !reveal && isSensitiveFieldName(name) ? MASK : value }));
+  return [...new URL(url).searchParams].map(([name, value]) => ({ name, value }));
 }
 
 /** `a=1; b=2` of an already masked Cookie header. */
@@ -132,12 +132,13 @@ function buildEntry(req: RequestRecord, input: HarInput): Record<string, unknown
   const requestHeaders = maskHeadersFn(req.requestHeaders);
   const responseHeaders = req.responseHeaders ? maskHeadersFn(req.responseHeaders) : {};
 
+  const url = maskUrl(req.url, input);
   const request: Record<string, unknown> = {
     method: req.method,
-    url: maskUrl(req.url, input),
+    url: url,
     httpVersion: httpVersionOf(req),
     headers: toHeaderArray(requestHeaders),
-    queryString: queryStringOf(req.url, input.reveal === true),
+    queryString: queryStringOf(url),
     cookies: sentCookies(headerValue(requestHeaders, 'cookie')),
     headersSize: -1,
     bodySize: req.postData !== undefined ? Buffer.byteLength(req.postData) : 0,

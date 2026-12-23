@@ -614,14 +614,15 @@ describe('crash recovery', () => {
   );
 });
 
-describe('reopen applies params live', () => {
+describe('widening a running session', () => {
   test(
-    'R10: open --allow-write on an already-open session lets a previously-blocked write through',
+    'R10: allow --write lets a previously-blocked write through without relaunching; open cannot',
     async () => {
       const engine = await createEngine(nextSession('reopen-allow-write'));
       try {
         await engine.open({ url: `${server.origin}/shop` });
-        await engine.open({ url: `${server.origin}/shop`, allowWrite: ['127.0.0.1'] });
+        await expect(engine.open({ allowWrite: ['127.0.0.1'] })).rejects.toThrow(/open cannot widen a running session/);
+        await engine.allow({ write: ['127.0.0.1'] });
         const guardarRef = await refByName(engine, 'Guardar');
         const res = await engine.act({ ref: guardarRef, kind: 'click' });
         expect(res.text).not.toContain('write blocked');
@@ -633,7 +634,7 @@ describe('reopen applies params live', () => {
   );
 
   test(
-    'open --allow-upload on an already-open session widens the sandbox without relaunching',
+    'allow --upload widens the sandbox without relaunching',
     async () => {
       // The write case above was covered; upload was not, and it is the one
       // that matters to a long-lived session: reopening to gain a directory
@@ -649,8 +650,7 @@ describe('reopen applies params live', () => {
           /upload outside allowed dirs/,
         );
 
-        // No url: the point is to widen permissions and keep the page as it is.
-        await engine.open({ allowUpload: [outside] });
+        await engine.allow({ upload: [outside] });
         const ok = await engine.act({ ref, kind: 'upload', value: file });
         expect(ok.text).toMatch(/^#\d+/);
       } finally {
@@ -664,20 +664,22 @@ describe('reopen applies params live', () => {
 
 describe('local targets', () => {
   test(
-    'an absolute file path opens as a file URL, and an allowlist written with the port lets the write through',
+    'an absolute file path opens as a file URL when its directory is allowed, and an allowlist written with the port lets the write through',
     async () => {
       const engine = await createEngine(nextSession('local-targets'));
       const dir = mkdtempSync(join(tmpdir(), 'rastro-local-file-'));
       const file = join(dir, 'index.html');
       writeFileSync(file, '<title>local</title><button>Hola</button>');
       try {
-        const opened = await engine.open({ url: file });
+        await expect(engine.open({ url: file })).rejects.toMatchObject({ message: 'this session may not open local files', hint: `if the person agrees: rastro open <file> --allow-file ${dir}` });
+        const opened = await engine.open({ url: file, allowFiles: [dir] });
         expect(opened.text).not.toMatch(/invalid URL/i);
         expect((await engine.eval({ expr: 'location.protocol' })).data).toBe('file:');
 
         // `127.0.0.1:PORT` is how people copy a dev server's address; the
         // request's host never carries the port, so it used to never match.
-        await engine.open({ url: `${server.origin}/shop`, allowWrite: [server.origin.replace('http://', '')] });
+        await engine.allow({ write: [server.origin.replace('http://', '')] });
+        await engine.goto({ url: `${server.origin}/shop` });
         const res = await engine.act({ ref: await refByName(engine, 'Guardar'), kind: 'click' });
         expect(res.text).not.toContain('write blocked');
       } finally {

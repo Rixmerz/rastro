@@ -3,6 +3,7 @@
 
 import { estimateTokens, plural, quote, sanitize } from '../format/text.ts';
 import { maskUrlSecrets } from '../security/redact.ts';
+import { isWriteMethod } from '../security/rules.ts';
 import type { StateElement, StepRequest } from './protocol.ts';
 import { endpointTemplate } from './state.ts';
 
@@ -308,7 +309,7 @@ export function newMap(name: string, seedUrl: string, session: string, limits: F
 /** What changes something, or would have: a GET held for what its URL says
  * belongs here, a socket that was only opened does not. */
 function isWrite(ep: MapEndpoint): boolean {
-  return ep.blockedWrite || !['GET', 'HEAD', 'OPTIONS', 'WS'].includes(ep.method);
+  return ep.blockedWrite || (ep.method !== 'WS' && isWriteMethod(ep.method));
 }
 
 function statusText(ep: MapEndpoint): string {

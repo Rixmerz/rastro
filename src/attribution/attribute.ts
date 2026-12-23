@@ -2,6 +2,7 @@
 // No I/O: everything needed is passed in by the caller (the engine).
 
 import type { EventBucket, EventType, RequestRecord } from '../core/types.ts';
+import { isWriteMethod } from '../security/rules.ts';
 
 export interface ActionWindow {
   id: number;
@@ -12,7 +13,6 @@ export interface ActionWindow {
   openedTabIds: string[];
 }
 
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const BACKGROUND_RESOURCE_TYPES = new Set(['ping', 'cspviolationreport', 'beacon']);
 
 const ANALYTICS_HOSTS = new Set([
@@ -186,7 +186,7 @@ function isBackgroundRequest(req: RequestRecord, polling: (req: RequestRecord) =
   // Four «Add to cart» clicks in a row look like polling, and an editor saves
   // from a timer. A write is never hidden for either: the summary would say
   // `no effects` and a routine would call the retry safe.
-  if (!READ_METHODS.has(req.method.toUpperCase())) return false;
+  if (isWriteMethod(req.method)) return false;
   if (req.initiator.stackHasInterval || req.initiator.selfScheduling) return true;
   return polling(req);
 }
@@ -308,6 +308,8 @@ const ATTRIBUTED_IF_IN_SCOPE: ReadonlySet<EventType> = new Set([
   'cookie_diff',
   'storage_diff',
   'blocked_write',
+  'blocked_request',
+  'held_write',
   'ws_open',
   'ws_sent',
   'write_sent',

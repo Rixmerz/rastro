@@ -88,7 +88,7 @@ export interface Dispatch {
 }
 
 export const USAGE: Record<string, string> = {
-  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--dialogs accept|dismiss] [--proxy url|none] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile] [--geolocation lat,lon] [--http-auth user:secret:name]',
+  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--allow-file dir,dir] [--allow-hosts h1,h2] [--approve-writes] [--dialogs accept|dismiss] [--proxy url|none] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile] [--geolocation lat,lon] [--http-auth user:secret:name]',
   goto: 'rastro goto <url|host|file>',
   viewport: 'rastro viewport [WxH|mobile|tablet|desktop] [--mobile] [--scale n]',
   back: 'rastro back',
@@ -119,14 +119,17 @@ export const USAGE: Record<string, string> = {
   trace: 'rastro trace [--action id] [--since ms] [--type a,b] [--bg] [--limit n] | rastro trace [--find text] [--url part] [--method M] [--status 404|5xx|failed|pending] [--action id] [--limit n]',
   request: 'rastro request <id> [--body] [--full] [--curl] [--reveal]',
   snapshot: 'rastro snapshot <id> [--before|--after]',
-  screenshot: 'rastro screenshot [path] [--full]',
+  screenshot: 'rastro screenshot [path] [--full] [--force]',
   console: 'rastro console [--errors] [--all] [--limit n]',
   cookies: 'rastro cookies [--reveal]',
   storage: 'rastro storage [--reveal]',
   tabs: 'rastro tabs [select t2 | close t2]',
   eval: 'rastro eval <expr> [--ref e5]',
   replay: 'rastro replay <requestId> [--yes]',
-  export: 'rastro export <har|perfetto|pw-trace> [path] [--bodies] [--reveal]',
+  allow: 'rastro allow [--write h1,h2] [--upload dir,dir] [--file dir,dir] [--host h1,h2]',
+  approve: 'rastro approve [w1]',
+  deny: 'rastro deny <w1>',
+  export: 'rastro export <har|perfetto|pw-trace> [path] [--bodies] [--reveal] [--force]',
   'record start': 'rastro record start [url] [--continue flow.yaml --at n]',
   'record stop': 'rastro record stop [--save name|file]',
   kill: 'rastro [-s name] kill [--force]',
@@ -137,9 +140,10 @@ export const USAGE: Record<string, string> = {
   'flow link': 'rastro flow link <name|file> [--param k=v ...] [--from id --to id]',
   'flow emit': 'rastro flow emit <name|file> [--lang ts|py] [--out path]',
   'flow import': 'rastro flow import <chrome.json> <out.yaml>',
-  routine: 'rastro routine list | rastro routine show <name> | rastro routine run <name> [--param k=v ...] [--engine auto|browser|http]',
+  routine: 'rastro routine list | rastro routine show <name> | rastro routine trust <name> [--revoke] | rastro routine run <name> [--param k=v ...] [--engine auto|browser|http]',
   'routine list': 'rastro routine list',
   'routine show': 'rastro routine show <name>',
+  'routine trust': 'rastro routine trust <name> [--revoke]',
   'routine run': 'rastro routine run <name> [--param k=v ...] [--engine auto|browser|http]',
   flood:
     'rastro flood <url> [--name n] [--workers 2] [--depth 3] [--budget 300] [--time 10m] [--rate 2] [--concurrency 2] [--hosts a,b] [--skip a,b] [--include a,b] [--ignore-robots] [--no-fill] [--md-budget 4000] [--quiet-ms n] [--timeout-ms n] [--force] [--detach] | rastro flood status|show|resume|stop|rm|list',
@@ -155,7 +159,7 @@ export const USAGE: Record<string, string> = {
   purge: 'rastro purge <session> --yes',
   status: 'rastro status',
   close: 'rastro close',
-  mcp: 'rastro mcp [--routines tools|catalog|off] [--routines-only] [--http [--host 127.0.0.1] [--port 7713]]',
+  mcp: 'rastro mcp [--routines tools|catalog|off] [--routines-only] [--allow-write h1,h2] [--allow-hosts h1,h2] [--allow-upload dir,dir] [--allow-file dir,dir] [--allow-profile browser[:profile],...] [--http [--host 127.0.0.1] [--port 7713]]',
 };
 
 export const TOP_LEVEL_HELP = `rastro — a browser for AI agents
@@ -168,8 +172,9 @@ commands:
   click, fill, clear, type, press, select, check, uncheck, hover, dblclick, scroll, upload, drag
   detail, history, effects, trace, request, snapshot, screenshot
   console, cookies, storage, tabs, viewport, eval, replay, export
+  allow, approve, deny
   record start|stop, flow save|run|link|emit|export|import
-  routine list|show|run
+  routine list|show|trust|run
   flood <url>, flood status|show|resume|stop|rm|list
   secret set|list|rm
   profiles, profile [show|use]

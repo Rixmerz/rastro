@@ -13,8 +13,9 @@ import { ensurePrivateDir, resolveFlowRef, sessionPaths } from '../core/paths.ts
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
 import type { EmitLang } from '../link/emit.ts';
 import type { EngineChoice } from '../routines/dispatch.ts';
+import type { McpLimits } from '../mcp/limits.ts';
 import { secretGet, secretList, secretRemove, secretSet } from '../security/vault.ts';
-import { readSecretInteractively } from './prompt.ts';
+import { readSecretInteractively, requirePerson } from './prompt.ts';
 import {
   UsageError,
   USAGE,
@@ -35,16 +36,19 @@ const MAX_INLINE_BYTES = 4096;
 /** What only `flow` and `routine` commands need. They bring the YAML and
  * schema libraries, half of the start-up time of a plain `click`. */
 async function loadRoutineModules() {
-  const [registry, emit, dispatcher, state, format] = await Promise.all([
+  const [registry, emit, dispatcher, state, trust, format] = await Promise.all([
     import('../routines/registry.ts'),
     import('../link/emit.ts'),
     import('../routines/dispatch.ts'),
     import('../routines/state.ts'),
+    import('../routines/trust.ts'),
     import('../flow/format.ts'),
   ]);
-  return { ...registry, ...emit, ...dispatcher, ...state, ...format };
+  return { ...registry, ...emit, ...dispatcher, ...state, ...trust, ...format };
 }
 let routines: Awaited<ReturnType<typeof loadRoutineModules>>;
+/** Loaded only by the commands that ask it here: the daemon applies it to the rest. */
+let policy: typeof import('../security/policy.ts');
 
 /** Version of the `--json` envelope. Bumped when its shape, or the shape of a
  * command's `data`, changes in a way a parser would notice. */
@@ -73,6 +77,9 @@ function dispatch(command: string, argv: string[]): Dispatch {
         headed: { type: 'boolean' },
         'allow-write': { type: 'string' },
         'allow-upload': { type: 'string' },
+        'allow-file': { type: 'string' },
+        'allow-hosts': { type: 'string' },
+        'approve-writes': { type: 'boolean' },
         dialogs: { type: 'string' },
         'pw-trace': { type: 'boolean' },
         proxy: { type: 'string' },
@@ -93,6 +100,9 @@ function dispatch(command: string, argv: string[]): Dispatch {
           headed: bool(values.headed),
           allowWrite: splitList(str(values['allow-write'])),
           allowUpload: splitList(str(values['allow-upload']))?.map((p) => resolvePath(p)),
+          allowFiles: splitList(str(values['allow-file']))?.map((p) => resolvePath(p)),
+          allowHosts: splitList(str(values['allow-hosts'])),
+          approveWrites: bool(values['approve-writes']),
           dialogs: str(values.dialogs),
           pwTrace: bool(values['pw-trace']),
           proxy: str(values.proxy),
@@ -264,11 +274,11 @@ function dispatch(command: string, argv: string[]): Dispatch {
       return { method: 'snapshot', params: { action: toNumber(id, 'id'), phase } };
     }
     case 'screenshot': {
-      const { values, positionals } = sub(argv, { full: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { full: { type: 'boolean' }, force: { type: 'boolean' } });
       atMost(positionals, 1, 'screenshot', 'one path');
       return {
         method: 'screenshot',
-        params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]), full: bool(values.full) },
+        params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]), full: bool(values.full), force: bool(values.force) },
       };
     }
     case 'console': {
@@ -296,8 +306,27 @@ function dispatch(command: string, argv: string[]): Dispatch {
       const id = requirePositional(positionals, 0, 'requestId', USAGE.replay ?? '');
       return { method: 'replay', params: { id, yes: bool(values.yes) } };
     }
+    case 'allow': {
+      const { values } = sub(argv, { write: { type: 'string' }, upload: { type: 'string' }, file: { type: 'string' }, host: { type: 'string' } });
+      return {
+        method: 'allow',
+        params: {
+          write: splitList(str(values.write)),
+          upload: splitList(str(values.upload))?.map((p) => resolvePath(p)),
+          file: splitList(str(values.file))?.map((p) => resolvePath(p)),
+          host: splitList(str(values.host)),
+        },
+      };
+    }
+    case 'approve':
+    case 'deny': {
+      const { positionals } = sub(argv, {});
+      const id = command === 'deny' ? requirePositional(positionals, 0, 'id', USAGE.deny ?? '') : positionals[0];
+      if (id !== undefined && policy.loadPolicy().approveWrites) requirePerson(`${command} ${id}`);
+      return { method: 'approve', params: { id, deny: command === 'deny' } };
+    }
     case 'export': {
-      const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' }, force: { type: 'boolean' } });
       atMost(positionals, 2, 'export', 'a format and a path');
       const format = requirePositional(positionals, 0, 'format', USAGE.export ?? '');
       return {
@@ -307,6 +336,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
           path: positionals[1] === undefined ? undefined : resolvePath(positionals[1]),
           bodies: bool(values.bodies),
           reveal: bool(values.reveal),
+          force: bool(values.force),
         },
       };
     }
@@ -426,7 +456,7 @@ function showRoutine(name: string, json: boolean): void {
     return;
   }
   const lines = [
-    `${routine.name} · ${routine.tool.effect} · ${routine.verified ? 'verified' : 'unverified'}`,
+    `${routine.name} · ${routine.tool.effect} · ${routine.verified ? 'verified' : 'unverified'} · ${routine.trusted ? 'trusted' : 'not trusted'}`,
     routine.tool.description,
     `file: ${routine.file}`,
   ];
@@ -448,6 +478,21 @@ function showRoutine(name: string, json: boolean): void {
   console.log(lines.join('\n'));
 }
 
+/** Shows what a routine can do and records that a person accepted it. */
+function trustRoutine(argv: string[]): void {
+  const { values, positionals } = sub(argv, { revoke: { type: 'boolean' } });
+  const routine = routines.findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine trust'] ?? ''));
+  if (bool(values.revoke)) {
+    routines.revokeTrust(routine);
+    console.log(`${routine.name}: no longer trusted`);
+    return;
+  }
+  const review = routines.reviewRoutine(routine);
+  requirePerson(`trust ${routine.name}`, review.lines);
+  review.grant();
+  console.log(`${routine.name}: trusted. Any edit to it asks again`);
+}
+
 function listRoutines(json: boolean): void {
   const catalog = routines.loadRoutines();
   if (json) {
@@ -457,7 +502,7 @@ function listRoutines(json: boolean): void {
   const lines: string[] = [];
   for (const r of catalog.routines) {
     const link = routines.describeLink(r.link);
-    lines.push(`${r.name}  ${r.tool.effect}  ${r.verified ? 'verified' : 'unverified'}${link ? `  ${link}` : ''}  ${r.tool.description}`);
+    lines.push(`${r.name}  ${r.tool.effect}  ${r.verified ? 'verified' : 'unverified'}${r.trusted ? '  trusted' : ''}${link ? `  ${link}` : ''}  ${r.tool.description}`);
     for (const w of r.warnings) lines.push(`  warning: ${w}`);
   }
   if (catalog.routines.length === 0) lines.push('no routines (a flow becomes one with a tool: block)');
@@ -693,6 +738,7 @@ function runSecret(args: string[], json: boolean): void {
 
   if (sub === 'get') {
     if (!reveal) throw new RastroError('refusing to print a secret', 'add --reveal if you really mean it (human use only)');
+    policy.assertMethodAllowed(policy.loadPolicy(), 'secret', { reveal });
     const value = secretGet(name);
     if (value === null) throw new RastroError(`no secret ${name}`);
     if (json) printJson({ name, value });
@@ -749,6 +795,8 @@ async function main(): Promise<void> {
     }
     return;
   }
+
+  if (command === 'secret' || command === 'approve' || command === 'deny') policy = await import('../security/policy.ts');
 
   if (command === 'secret') {
     try {
@@ -840,9 +888,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === 'routine' && (args[0] === 'list' || args[0] === 'show')) {
+  if (command === 'routine' && (args[0] === 'list' || args[0] === 'show' || args[0] === 'trust')) {
     try {
-      if (args[0] === 'list') listRoutines(json);
+      if (args[0] === 'trust') trustRoutine(args.slice(1));
+      else if (args[0] === 'list') listRoutines(json);
       else showRoutine(requirePositional(args, 1, 'name', USAGE['routine show'] ?? ''), json);
     } catch (err) {
       process.exitCode = printError(err, json);
@@ -854,6 +903,7 @@ async function main(): Promise<void> {
     let routines: string | undefined;
     let routinesOnly: boolean | undefined;
     let http: { host?: string; port?: number } | undefined;
+    const limits: McpLimits = {};
     try {
       const { values } = sub(args, {
         routines: { type: 'string' },
@@ -861,7 +911,17 @@ async function main(): Promise<void> {
         http: { type: 'boolean' },
         host: { type: 'string' },
         port: { type: 'string' },
+        'allow-write': { type: 'string' },
+        'allow-hosts': { type: 'string' },
+        'allow-upload': { type: 'string' },
+        'allow-file': { type: 'string' },
+        'allow-profile': { type: 'string' },
       });
+      const flags = { allowWrite: 'allow-write', allowHosts: 'allow-hosts', allowUpload: 'allow-upload', allowFiles: 'allow-file', profiles: 'allow-profile' } as const;
+      for (const [key, flag] of Object.entries(flags) as [keyof McpLimits, string][]) {
+        const given = splitList(str(values[flag]));
+        if (given !== undefined) limits[key] = given;
+      }
       routines = str(values.routines);
       routinesOnly = bool(values['routines-only']);
       if (routines !== undefined && routines !== 'tools' && routines !== 'catalog' && routines !== 'off') {
@@ -886,7 +946,7 @@ async function main(): Promise<void> {
       return;
     }
     try {
-      type McpOpts = { routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
+      type McpOpts = { limits: McpLimits; routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
       // Not a literal specifier: avoids a compile-time dependency on a module
       // owned by src/engine's parallel build (src/mcp/server.ts). The extension
       // has to track this file's own: `.ts` unbuilt, `.js` once shipped.
@@ -895,7 +955,7 @@ async function main(): Promise<void> {
       const mod = (await import(specifier)) as {
         runMcpServer: (opts: McpOpts) => Promise<void>;
       };
-      const opts: McpOpts = {};
+      const opts: McpOpts = { limits };
       if (routines !== undefined) opts.routines = routines as 'tools' | 'catalog' | 'off';
       if (routinesOnly) opts.routinesOnly = true;
       if (http) opts.http = http;

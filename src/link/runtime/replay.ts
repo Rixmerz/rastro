@@ -53,7 +53,7 @@ export interface ReplayOptions {
   params: Record<string, string>;
   jar: ReplayJar;
   /** Whether a write may go to `host` (`name` or `name:port`). */
-  allowHost(host: string): boolean;
+  allowHost(host: string, method: string, url: string): boolean;
   /** Reads an upload; throws for a path the caller does not allow. */
   readFile(path: string): { name: string; bytes: Uint8Array };
   fetch?: typeof fetch;
@@ -238,7 +238,7 @@ async function send(out: Outgoing, opts: ReplayOptions, expect: string | undefin
     // A 307 or 308 repeats the write wherever the server points: that host
     // needs the same permission the first one did.
     if (isWrite(method)) {
-      if (!opts.allowHost(next.host)) throw new Error(`${method} ${pathOnly(url)} was redirected to ${next.hostname}, outside the allowed hosts; not followed`);
+      if (!opts.allowHost(next.host, method, next.href)) throw new Error(`${method} ${pathOnly(url)} was redirected to ${next.hostname}, outside the allowed hosts; not followed`);
       if (here.protocol === 'https:' && next.protocol !== 'https:') throw new Error(`${method} ${pathOnly(url)} was redirected out of https; not followed`);
     }
     if (next.origin !== here.origin) for (const [name] of [...headers]) if (!NEUTRAL_HEADERS.includes(name)) headers.delete(name);
@@ -275,7 +275,7 @@ export async function replay(recipe: Runnable, opts: ReplayOptions): Promise<Rep
       const requestUrl = out.url;
       const host = new URL(requestUrl).host;
       const known = fixed?.host === host || (recipe.hosts ?? []).includes(new URL(requestUrl).hostname);
-      if ((isWrite(req.method) || !known) && !opts.allowHost(host)) throw new Error(`${label()} would go to ${host}, outside the allowed hosts; not sent`);
+      if ((isWrite(req.method) || !known) && !opts.allowHost(host, req.method, requestUrl)) throw new Error(`${label()} would go to ${host}, outside the allowed hosts; not sent`);
       if (req.waitMs) await sleep(req.waitMs);
 
       if (isWrite(req.method)) {

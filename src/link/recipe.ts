@@ -127,8 +127,8 @@ export function parseRecipe(text: string): Recipe {
   for (const req of parsed.data.requests) {
     const bodies = [req.submit, req.form, req.json, req.multipart, req.raw, req.file].filter((b) => b !== undefined);
     if (bodies.length > 1) throw new Error(`recipe request ${req.id}: more than one body`);
-    if (req.paginate && isWriteRequest(req)) throw new Error(`recipe request ${req.id}: only a read can paginate`);
-    if (req.poll && isWriteRequest(req)) throw new Error(`recipe request ${req.id}: only a read can be asked again`);
+    if (req.paginate && isWrite(req.method)) throw new Error(`recipe request ${req.id}: only a read can paginate`);
+    if (req.poll && isWrite(req.method)) throw new Error(`recipe request ${req.id}: only a read can be asked again`);
     if (req.submit && !earlier.has(req.submit.page)) throw new Error(`recipe request ${req.id}: no earlier request ${req.submit.page}`);
     earlier.add(req.id);
   }
@@ -142,10 +142,6 @@ export function stringifyRecipe(recipe: Recipe): string {
 /** The recipe file that belongs to a flow file: `x.yaml` → `x.link.yaml`. */
 export function recipePathFor(flowFile: string): string {
   return flowFile.replace(/\.ya?ml$/i, '') + '.link.yaml';
-}
-
-export function isWriteRequest(req: { method: string }): boolean {
-  return isWrite(req.method);
 }
 
 /** Host of a request as recorded, or undefined when the site hands out the address. */

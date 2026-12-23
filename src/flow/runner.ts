@@ -16,7 +16,8 @@ import { project, selectJson } from './json-path.ts';
 import { captureMorePages } from './pages.ts';
 import { quote } from '../format/text.ts';
 import type { Session } from '../engine/session.ts';
-import type { SecretRegistry } from '../security/redact.ts';
+import { maskDeep, type SecretRegistry } from '../security/redact.ts';
+import { playwrightError } from '../perception/pw-error.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
 import type { RunActionInput } from '../engine/engine.ts';
 
@@ -35,6 +36,8 @@ export interface FlowRunnerCore {
   now(): number;
   readBody(hash: string): Buffer | null;
   open(params: Record<string, unknown>): Promise<RpcResult>;
+  /** The address, checked: a flow may not open what `goto` would refuse. */
+  navigable(url: string): string;
   runAction(input: RunActionInput): Promise<RpcResult>;
   /** The upload sandbox, shared with `act` rather than reimplemented: one rule
    * in one place is how the symlink case stays covered in both. */
@@ -266,12 +269,7 @@ interface RunCtx {
 
 /** A value leaves the run masked, whatever its shape. */
 function maskValue(core: FlowRunnerCore, value: unknown): unknown {
-  // Value by value: masking the JSON text breaks it when a secret is a number, and misses one that JSON escapes.
-  if (typeof value === 'string') return core.secrets.mask(value);
-  if (typeof value === 'number') return core.secrets.mask(String(value)) === String(value) ? value : core.secrets.mask(String(value));
-  if (Array.isArray(value)) return value.map((v) => maskValue(core, v));
-  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [core.secrets.mask(k), maskValue(core, v)]));
-  return value;
+  return maskDeep(value, (t) => core.secrets.mask(t), { keys: true });
 }
 
 async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<StepOutcome> {
@@ -290,7 +288,7 @@ async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
     ctx.lines.push(`[${label}] read ${step.as!} · ${result.chars} chars from ${result.region}`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -348,19 +346,12 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     switch (kind) {
       case 'open':
       case 'goto': {
-        const url = substitute(raw[kind] as string, paramValues);
-        if (!core.session) {
-          // A flow is a script the caller chose to run, not an agent probing
-          // an unfamiliar site: allow writes to the host it opens, the same
-          // way `rastro open --allow-write` would for an interactive session.
-          let allowWrite: string[] = [];
-          try {
-            allowWrite = [new URL(url).hostname];
-          } catch {
-            // malformed URL: runAction below will fail on the goto itself.
-          }
-          await core.open({ allowWrite });
-        }
+        const target = substitute(raw[kind] as string, paramValues);
+        // A flow is a script the caller chose to run, not an agent probing an
+        // unfamiliar site: allow writes to the host it opens, the same way
+        // `rastro open --allow-write` would for an interactive session.
+        if (!core.session) await core.open({ allowWrite: URL.canParse(target) ? [new URL(target).hostname].filter(Boolean) : [], implied: true });
+        const url = core.navigable(target);
         result = await core.runAction({
           kind,
           source: 'flow',
@@ -499,8 +490,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     if (expect) return checkExpect(core, expect, requests);
     return { ok: true };
   } catch (err) {
-    const message = err instanceof RastroError ? err.message : err instanceof Error ? err.message : String(err);
-    return { ok: false, message };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -519,7 +509,7 @@ async function runWait(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
     ctx.lines.push(`[${label}] wait`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -541,7 +531,7 @@ async function runAssert(ctx: RunCtx, step: FlowStep, label: string): Promise<St
     ctx.lines.push(`[${label}] assert`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 

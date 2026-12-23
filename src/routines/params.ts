@@ -4,8 +4,8 @@
 // generated input schema. Values leave here as strings: that is all a flow
 // substitutes.
 
-import { homedir } from 'node:os';
-import { isAbsolute, join, normalize } from 'node:path';
+import { isAbsolute, normalize } from 'node:path';
+import { expandHome } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
 import type { Flow, FlowParam } from '../flow/format.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
@@ -18,12 +18,6 @@ export function isCallerParam(def: FlowParam): boolean {
 /** A caller parameter with neither a value source nor a default. */
 export function isRequired(def: FlowParam): boolean {
   return isCallerParam(def) && def.default === undefined;
-}
-
-function expandHome(path: string): string {
-  if (path === '~') return homedir();
-  if (path.startsWith('~/')) return join(homedir(), path.slice(2));
-  return path;
 }
 
 function coerce(name: string, def: FlowParam, raw: unknown): string {
@@ -76,7 +70,12 @@ function coerce(name: string, def: FlowParam, raw: unknown): string {
  * able to override a secret the routine resolves itself), invalid values and
  * missing required ones — all before the first step, never half-way through.
  */
-export function validateRoutineParams(flow: Flow, provided: Record<string, unknown> | undefined): Record<string, string> {
+export function validateRoutineParams(
+  flow: Flow,
+  provided: Record<string, unknown> | undefined,
+  /** For a model calling a routine: it may name a stored secret only where the routine says one goes. */
+  opts: { declaredSecretsOnly?: boolean } = {},
+): Record<string, string> {
   const declared = flow.params ?? {};
   const out: Record<string, string> = {};
 
@@ -91,6 +90,9 @@ export function validateRoutineParams(flow: Flow, provided: Record<string, unkno
     }
     if (raw === undefined) continue;
     out[name] = coerce(name, def, raw);
+    if (opts.declaredSecretsOnly && def.secret !== true && parseSecretRef(out[name]) !== null) {
+      throw new RastroError(`param ${name} does not take a stored secret`, 'only a param the routine declares with secret: true does');
+    }
   }
 
   const missing = Object.entries(declared)
