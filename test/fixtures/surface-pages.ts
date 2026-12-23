@@ -163,6 +163,22 @@ addEventListener('scroll', () => { if (scrollY + innerHeight > document.body.scr
   '/geo': () => page('Geo', `<main><button onclick="navigator.geolocation.getCurrentPosition((p) => L('at', p.coords.latitude, p.coords.longitude), () => L('denied'))">Near me</button></main>`),
 };
 
+/** Markup whose name is in its children, and the name it must be shown with. */
+export const NAMES: [html: string, shown: string][] = [
+  ['<button><h3>Remove</h3></button>', 'button «Remove»'],
+  ['<a href="/"><img alt="Leave" src="data:,"></a>', 'link «Leave»'],
+  ['<button><p>Save draft</p></button>', 'button «Save draft»'],
+  ['<a href="/"><h2>Blue mug</h2><p>$12</p></a>', 'link «Blue mug $12»'],
+  ['<button><span>Buy</span> <b>now</b></button>', 'button «Buy now»'],
+  ['<a href="/"><div><div>Deep text</div></div></a>', 'link «Deep text»'],
+  ['<button><svg role="img" aria-label="Search" width="9" height="9"></svg></button>', 'button «Search»'],
+  ['<button aria-label="Close"><i>x</i></button>', 'button «Close»'],
+  ['<button title="Settings"></button>', 'button «Settings»'],
+  ['<a href="/"><ul><li>One</li><li>Two</li></ul></a>', 'link «One Two»'],
+  ['<button><img alt="Trolley" src="data:,"> <strong>3</strong></button>', 'button «Trolley 3»'],
+  ['<button class="btn trash"></button>', 'button «» looks like «.btn.trash»'],
+];
+
 /** Walls and pages that only look like one: what `detectBlocked` has to say. */
 export const WALLS: { path: string; name: string; expected: string | undefined; html: string; headers?: Record<string, string> }[] = [
   { path: '/w/v3-badge', name: 'an invisible reCAPTCHA v3 badge on a normal page', expected: undefined, html: `<h1>Shop</h1><a href="/">One</a><a href="/">Two</a><div class="grecaptcha-badge" style="width:256px;height:60px"><iframe title="reCAPTCHA" src="/contract?size=invisible" width="256" height="60"></iframe></div>` },
@@ -210,6 +226,8 @@ export async function startSurfaceServer(): Promise<SurfaceServer> {
       return ok ? send(res, 200, 'text/html', page('Private', '<main>Code K-77</main>')) : send(res, 401, 'text/html', 'no', { 'www-authenticate': 'Basic realm="x"' });
     }
     if (path === '/late/done') return send(res, 200, 'text/html', PAGES['/late']!());
+    if (path === '/names') return send(res, 200, 'text/html; charset=utf-8', page('Names', `<main>${NAMES[Number(url.searchParams.get('n'))]![0]}</main>`));
+    if (path === '/doc.pdf') return send(res, 200, 'application/pdf', '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF');
     const wall = WALLS.find((w) => w.path === path);
     if (wall) return send(res, 200, 'text/html; charset=utf-8', page('Page', wall.html), wall.headers);
     const html = PAGES[path];

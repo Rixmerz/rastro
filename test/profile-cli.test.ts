@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, test } from 'vitest';
@@ -11,7 +11,11 @@ const env = {
   RASTRO_HOME: join(root, 'home'),
   XDG_RUNTIME_DIR: join(root, 'run'),
   XDG_CONFIG_HOME: join(root, 'config'),
+  PATH: `${join(root, 'bin')}:${process.env.PATH ?? ''}`,
 };
+// Something to find where no Chromium is installed; nothing runs it.
+mkdirSync(join(root, 'bin'));
+writeFileSync(join(root, 'bin', 'chromium'), '');
 // A Chromium user-data dir with one named profile; nothing launches it here.
 mkdirSync(join(env.XDG_CONFIG_HOME, 'chromium', 'Profile 2'), { recursive: true });
 writeFileSync(join(env.XDG_CONFIG_HOME, 'chromium', 'Local State'), JSON.stringify({ profile: { info_cache: { 'Profile 2': { name: 'Work' } } } }));
@@ -23,7 +27,7 @@ function rastro(...args: string[]): { code: number | null; out: string; err: str
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
-describe.runIf(existsSync('/usr/bin/chromium'))('rastro profile use', () => {
+describe('rastro profile use', () => {
   test('saves the write allowlist with the borrowed profile', () => {
     const use = rastro('-s', 'work', 'profile', 'use', 'chromium:work', '--allow-write', 'a.test, b.test');
     expect(use.code).toBe(0);

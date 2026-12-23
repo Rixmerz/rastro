@@ -1,0 +1,12 @@
+name: Install Chromium
+description: Installs the Chromium that playwright-core pins and points Rastro at it.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        pnpm exec playwright-core install --with-deps --no-shell chromium
+        echo "RASTRO_CHROMIUM=$(node -p "require('playwright-core').chromium.executablePath()")" >> "$GITHUB_ENV"
+        # Ubuntu 24.04 forbids unprivileged user namespaces, which Chromium's
+        # sandbox needs. Rastro never turns the sandbox off, so allow them here.
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

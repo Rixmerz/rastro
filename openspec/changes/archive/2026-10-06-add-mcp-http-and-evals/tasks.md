@@ -16,5 +16,5 @@
 
 ## 3. Docs and gates
 
-- [x] 3.1 README, README.es (Browserbase column, MCP over HTTP, evals), CHANGELOG.
+- [x] 3.1 README (Browserbase column, MCP over HTTP, evals), CHANGELOG.
 - [x] 3.2 `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm evals` green, by exit code.

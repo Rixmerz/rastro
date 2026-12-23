@@ -1,14 +1,16 @@
 // Unix-socket JSON-RPC server for a single session's daemon. One request is
-// processed at a time so actions never interleave; idle timeout and
-// SIGTERM/SIGINT shut the engine down and remove the socket.
+// processed at a time so actions never interleave; a client that hangs up
+// cancels its own; idle timeout and SIGTERM/SIGINT shut the engine down and
+// remove the socket.
 
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 import { appendFileSync, chmodSync, rmSync, writeFileSync } from 'node:fs';
-import type { Engine, RpcRequest, RpcResponse, RpcResult } from '../core/types.ts';
+import type { CallContext, Engine, RpcRequest, RpcResponse, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
 import { assertSocketPathFits, ensurePrivateDir, runtimeDir, sessionPaths } from '../core/paths.ts';
 import { maskUrlSecrets, type SecretRegistry } from '../security/redact.ts';
+import { VERSION } from '../version.ts';
 
 export interface RunDaemonOptions {
   idleMs?: number;
@@ -16,10 +18,28 @@ export interface RunDaemonOptions {
   onListening?: () => void;
 }
 
+/** What this server uses of an engine beyond its methods. Optional: the
+ * engines tests use do without. */
+interface EngineHooks {
+  setCall?(call: CallContext | undefined): void;
+  takeNotice?(): string;
+}
+
+/** True when some process already serves this socket. */
+function isServed(path: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = createConnection(path);
+    probe.on('connect', () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.on('error', () => resolve(false));
+  });
+}
+
 function defaultIdleMs(): number {
   return Number(process.env.RASTRO_IDLE_MS) || 3_600_000;
 }
-
 
 function logLine(logPath: string, line: string): void {
   try {
@@ -30,7 +50,7 @@ function logLine(logPath: string, line: string): void {
 }
 
 function toResponse(id: number, result: RpcResult): RpcResponse {
-  return { id, ok: true, result };
+  return { id, ok: true, result, version: VERSION };
 }
 
 /** Last stop before anything leaves the daemon: a formatter that forgot to
@@ -51,10 +71,10 @@ function scrub<T>(engine: Engine, value: T): T {
 
 function errorResponse(id: number, err: unknown): RpcResponse {
   if (err instanceof RastroError) {
-    return { id, ok: false, error: { message: err.message, hint: err.hint } };
+    return { id, ok: false, error: { message: err.message, hint: err.hint }, version: VERSION };
   }
   const message = err instanceof Error ? err.message : String(err);
-  return { id, ok: false, error: { message } };
+  return { id, ok: false, error: { message }, version: VERSION };
 }
 
 /**
@@ -73,6 +93,13 @@ export async function runDaemon(
 
   ensurePrivateDir(paths.root);
   ensurePrivateDir(runtimeDir());
+  // Two clients can still start two daemons (a start lock left by hand, an
+  // older client that has none). The second must not take the socket away from
+  // the first, which would live on with its browser and nobody to stop it.
+  if (await isServed(paths.socket)) {
+    await engine.shutdown();
+    throw new RastroError(`session ${session} is already served by another daemon`);
+  }
   rmSync(paths.socket, { force: true });
 
   // The pid is what makes a wedged daemon manageable: a socket that nobody
@@ -84,15 +111,16 @@ export async function runDaemon(
   let idleTimer: ReturnType<typeof setTimeout>;
   let queue = Promise.resolve();
   let shuttingDown = false;
-  /** The client whose request is being handled right now. */
-  let serving: Socket | undefined;
-  // Optional: only the real engine runs things long enough to need it.
-  const runs = engine as { stopRun?: (reason: string) => void; resumeRuns?: () => void };
+  const hooks = engine as EngineHooks;
 
   await new Promise<void>((resolveListen, rejectListen) => {
     const server: Server = createServer((socket: Socket) => {
       socket.setEncoding('utf8');
       let buffer = '';
+      // A client that goes away (Ctrl-C, an agent's own time limit) no longer
+      // wants the answer: what it queued is dropped, what runs is stopped.
+      const gone = new AbortController();
+      socket.on('close', () => gone.abort());
       socket.on('data', (chunk: string) => {
         buffer += chunk;
         let newline = buffer.indexOf('\n');
@@ -101,18 +129,14 @@ export async function runDaemon(
           buffer = buffer.slice(newline + 1);
           newline = buffer.indexOf('\n');
           if (line.trim().length > 0) {
-            handleLine(line, socket);
+            handleLine(line, socket, gone.signal);
           }
         }
-      });
-      // The caller gave up on an answer: nothing more may be written in its name.
-      socket.on('close', () => {
-        if (serving === socket) runs.stopRun?.('the caller stopped waiting');
       });
       socket.on('error', (err) => logLine(logPath, `socket error: ${String(err)}`));
     });
 
-    function handleLine(line: string, socket: Socket): void {
+    function handleLine(line: string, socket: Socket, signal: AbortSignal): void {
       resetIdle();
       queue = queue.then(async () => {
         let request: RpcRequest;
@@ -122,13 +146,11 @@ export async function runDaemon(
           logLine(logPath, `bad request: ${String(err)}`);
           return;
         }
-        if (socket.destroyed) {
-          logLine(logPath, `dropped ${request.method}: the caller left before its turn`);
+        if (signal.aborted) {
+          logLine(logPath, `dropped ${request.method}: its client left before its turn`);
           return;
         }
         let response: RpcResponse;
-        serving = socket;
-        runs.resumeRuns?.();
         try {
           if (request.method === 'close') {
             const result = await engine.close(request.params);
@@ -145,14 +167,22 @@ export async function runDaemon(
           if (typeof fn !== 'function') {
             response = { id: request.id, ok: false, error: { message: `unknown method ${request.method}` } };
           } else {
+            hooks.setCall?.({ signal, ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }) });
             const result = await fn.call(engine, request.params);
+            // What happened meanwhile, whatever this call asked about.
+            const notice = signal.aborted ? undefined : hooks.takeNotice?.();
+            if (notice) result.text = `${notice}${result.text}`;
             response = toResponse(request.id, request.params?.['reveal'] === true ? result : scrub(engine, result));
           }
         } catch (err) {
           response = scrub(engine, errorResponse(request.id, err));
+          // Kept for the next client when this one is not there to read it.
+          const notice = signal.aborted ? undefined : hooks.takeNotice?.();
+          if (notice && !response.ok) response.error.message = `${notice}${response.error.message}`;
           logLine(logPath, scrub(engine, `error handling ${request.method}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`));
         } finally {
-          serving = undefined;
+          hooks.setCall?.(undefined);
+          resetIdle();
         }
         if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
       });

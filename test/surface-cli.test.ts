@@ -129,7 +129,7 @@ describe('command line', () => {
   });
 
   test('secret set says there is no keyring before it asks for the value', async () => {
-    const { stdout, stderr, code } = await cli(['secret', 'set', 'site'], { PATH: '/nonexistent', DISPLAY: '', WAYLAND_DISPLAY: '' });
+    const { stdout, stderr, code } = await cli(['secret', 'set', 'site'], { RASTRO_SECRET_TOOL: '/nonexistent/secret-tool', DISPLAY: '', WAYLAND_DISPLAY: '' });
     expect(code).not.toBe(0);
     expect(stdout + stderr).not.toMatch(/value for site/);
     expect(stderr).toMatch(/secret-tool|keyring|keychain/i);

@@ -31,7 +31,9 @@ export interface FlowRunnerCore {
   readonly secrets: SecretRegistry;
   readonly store: { requests(q: { actionId?: number; since?: number }): RequestRecord[] };
   readonly timeoutMs: number;
-  /** Why the run has to stop, if somebody asked; see `EngineCore.stopRun`. */
+  /** Time limit and cancellation for a Playwright call. */
+  limits(timeout?: number): { timeout: number; signal?: AbortSignal };
+  /** Why the run has to stop, if somebody asked (its caller left, its time ran out): waits must not go on. */
   readonly stopReason: string | undefined;
   /** Session clock (ms since the session started), the one requests carry. */
   now(): number;
@@ -84,12 +86,20 @@ function matchesUrlPattern(pathname: string, pattern: string): boolean {
   return new RegExp(`^${escaped}$`).test(pathname);
 }
 
-async function waitForUrlPattern(page: Page, pattern: string, timeoutMs: number): Promise<void> {
+/** A pause that a cancelled run cuts short. */
+async function pause(core: FlowRunnerCore, ms: number): Promise<void> {
+  for (const end = Date.now() + ms; Date.now() < end; ) {
+    if (core.stopReason !== undefined) throw new Error(core.stopReason);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(100, end - Date.now())));
+  }
+}
+
+async function waitForUrlPattern(core: FlowRunnerCore, pattern: string, timeoutMs = core.timeoutMs): Promise<void> {
   const start = Date.now();
   for (;;) {
-    if (matchesUrlPattern(new URL(page.url()).pathname, pattern)) return;
+    if (matchesUrlPattern(new URL(requirePage(core).url()).pathname, pattern)) return;
     if (Date.now() - start >= timeoutMs) throw new Error(`timed out waiting for url ${pattern}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await pause(core, 50);
   }
 }
 
@@ -264,7 +274,7 @@ async function withLateRequests(core: FlowRunnerCore, patterns: string[], own: R
 async function checkExpect(core: FlowRunnerCore, expect: Expect, requests: RequestRecord[]): Promise<StepOutcome> {
   if (expect.url !== undefined) {
     try {
-      await waitForUrlPattern(requirePage(core), expect.url, Math.min(APPEAR_MS, core.timeoutMs));
+      await waitForUrlPattern(core, expect.url, Math.min(APPEAR_MS, core.timeoutMs));
     } catch {
       return { ok: false, message: `expected url ${expect.url}, got ${new URL(requirePage(core).url()).pathname}` };
     }
@@ -353,6 +363,7 @@ async function runCapture(ctx: RunCtx, step: FlowStep, label: string): Promise<S
       return { ok: true };
     }
     if (Date.now() >= deadline) return { ok: false, message: `capture ${step.as!}: no ${pattern} with a JSON body in this run` };
+    if (ctx.core.stopReason !== undefined) return { ok: false, message: ctx.core.stopReason };
     await new Promise((r) => setTimeout(r, 100));
   }
 }
@@ -382,7 +393,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           value: url,
           secret,
           perform: async (page) => {
-            await page.goto(url, { timeout: core.timeoutMs, waitUntil: 'domcontentloaded' });
+            await page.goto(url, { ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -392,7 +403,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           kind: 'back',
           source: 'flow',
           perform: async (page) => {
-            await page.goBack({ timeout: core.timeoutMs });
+            await page.goBack({ ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -401,7 +412,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           kind: 'forward',
           source: 'flow',
           perform: async (page) => {
-            await page.goForward({ timeout: core.timeoutMs });
+            await page.goForward({ ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -410,7 +421,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           kind: 'reload',
           source: 'flow',
           perform: async (page) => {
-            await page.reload({ timeout: core.timeoutMs });
+            await page.reload({ ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -493,7 +504,7 @@ function actInput(ctx: RunCtx, raw: Record<string, unknown>, kind: ActKind & Ste
     perform: async (page, action) => {
       const locator = target ? await resolve(core, page, target) : undefined;
       if (raw['by'] === 'value') {
-        await locator!.selectOption(values.map((value) => ({ value })), { timeout: core.timeoutMs });
+        await locator!.selectOption(values.map((value) => ({ value })), core.limits());
         return;
       }
       // A flow written by hand, or imported, may not know that a field is a dropdown.
@@ -513,7 +524,7 @@ function actInput(ctx: RunCtx, raw: Record<string, unknown>, kind: ActKind & Ste
           core.assertUploadAllowed(path);
         },
         secret,
-        timeout: core.timeoutMs,
+        ...core.limits(),
       });
       if (done.note !== undefined) action.note = done.note;
       if (done.after) action.after = done.after;
@@ -548,21 +559,21 @@ async function runWait(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
   const wait = (step as unknown as Record<string, unknown>)['wait'] as WaitSpec;
   try {
     if (wait.text !== undefined) {
-      await waitForText(requirePage(ctx.core), wait.text, ctx.core.timeoutMs);
+      await waitForText(ctx.core, wait.text, ctx.core.timeoutMs);
     }
     if (wait.gone !== undefined) {
       const deadline = Date.now() + ctx.core.timeoutMs;
       while (await pageShows(requirePage(ctx.core), wait.gone)) {
-        if (Date.now() >= deadline) throw new Error(`text ${quote(wait.gone)} is still on the page`);
+        if (Date.now() >= deadline || ctx.core.stopReason !== undefined) throw new Error(`text ${quote(wait.gone)} is still on the page`);
         await new Promise((r) => setTimeout(r, 60));
       }
     }
     if (wait.download) await ctx.core.wait({ download: true, timeoutMs: ctx.core.timeoutMs });
     if (wait.url !== undefined) {
-      await waitForUrlPattern(requirePage(ctx.core), wait.url, ctx.core.timeoutMs);
+      await waitForUrlPattern(ctx.core, wait.url);
     }
     if (wait.ms !== undefined) {
-      await new Promise((resolve) => setTimeout(resolve, wait.ms));
+      await pause(ctx.core, wait.ms);
     }
     ctx.lines.push(`[${label}] wait`);
     return { ok: true };
@@ -571,10 +582,10 @@ async function runWait(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
   }
 }
 
-async function waitForText(page: Page, text: string, timeout: number): Promise<void> {
+async function waitForText(core: FlowRunnerCore, text: string, timeout: number): Promise<void> {
   for (const deadline = Date.now() + timeout; ; await new Promise((r) => setTimeout(r, 60))) {
-    if (await pageShows(page, text)) return;
-    if (Date.now() >= deadline) throw new Error(`text ${quote(text)} is not on the page`);
+    if (await pageShows(requirePage(core), text)) return;
+    if (Date.now() >= deadline || core.stopReason !== undefined) throw new Error(`text ${quote(text)} is not on the page`);
   }
 }
 
@@ -583,7 +594,7 @@ async function runAssert(ctx: RunCtx, step: FlowStep, label: string): Promise<St
   const condition = (step as unknown as Record<string, unknown>)['assert'] as Condition;
   const { core, reqRef } = ctx;
   try {
-    if (condition.text !== undefined) await waitForText(requirePage(core), condition.text, 1000);
+    if (condition.text !== undefined) await waitForText(core, condition.text, 1000);
     if (condition.url !== undefined) {
       const pathname = new URL(requirePage(core).url()).pathname;
       if (!matchesUrlPattern(pathname, condition.url)) throw new Error(`expected url ${condition.url}, got ${pathname}`);
@@ -603,7 +614,7 @@ export async function evaluateCondition(core: FlowRunnerCore, condition: Conditi
   if (condition.text !== undefined) {
     if (!core.session) return false;
     try {
-      await waitForText(core.session.activePage(), condition.text, 1000);
+      await waitForText(core, condition.text, 1000);
     } catch {
       return false;
     }

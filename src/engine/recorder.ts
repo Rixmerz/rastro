@@ -6,6 +6,8 @@ import type { BrowserContext, CDPSession, Page } from 'playwright-core';
 import type { CookieRecord, EventType, Initiator, InitiatorType, RequestRecord } from '../core/types.ts';
 import type { TraceStore } from '../store/db.ts';
 import type { BodyStore } from '../store/bodies.ts';
+import { BodyStreams } from './body-stream.ts';
+import { within } from './deadline.ts';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const BODY_RESOURCE_TYPES = new Set(['document', 'xhr', 'fetch']);
@@ -39,6 +41,7 @@ interface CdpResponse {
   statusText: string;
   headers: Record<string, string>;
   mimeType: string;
+  protocol?: string;
 }
 
 interface CdpRequestWillBeSent {
@@ -48,11 +51,19 @@ interface CdpRequestWillBeSent {
   redirectResponse?: CdpResponse;
   type?: string;
   frameId?: string;
+  /** The document this request belongs to. */
+  loaderId?: string;
 }
 
 interface CdpResponseReceived {
   requestId: string;
   response: CdpResponse;
+}
+
+interface CdpDataReceived {
+  requestId: string;
+  /** Base64, present once the response is being streamed. */
+  data?: string;
 }
 
 interface CdpLoadingFinished {
@@ -111,10 +122,16 @@ interface CdpFrame {
   id: string;
   parentId?: string;
   url: string;
+  loaderId?: string;
 }
 
 interface CdpFrameNavigated {
   frame: CdpFrame;
+}
+
+interface CdpNavigatedWithinDocument {
+  frameId: string;
+  url: string;
 }
 
 interface CdpFrameTree {
@@ -240,21 +257,59 @@ const MUTATION_OBSERVER_SCRIPT = `(() => {
 })();`;
 
 interface DomState {
+  /** Identity of the document the counters belong to: they restart with each. */
+  doc: number;
   added: number;
   removed: number;
   attributes: number;
 }
 
-const ZERO_DOM_STATE: DomState = { added: 0, removed: 0, attributes: 0 };
+/** How long a page gets to answer a question about its state. One stuck in a
+ * loop never does. */
+const ASK_MS = 1000;
+
+function ask<T>(page: Page, question: () => T): Promise<T> {
+  return within(ASK_MS, page.evaluate(question) as Promise<T>, () => new Error('page not responding'));
+}
+
+/** Nothing counted yet, in no document. */
+const NO_DOM_STATE: DomState = { doc: -1, added: 0, removed: 0, attributes: 0 };
+
+export type DomDelta = Omit<DomState, 'doc'>;
+
+/** What changed between two readings; a new document counts from zero. */
+function domDelta(before: DomState, after: DomState): DomDelta {
+  const base = before.doc === after.doc ? before : NO_DOM_STATE;
+  return {
+    added: after.added - base.added,
+    removed: after.removed - base.removed,
+    attributes: after.attributes - base.attributes,
+  };
+}
+
+export interface StorageState {
+  /** Storage belongs to an origin: two origins' are not comparable. */
+  origin: string;
+  local: Record<string, string>;
+  session: Record<string, string>;
+}
+
+/** A request the write guard saw leave, waiting to be matched with CDP's own report of it. */
+interface Sighting {
+  t: number;
+  tabId: string;
+  method: string;
+  url: string;
+  resourceType: string;
+}
 
 export class Recorder {
   private readonly cdpByPage = new Map<Page, CDPSession>();
   private readonly mainFrameIds = new Map<string, string>();
   private readonly cdpToPublic = new Map<string, string>();
-  private readonly inFlight = new Set<string>();
-  /** cdp requestId -> owning tabId, so `detachTab` can clear only that tab's
-   * pending entries (R3). */
-  private readonly inFlightTab = new Map<string, string>();
+  /** Requests without an answer yet, by cdp requestId, with what is needed to
+   * drop them when their tab closes (R3) or leaves the document. */
+  private readonly inFlight = new Map<string, { tabId: string; start: number; loaderId: string | undefined; label: string }>();
   private readonly domLastSeen = new Map<Page, DomState>();
   private readonly domRhythm = new Map<Page, PeriodicTracker>();
   private readonly requestRhythm = new PeriodicTracker();
@@ -262,10 +317,9 @@ export class Recorder {
    * `responseReceived` created the record they belong to (R19). */
   private readonly pendingRequestExtraHeaders = new Map<string, Record<string, string>>();
   private readonly pendingResponseExtraHeaders = new Map<string, Record<string, string>>();
-  /** Dedupes `noteEarlySight` so a request already recorded doesn't get a
-   * second, redundant early-sight event once the real CDP capture also
-   * reaches it (R5). */
-  private readonly earlySighted = new Set<string>();
+  /** Requests the guard saw that CDP has not reported, by network id (R5). */
+  private readonly sightings = new Map<string, Sighting>();
+  private readonly bodyStreams: BodyStreams;
   private readonly wsFrameCounts = new Map<string, number>();
   private lastActivityMs = 0;
   private readonly store: TraceStore;
@@ -276,13 +330,20 @@ export class Recorder {
     this.store = store;
     this.bodies = bodies;
     this.now = now;
+    this.bodyStreams = new BodyStreams(MAX_BODY_BYTES, (cdpId, body, complete) => this.keepBody(cdpId, body, complete));
   }
 
-  private readonly inFlightStart = new Map<string, number>();
+  /** Requests started at or after `since` that have no answer yet. */
   pending(since = 0): number {
     let n = 0;
-    for (const id of this.inFlight) if ((this.inFlightStart.get(id) ?? 0) >= since) n++;
+    for (const { start } of this.inFlight.values()) if (start >= since) n++;
     return n;
+  }
+
+  /** `GET /slow.png`: the oldest of them, to say what a wait was cut on. */
+  oldestPending(since = 0): string | undefined {
+    for (const { start, label } of this.inFlight.values()) if (start >= since) return label;
+    return undefined;
   }
 
   lastActivity(): number {
@@ -322,18 +383,22 @@ export class Recorder {
       }).catch(() => { /* same process as the page: already covered by its session */ });
     });
     client.on('Page.frameNavigated', (e) => this.onFrameNavigated(e as CdpFrameNavigated, tabId));
+    client.on('Page.navigatedWithinDocument', (e) => this.onNavigatedWithinDocument(e as CdpNavigatedWithinDocument, tabId));
     await page.addInitScript(MUTATION_OBSERVER_SCRIPT);
   }
 
   private listen(client: CDPSession, tabId: string): void {
-
     client.on('Network.requestWillBeSent', (e) => {
       const event = e as CdpRequestWillBeSent;
       this.onRequestWillBeSent(event, tabId);
       if (event.request.hasPostData && event.request.postData === undefined) void this.fetchPostData(event.requestId, client);
     });
     client.on('Network.requestWillBeSentExtraInfo', (e) => this.onRequestExtraInfo(e as CdpExtraInfoHeaders));
-    client.on('Network.responseReceived', (e) => this.onResponseReceived(e as CdpResponseReceived, tabId));
+    client.on('Network.responseReceived', (e) => this.onResponseReceived(e as CdpResponseReceived, tabId, client));
+    client.on('Network.dataReceived', (e) => {
+      const event = e as CdpDataReceived;
+      this.bodyStreams.data(event.requestId, event.data);
+    });
     client.on('Network.responseReceivedExtraInfo', (e) => this.onResponseExtraInfo(e as CdpExtraInfoHeaders));
     client.on('Network.loadingFinished', (e) => {
       void this.onLoadingFinished(e as CdpLoadingFinished, client);
@@ -362,42 +427,90 @@ export class Recorder {
    * "pending" forever, wedging every later action's quiet-wait at
    * `maxWindowMs` (R3). */
   detachTab(tabId: string): void {
+    this.dropInFlight((r) => r.tabId === tabId);
+  }
+
+  /** Stores the bodies still arriving, as far as they got. */
+  flushBodies(): void {
+    this.bodyStreams.flush();
+  }
+
+  /** Stops the timers that keep half-read bodies. */
+  close(): void {
+    this.bodyStreams.close();
+  }
+
+  private dropInFlight(gone: (r: { tabId: string; loaderId: string | undefined }) => boolean): void {
     let cleared = false;
-    for (const [cdpId, owner] of this.inFlightTab) {
-      if (owner !== tabId) continue;
+    for (const [cdpId, r] of this.inFlight) {
+      if (!gone(r)) continue;
       this.inFlight.delete(cdpId);
-      this.inFlightTab.delete(cdpId);
       cleared = true;
     }
     if (cleared) this.markActivity();
   }
 
   /**
-   * Best-effort record of a request Playwright's context-wide router saw,
-   * for the window before this tab's own CDP session has attached (or for a
-   * popup tab that closes before it ever does) — the only reliable way to
-   * see a popup's earliest traffic (R5). Deliberately lightweight (an event,
-   * not a full `RequestRecord`): headers/timing/body detail still comes from
-   * the CDP path above when it attaches in time.
+   * A request the write guard saw leave the browser. The guard sits on the
+   * browser itself, so it sees what no page session does: a popup's requests
+   * before this module is attached to it (R5), and those of every worker.
+   * `networkId` is the id CDP's Network domain uses for the same request, so
+   * whichever report comes second completes the match; what stays unmatched
+   * is recorded by `recordUntraced`.
    */
-  noteEarlySight(tabId: string, method: string, url: string, resourceType: string): void {
-    const key = `${tabId}|${method}|${url}`;
-    if (this.earlySighted.has(key)) return;
-    this.earlySighted.add(key);
+  noteSighting(networkId: string | undefined, tabId: string, method: string, url: string, resourceType: string): void {
+    if (networkId === undefined || !/^(?:https?):/.test(url) || /\/favicon\.ico$/.test(url)) return;
+    const rec = this.store.getRequestByCdpId(networkId);
+    if (rec) {
+      this.leaveToWorker(networkId, rec.resourceType, resourceType);
+      return;
+    }
     this.markActivity();
-    this.emit('request', tabId, null, { method, url, resourceType, source: 'early' });
+    this.sightings.delete(networkId);
+    this.sightings.set(networkId, { t: this.now(), tabId, method, url, resourceType });
   }
 
-  /** Reads the page's DOM mutation counters, bumping `lastActivity` if they
-   * moved since the previous read. A navigation error is itself activity
-   * (the page is mid-transition), so it never reads as spuriously quiet.
-   * A *tiny* delta (at most one node touched) that recurs on a steady tick —
-   * a clock widget's text update, a "typing…" spinner — reads as background
-   * noise instead, same rationale as a recurring request (R6). */
+  /** A worker's own script never gets a response event in the page's session:
+   * the page calls it a script, the guard `other`. Nothing waits for it. */
+  private leaveToWorker(cdpId: string, pageType: string, guardType: string): void {
+    if (pageType === 'script' && guardType === 'other') this.clearPending(cdpId);
+  }
+
+  /** Records the sightings no page session has reported by now. Called when
+   * an action's window closes, by which time a page's own have been matched;
+   * except those of a `stuckTab`, whose page is too busy to report anything:
+   * they are taken as its own, and completed if it ever does. */
+  recordUntraced(stuckTab?: string): void {
+    for (const [cdpId, s] of this.sightings) {
+      const id = this.store.nextRequestId();
+      const own = s.tabId === stuckTab;
+      this.store.upsertRequest({
+        id,
+        cdpId,
+        tabId: s.tabId,
+        t: s.t,
+        method: s.method,
+        url: s.url,
+        resourceType: s.resourceType,
+        initiator: { type: own ? 'script' : 'other', stackHasInterval: false },
+        requestHeaders: {},
+        timing: { startMs: s.t },
+        origin: own ? 'page' : 'worker',
+        isNavigation: false,
+        actionId: null,
+        bucket: null,
+        ...(own ? {} : { bodyMissing: 'sent by a worker, whose answers are not traced' }),
+      });
+      this.cdpToPublic.set(cdpId, id);
+      this.store.addEvent({ t: s.t, type: 'request', actionId: null, bucket: null, tabId: s.tabId, requestId: id, data: { method: s.method, url: s.url, source: 'guard' } });
+    }
+    this.sightings.clear();
+  }
+
   /** True when the page was already changing on its own (animation, carousel) during the second before now. */
   async alreadyMoving(page: Page): Promise<boolean> {
     try {
-      return await page.evaluate(() => {
+      return await ask(page, () => {
         const ticks = (window as unknown as { __rastroDom?: { ticks?: number[] } }).__rastroDom?.ticks ?? [];
         return ticks.filter((t) => performance.now() - t < 1000).length >= 3;
       });
@@ -406,23 +519,20 @@ export class Recorder {
     }
   }
 
+  /** Reads the page's DOM mutation counters, bumping `lastActivity` if they
+   * moved since the previous read. A navigation error is itself activity
+   * (the page is mid-transition), so it never reads as spuriously quiet.
+   * A *tiny* delta (at most one node touched) that recurs on a steady tick —
+   * a clock widget's text update, a "typing…" spinner — reads as background
+   * noise instead, same rationale as a recurring request (R6); so does any
+   * change on a page that was already `moving` before the action. */
   async pollDomActivity(page: Page, moving = false): Promise<void> {
-    let state: DomState;
-    try {
-      state = await page.evaluate(() => {
-        const w = window as unknown as { __rastroDom?: DomState };
-        return w.__rastroDom ?? { added: 0, removed: 0, attributes: 0 };
-      });
-    } catch {
+    const state = await this.domCounters(page);
+    if (state === undefined) {
       this.markActivity();
       return;
     }
-    const previous = this.domLastSeen.get(page) ?? ZERO_DOM_STATE;
-    const delta = {
-      added: state.added - previous.added,
-      removed: state.removed - previous.removed,
-      attributes: state.attributes - previous.attributes,
-    };
+    const delta = domDelta(this.domLastSeen.get(page) ?? NO_DOM_STATE, state);
     if (delta.added || delta.removed || delta.attributes) {
       const tiny = delta.added <= 1 && delta.removed <= 1 && delta.attributes <= 1;
       const rhythm = this.domRhythm.get(page) ?? new PeriodicTracker();
@@ -434,26 +544,21 @@ export class Recorder {
     this.domLastSeen.set(page, state);
   }
 
-  /** Snapshot of the DOM mutation counters relative to a prior snapshot, for
-   * the per-action `dom_delta` event. */
-  async domDeltaSince(page: Page, before: DomState | undefined): Promise<DomState> {
-    const state = await this.domCounters(page);
-    const base = before ?? ZERO_DOM_STATE;
-    return {
-      added: state.added - base.added,
-      removed: state.removed - base.removed,
-      attributes: state.attributes - base.attributes,
-    };
+  /** The per-action change of the DOM, or undefined when either reading failed. */
+  domDelta(before: DomState | undefined, after: DomState | undefined): DomDelta | undefined {
+    return before && after ? domDelta(before, after) : undefined;
   }
 
-  async domCounters(page: Page): Promise<DomState> {
+  /** The counters since the document started; undefined when the page cannot be read. */
+  async domCounters(page: Page): Promise<DomState | undefined> {
     try {
-      return await page.evaluate(() => {
-        const w = window as unknown as { __rastroDom?: DomState };
-        return w.__rastroDom ?? { added: 0, removed: 0, attributes: 0 };
+      return await ask(page, () => {
+        const w = window as unknown as { __rastroDom?: { added: number; removed: number; attributes: number } };
+        const { added, removed, attributes } = w.__rastroDom ?? { added: 0, removed: 0, attributes: 0 };
+        return { doc: performance.timeOrigin, added, removed, attributes };
       });
     } catch {
-      return ZERO_DOM_STATE;
+      return undefined;
     }
   }
 
@@ -488,14 +593,16 @@ export class Recorder {
     return { added, changed, removed };
   }
 
-  async storage(page: Page): Promise<{ local: Record<string, string>; session: Record<string, string> }> {
+  /** Undefined when the page has none to read (a sandboxed or blank document). */
+  async storage(page: Page): Promise<StorageState | undefined> {
     try {
-      return await page.evaluate(() => ({
+      return await ask(page, () => ({
+        origin: window.location.origin,
         local: { ...window.localStorage },
         session: { ...window.sessionStorage },
       }));
     } catch {
-      return { local: {}, session: {} };
+      return undefined;
     }
   }
 
@@ -526,10 +633,8 @@ export class Recorder {
     return !NON_BLOCKING_RESOURCE_TYPES.has(resourceType) && !hasInterval && !recurring;
   }
 
-  /** Clears one cdp request id from both pending-tracking maps; returns
-   * whether it was actually pending. */
+  /** Returns whether the request was actually pending. */
   private clearPending(cdpId: string): boolean {
-    this.inFlightTab.delete(cdpId);
     return this.inFlight.delete(cdpId);
   }
 
@@ -558,7 +663,9 @@ export class Recorder {
       }
     }
 
-    const publicId = this.store.nextRequestId();
+    // Recorded already, from the guard's word, while the page was too busy to report it.
+    const known = e.redirectResponse ? null : this.store.getRequestByCdpId(e.requestId);
+    const publicId = known?.id ?? this.store.nextRequestId();
     const initiator: Initiator = {
       type: e.redirectResponse ? 'redirect' : mapInitiatorType(e.initiator.type),
       stackHasInterval: hasInterval,
@@ -588,9 +695,13 @@ export class Recorder {
       timing: { startMs: t },
       origin: 'page',
       isNavigation,
-      actionId: null,
-      bucket: null,
+      actionId: known?.actionId ?? null,
+      bucket: known?.bucket ?? null,
     };
+    const sighting = this.sightings.get(e.requestId);
+    // A busy page reports late what the guard saw on time.
+    rec.t = known?.t ?? sighting?.t ?? t;
+    rec.timing = { startMs: rec.t };
     if (e.request.postData !== undefined) rec.postData = e.request.postData;
     else if (e.request.hasPostData && !e.redirectResponse) {
       const body = this.takeRouteBody(e.request.method, e.request.url);
@@ -612,13 +723,16 @@ export class Recorder {
 
     this.store.upsertRequest(rec);
     this.cdpToPublic.set(e.requestId, publicId);
-    this.emit('request', tabId, publicId, { method: rec.method, url: rec.url });
+    if (!known) this.emit('request', tabId, publicId, { method: rec.method, url: rec.url });
 
     if (this.isPendingCandidate(resourceType, hasInterval, recurring)) {
-      this.inFlight.add(e.requestId);
-      this.inFlightStart.set(e.requestId, t);
-      this.inFlightTab.set(e.requestId, tabId);
+      const path = URL.canParse(rec.url) ? new URL(rec.url).pathname : rec.url;
+      this.inFlight.set(e.requestId, { tabId, start: rec.t, loaderId: e.loaderId, label: `${rec.method} ${path}` });
       this.markActivity();
+    }
+    if (sighting) {
+      this.sightings.delete(e.requestId);
+      this.leaveToWorker(e.requestId, resourceType, sighting.resourceType);
     }
   }
 
@@ -646,7 +760,7 @@ export class Recorder {
     }
   }
 
-  private onResponseReceived(e: CdpResponseReceived, tabId: string): void {
+  private onResponseReceived(e: CdpResponseReceived, tabId: string, client: CDPSession): void {
     const rec = this.store.getRequestByCdpId(e.requestId);
     if (!rec) return;
     rec.status = e.response.status;
@@ -662,15 +776,22 @@ export class Recorder {
     };
     this.pendingResponseExtraHeaders.delete(e.requestId);
     rec.mimeType = e.response.mimeType;
+    if (e.response.protocol) rec.protocol = e.response.protocol;
     rec.timing.responseMs = this.now();
     this.store.upsertRequest(rec);
     this.emit('response', tabId, rec.id, { status: rec.status, url: rec.url });
 
+    if (BODY_RESOURCE_TYPES.has(rec.resourceType)) {
+      const header = (name: string): string | undefined => Object.entries(e.response.headers).find(([k]) => k.toLowerCase() === name)?.[1];
+      const length = Number(header('content-length') ?? NaN);
+      if (length > MAX_BODY_BYTES) this.noteMissingBody(rec);
+      else void this.bodyStreams.start(e.requestId, client, Number.isNaN(length) || header('content-encoding') !== undefined ? undefined : length);
+    }
+
     // Response headers are a good enough "this request is no longer blocking
-    // quiet" signal on their own: `Network.loadingFinished` is what actually
-    // triggers the body fetch below, but this Chromium build sometimes never
-    // emits it for a small chunked response, which would otherwise wedge
-    // `pending()` above 0 until maxWindowMs on every single action.
+    // quiet" signal on their own: Chromium never emits `loadingFinished` for
+    // an uncacheable response whose body the page does not read, which would
+    // otherwise wedge `pending()` above 0 until maxWindowMs.
     if (this.clearPending(e.requestId)) this.markActivity();
   }
 
@@ -735,29 +856,56 @@ export class Recorder {
     const rec = this.store.getRequestByCdpId(e.requestId);
     if (rec) {
       rec.timing.endMs = this.now();
-      rec.bodySize = e.encodedDataLength;
-      if (BODY_RESOURCE_TYPES.has(rec.resourceType) && e.encodedDataLength <= MAX_BODY_BYTES) {
-        try {
-          const { body, base64Encoded } = await client.send('Network.getResponseBody', {
-            requestId: e.requestId,
-          });
-          const buf = Buffer.from(body, base64Encoded ? 'base64' : 'utf8');
-          if (buf.length <= MAX_BODY_BYTES) {
-            const { hash, size } = this.bodies.put(buf);
-            rec.bodyHash = hash;
-            rec.bodySize = size;
-          }
-        } catch {
-          // body unavailable (e.g. no-content responses, or the page navigated away); not fatal.
-        }
-        // `fetchPostData` may have stored the request body while this awaited.
-        rec.postData ??= this.store.getRequestByCdpId(e.requestId)?.postData;
-      }
+      if (rec.bodyHash === undefined) rec.bodySize = e.encodedDataLength;
       this.store.upsertRequest(rec);
+      if (BODY_RESOURCE_TYPES.has(rec.resourceType)) await this.fetchBody(e, client);
     }
+    this.bodyStreams.drop(e.requestId);
     this.pendingRequestExtraHeaders.delete(e.requestId);
     this.pendingResponseExtraHeaders.delete(e.requestId);
     if (this.clearPending(e.requestId)) this.markActivity();
+  }
+
+  private async fetchBody(e: CdpLoadingFinished, client: CDPSession): Promise<void> {
+    if (e.encodedDataLength <= MAX_BODY_BYTES) {
+      try {
+        const { body, base64Encoded } = await client.send('Network.getResponseBody', { requestId: e.requestId });
+        this.keepBody(e.requestId, Buffer.from(body, base64Encoded ? 'base64' : 'utf8'), true);
+        return;
+      } catch {
+        // The page moved on and Chromium dropped it: what was streamed is what there is.
+        const streamed = this.bodyStreams.take(e.requestId);
+        if (streamed) {
+          this.keepBody(e.requestId, streamed, true);
+          return;
+        }
+      }
+    }
+    const rec = this.store.getRequestByCdpId(e.requestId);
+    if (rec && rec.bodyHash === undefined) this.noteMissingBody(rec, e.encodedDataLength > MAX_BODY_BYTES);
+  }
+
+  /** Stores a body and points its request at it. The record is read again
+   * here: while the body was on its way it may have been attributed, or given
+   * its own posted data. */
+  private keepBody(cdpId: string, body: Buffer, complete: boolean): void {
+    const rec = this.store.getRequestByCdpId(cdpId);
+    if (!rec) return;
+    if (body.length > MAX_BODY_BYTES) {
+      this.noteMissingBody(rec);
+      return;
+    }
+    const { hash, size } = this.bodies.put(body);
+    rec.bodyHash = hash;
+    rec.bodySize = size;
+    delete rec.bodyMissing;
+    if (complete) rec.timing.endMs ??= this.now();
+    this.store.upsertRequest(rec);
+  }
+
+  private noteMissingBody(rec: RequestRecord, tooBig = true): void {
+    rec.bodyMissing = tooBig ? 'larger than 2 MB' : 'the browser had already dropped it';
+    this.store.upsertRequest(rec);
   }
 
   private onLoadingFailed(e: CdpLoadingFailed, tabId: string): void {
@@ -768,6 +916,8 @@ export class Recorder {
       this.store.upsertRequest(rec);
       this.emit('request_failed', tabId, rec.id, { url: rec.url, reason: e.errorText });
     }
+    const partial = this.bodyStreams.take(e.requestId);
+    if (partial) this.keepBody(e.requestId, partial, false);
     this.pendingRequestExtraHeaders.delete(e.requestId);
     this.pendingResponseExtraHeaders.delete(e.requestId);
     if (this.clearPending(e.requestId)) this.markActivity();
@@ -826,8 +976,19 @@ export class Recorder {
 
   private onFrameNavigated(e: CdpFrameNavigated, tabId: string): void {
     const isMain = !e.frame.parentId;
-    if (isMain) this.mainFrameIds.set(tabId, e.frame.id);
+    if (isMain) {
+      this.mainFrameIds.set(tabId, e.frame.id);
+      // Whatever the previous document was still waiting for died with it, and
+      // Chromium does not always say so.
+      if (e.frame.loaderId !== undefined) this.dropInFlight((r) => r.tabId === tabId && r.loaderId !== e.frame.loaderId);
+    }
     this.markActivity();
     this.emit('navigation', tabId, null, { url: e.frame.url, frame: isMain ? 'main' : 'child' });
+  }
+
+  /** `history.pushState` and fragment links: a new address, the same document. */
+  private onNavigatedWithinDocument(e: CdpNavigatedWithinDocument, tabId: string): void {
+    this.markActivity();
+    this.emit('navigation', tabId, null, { url: e.url, frame: e.frameId === this.mainFrameIds.get(tabId) ? 'main' : 'child', sameDocument: true });
   }
 }

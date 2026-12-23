@@ -7,7 +7,7 @@ import { basename, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { EngineCore } from '../src/engine/engine.ts';
 import { detectBlocked } from '../src/engine/blocked.ts';
-import { startSurfaceServer, WALLS, type SurfaceServer } from './fixtures/surface-pages.ts';
+import { NAMES, startSurfaceServer, WALLS, type SurfaceServer } from './fixtures/surface-pages.ts';
 
 let home: string;
 let server: SurfaceServer;
@@ -47,7 +47,8 @@ const failure = (run: Promise<unknown>): Promise<string> =>
     (r) => {
       throw new Error(`expected a failure, got ${JSON.stringify(r)}`);
     },
-    (err: Error & { hint?: string }) => `${err.message} | ${err.hint ?? ''}`,
+    // Without the number of the action and what it did, told in effects.test.ts.
+    (err: Error & { hint?: string }) => `${err.message.replace(/^#\d+ ✗ /, '').replace(/ · no effects(?= ·|$)/, '')} | ${err.hint ?? ''}`,
   );
 
 describe('view', () => {
@@ -141,6 +142,21 @@ describe('view', () => {
   });
 });
 
+describe('names that are in the children', () => {
+  test.each(NAMES.map(([html, shown], n) => ({ n, html, shown })))('$html', async ({ n, shown }) => {
+    await at(`/names?n=${String(n)}`);
+    expect(await view()).toContain(shown);
+  });
+});
+
+test('a PDF is not an empty page: read says where the file is', async () => {
+  await at('/doc.pdf');
+  const { text } = await e.read({});
+  expect(text).toMatch(/PDF/);
+  const path = /(\/\S+\.pdf)(?=[\s»]|$)/m.exec(text.replaceAll(server.origin, ''))?.[1];
+  expect(readFileSync(path!, 'utf8').startsWith('%PDF-1.4'), text).toBe(true);
+});
+
 test('read keeps empty cells, images, frames and shadow roots, and says what it cannot read', async () => {
   await at('/report');
   const { text, data } = await e.read({});
@@ -226,7 +242,9 @@ describe('downloads', () => {
     expect(await click('link', 'Full copy')).toContain('downloading «big.bin» (rastro wait --download)');
     const id = e.store.lastAction()!.id;
     const { text } = await e.wait({ download: true });
-    expect(text).toMatch(new RegExp(`from #${String(id)}: download «/.*/big\\.bin» 2\\.9 KB\\n`));
+    const news = e.takeNotice();
+    expect(text).toContain('download finished');
+    expect(news).toMatch(new RegExp(`from #${String(id)}: download «/.*/big\\.bin» 2\\.9 KB\\n`));
     expect((await e.effects({ action: id })).text).toMatch(/dl {3}«\/.*big\.bin»/);
   });
 
@@ -234,7 +252,8 @@ describe('downloads', () => {
     await at('/files');
     await click('link', 'Late copy');
     const id = e.store.lastAction()!.id;
-    expect((await e.wait({ download: true })).text).toMatch(new RegExp(`from #${String(id)}: download «/.*/big[^»]*\\.bin» 2\\.9 KB`));
+    await e.wait({ download: true });
+    expect(e.takeNotice()).toMatch(new RegExp(`from #${String(id)}: download «/.*/big[^»]*\\.bin» 2\\.9 KB`));
   });
 
   test('going to an address that downloads is not an error', async () => {
@@ -258,7 +277,7 @@ test('a sign-in window that closes itself leaves the agent where it came from', 
   await expect.poll(() => e.session!.activeTabId, { timeout: 5000 }).toBe(before);
   // Told by the click, or by the next command when the window took its time.
   const read = (await e.read({})).text;
-  expect(clicked + read).toContain(`tab ${tab} closed, back on ${before}`);
+  expect(clicked + e.takeNotice()).toContain(`tab ${tab} closed, back on ${before}`);
   expect(read).toContain('Signed in');
 }, 60_000);
 
@@ -340,7 +359,7 @@ describe('forms and steps', () => {
     expect((await e.steps({ steps, keepGoing: true })).data).toMatchObject({ ran: 2 });
     const failed = await e.steps({ steps: [{ do: 'act', kind: 'click', ref: 'e9999' }, { do: 'read' }] });
     expect(failed.data).toMatchObject({ ok: false, ran: 0 });
-    expect(failed.text).toContain('step 1 failed: ref e9999 not found (run rastro view)');
+    expect(failed.text).toMatch(/step 1 failed: #\d+ ✗ ref e9999 not found .*\(run rastro view\)/);
   });
 });
 

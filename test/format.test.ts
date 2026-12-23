@@ -232,7 +232,8 @@ describe('buildSummary + formatSummary — normative examples', () => {
       hiddenUnattributed: 2,
       newElements: 0,
     });
-    expect(formatSummary(1, summary)).toBe('#1 · no effects');
+    // Background traffic is explained; the two nobody claimed are not.
+    expect(formatSummary(1, summary)).toBe('#1 · no attributed effects · 2 unattributed (rastro effects 1 --all)');
   });
 });
 

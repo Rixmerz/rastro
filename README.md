@@ -597,7 +597,7 @@ npm i -g @rixmerz/rastro
 claude plugin install /path/to/rastro/plugin
 ```
 
-Or copy `plugin/skills/rastro/` and `plugin/agents/navegador.md` into
+Or copy `plugin/skills/rastro/` and `plugin/agents/browser.md` into
 `~/.claude/skills/` and `~/.claude/agents/`.
 
 ### Use
@@ -609,13 +609,13 @@ Or copy `plugin/skills/rastro/` and `plugin/agents/navegador.md` into
 Delegate a multi-step goal:
 
 ```
-/navegador Log in with user@example.com | password and verify dashboard access
+/browser Log in with user@example.com | password and verify dashboard access
 ```
 
 Map a whole site and ask about it:
 
 ```
-/navegador Map https://shop.test with a flood and list the endpoints that write
+/browser Map https://shop.test with a flood and list the endpoints that write
 ```
 
 MCP tools in Claude Code:

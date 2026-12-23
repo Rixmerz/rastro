@@ -5,7 +5,7 @@
 
 import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import type { SessionPaths } from './paths.ts';
 import { RastroError } from './types.ts';
 
@@ -108,8 +108,15 @@ export function userDataDirOf(browser: KnownBrowser, env: NodeJS.ProcessEnv = pr
   return join(env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), browser.linuxDir);
 }
 
-function executableOf(browser: KnownBrowser): string | undefined {
-  return browser.executables.find((p) => existsSync(p));
+/** The usual places first, then `PATH`: Nix, Homebrew and /usr/local installs live there. */
+function executableOf(browser: KnownBrowser, env: NodeJS.ProcessEnv): string | undefined {
+  const known = browser.executables.find((p) => existsSync(p));
+  if (known !== undefined || process.platform === 'darwin') return known;
+  const dirs = (env.PATH ?? '').split(delimiter).filter((d) => d.startsWith('/'));
+  return browser.executables
+    .filter((p) => p.startsWith('/usr/'))
+    .flatMap((p) => dirs.map((d) => join(d, basename(p))))
+    .find((p) => existsSync(p));
 }
 
 /** Profile directories and display names from a user-data dir's `Local State`. */
@@ -133,7 +140,7 @@ export function discoverProfiles(env: NodeJS.ProcessEnv = process.env): BrowserP
   for (const browser of KNOWN_BROWSERS) {
     const userDataDir = userDataDirOf(browser, env);
     if (userDataDir === undefined || !existsSync(userDataDir)) continue;
-    const executable = executableOf(browser);
+    const executable = executableOf(browser, env);
     for (const p of readProfiles(userDataDir)) {
       out.push({
         ref: `${browser.id}:${p.directory}`,
@@ -178,9 +185,9 @@ export function resolveProfileRef(ref: string, env: NodeJS.ProcessEnv = process.
     const known = profiles.map((p) => (p.name ? `${p.directory} ("${p.name}")` : p.directory)).join(', ') || 'none';
     throw new RastroError(`${browser.label} has no profile "${wanted ?? 'Default'}"`, `its profiles: ${known}`);
   }
-  const executable = executableOf(browser);
+  const executable = executableOf(browser, env);
   if (executable === undefined) {
-    throw new RastroError(`${browser.label}'s profile exists but its browser is not installed`, `looked for ${browser.executables.join(', ')}`);
+    throw new RastroError(`${browser.label}'s profile exists but its browser is not installed`, `looked for ${browser.executables.join(', ')} and in PATH`);
   }
   return {
     browser: browser.id,

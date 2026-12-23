@@ -30,5 +30,5 @@
 ## 5. CLI, docs and gates
 
 - [x] 5.1 `rastro routine list|show|run`, usage strings, `mcp` flags.
-- [x] 5.2 README, README.es, CHANGELOG, plugin skill reference.
+- [x] 5.2 README, CHANGELOG, plugin skill reference.
 - [x] 5.3 `pnpm typecheck`, `pnpm lint`, `pnpm test` green, checked by exit code and not through a pipe.
