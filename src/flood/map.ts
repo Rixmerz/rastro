@@ -26,10 +26,14 @@ export interface MapState {
   title: string;
   /** The exact page this state was first seen as (what a worker checks). */
   hash: string;
+  heading?: string;
   /** Its structure alone; with the learned URL template, the state's identity. */
   structure: string;
   /** How a worker gets here: a URL, then element keys clicked from it. */
   path: { start: string; keys: string[] };
+  /** Another way in, for when the URL alone does not work (an app whose
+   * server only knows its front page). */
+  altPath?: { start: string; keys: string[] };
   parent?: string;
   /** Name of the element that first led here. */
   via?: string;
@@ -91,7 +95,9 @@ export interface FloodMap {
   endpoints: MapEndpoint[];
   hosts: { host: string; status: string; reason?: string; rate: number }[];
   external: { state: string; name: string; url: string }[];
-  unexplored: { state: string; key?: string; depth: number }[];
+  unexplored: { state: string; key?: string; depth: number; why?: string }[];
+  /** Sibling links taken for one screen after looking at some of them. */
+  folded?: { template: string; links: number; visited: number }[];
 }
 
 /** Resource types that are page furniture, not an application's calls. */
@@ -99,6 +105,15 @@ const STATIC_TYPES = new Set(['image', 'stylesheet', 'font', 'media', 'script', 
 
 export function isEndpoint(req: StepRequest): boolean {
   return !STATIC_TYPES.has(req.resourceType.toLowerCase());
+}
+
+/** Form bodies are not always UTF-8 (`a%F1o` on a latin-1 page). */
+function decodeName(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
 }
 
 function bodyFields(body: string | undefined): string[] {
@@ -113,7 +128,7 @@ function bodyFields(body: string | undefined): string[] {
     }
   }
   if (/^[\w.%[\]-]+=/.test(trimmed)) {
-    return [...new Set(trimmed.split('&').map((pair) => decodeURIComponent(pair.split('=')[0] ?? '').trim()).filter(Boolean))];
+    return [...new Set(trimmed.split('&').map((pair) => decodeName(pair.split('=')[0] ?? '').trim()).filter(Boolean))];
   }
   const multipart = [...trimmed.matchAll(/name="([^"]+)"/g)].map((m) => m[1]!);
   return [...new Set(multipart)];
@@ -141,7 +156,7 @@ export function addEndpoint(
   let ep = map.endpoints.find((e) => e.method === method && e.host === host && e.path === path);
   if (!ep) {
     ep = {
-      id: `E${String(map.endpoints.length + 1)}`,
+      id: `E${String(Math.max(0, ...map.endpoints.map((e) => Number(e.id.slice(1)))) + 1)}`,
       method,
       host,
       path,
@@ -332,9 +347,11 @@ export function formatMapMd(map: FloodMap, budgetTokens = 4000): string {
   const skipped = map.states.flatMap((s) =>
     s.elements.filter((e) => ['skipped:denylist', 'skipped:skip', 'skipped:robots'].includes(e.outcome)).map((e) => `${s.id} ${quote(e.name, 40)} ${e.outcome}`),
   );
+  const omitted = omissions(map);
   const external = map.external.map((x) => `${x.state} ${quote(x.name, 40)} → ${sanitize(x.url, 120)}`);
   return [
     ...head,
+    ...(omitted.length > 0 ? ['## Not in this map', ...omitted, ''] : []),
     ...section('Writes', writes, budget, 'map.json'),
     ...section('Reads', reads, budget, 'map.json'),
     ...section('States', states, budget, 'map.json'),
@@ -342,6 +359,30 @@ export function formatMapMd(map: FloodMap, budgetTokens = 4000): string {
     ...section('Not activated (denylist, --skip, robots.txt)', skipped, budget, 'map.json'),
     ...section('External links', external, budget, 'map.json'),
   ].join('\n');
+}
+
+/** What the flood saw and did not look into, counted by reason: the part a
+ * reader needs before trusting the rest. Outside the budget, on purpose. */
+export function omissions(map: FloodMap): string[] {
+  const lines: string[] = [];
+  const by = (pred: (outcome: string) => boolean): { n: number; names: string } => {
+    const hits = map.states.flatMap((s) => s.elements.filter((e) => pred(e.outcome)).map((e) => `${s.id} ${quote(e.name, 30)}`));
+    return { n: hits.length, names: `${hits.slice(0, 5).join(', ')}${hits.length > 5 ? ', …' : ''}` };
+  };
+  const add = (label: string, pred: (outcome: string) => boolean): void => {
+    const { n, names } = by(pred);
+    if (n > 0) lines.push(`${label}: ${String(n)} (${names})`);
+  };
+  for (const h of map.hosts.filter((x) => x.status !== 'ok')) lines.push(`host ${h.host} ${h.status}${h.reason ? `: ${sanitize(h.reason, 80)}` : ''}`);
+  for (const f of map.folded ?? []) lines.push(`${sanitize(f.template, 100)}: ${String(f.links)} pages, ${String(f.visited)} visited, all the same screen`);
+  add('left in the queue (flood resume)', (o) => o === 'pending' || o === 'queued');
+  add('could not be reached (flood resume)', (o) => o === 'unreachable');
+  add('failed (flood resume)', (o) => o === 'error');
+  add('same control repeated', (o) => o === 'skipped:repeat');
+  add('dangerous, not pressed', (o) => o === 'skipped:denylist');
+  add('robots.txt', (o) => o === 'skipped:robots');
+  add('asked for confirmation, dismissed', (o) => o === 'dismissed');
+  return lines;
 }
 
 export function findEndpoint(map: FloodMap, id: string): MapEndpoint | undefined {

@@ -7,12 +7,14 @@ export interface FloodItem {
   /** Element key within that state; absent for the seed visit. */
   key?: string;
   depth: number;
+  /** A page to visit as such (one a click opened in another tab). */
+  visit?: string;
   /** Times this item was requeued after its worker died. */
   retries: number;
 }
 
-export function itemId(item: Pick<FloodItem, 'state' | 'key'>): string {
-  return `${item.state}::${item.key ?? ''}`;
+export function itemId(item: Pick<FloodItem, 'state' | 'key' | 'visit'>): string {
+  return `${item.state}::${item.key ?? ''}::${item.visit ?? ''}`;
 }
 
 export class Frontier {
@@ -26,6 +28,11 @@ export class Frontier {
     this.seen.add(id);
     this.enqueue(item);
     return true;
+  }
+
+  /** Queues again an item that was finished once (its way there changed). */
+  retry(item: FloodItem): void {
+    this.enqueue(item);
   }
 
   /** Puts back an item that was taken but not finished. */

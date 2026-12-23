@@ -76,9 +76,27 @@ function comboboxSelected(node: AriaNode): string | undefined {
   return option?.name;
 }
 
-function walk(node: AriaNode, region: string, out: ViewItem[]): void {
-  if (node.ref && INTERACTIVE_ROLES.has(node.role)) {
-    const item: ViewItem = { ref: node.ref, role: node.role, name: node.name ?? '', region };
+/** The `ai` snapshot leaves `name` out when the children already say it
+ * (`<a><img alt="Salir"></a>`, `<button><h3>Eliminar</h3></button>`): read it
+ * from them, or a named control looks nameless. */
+export function nameOf(node: AriaNode): string {
+  if (node.name !== undefined && node.name !== '') return node.name;
+  const parts: string[] = [];
+  const visit = (n: AriaNode): void => {
+    if (n !== node && n.name !== undefined && n.name !== '') parts.push(n.name);
+    else if (typeof n.text === 'string') parts.push(n.text);
+    if (n !== node && n.name !== undefined && n.name !== '') return;
+    for (const c of n.children ?? []) visit(c);
+  };
+  visit(node);
+  return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+function walk(node: AriaNode, region: string, out: ViewItem[], clickables = false): void {
+  // A pointer cursor on an element with no role is how most home-made controls look.
+  const homemade = clickables && node.ref && !INTERACTIVE_ROLES.has(node.role) && node.cursor === 'pointer' && !hasControl(node);
+  if (node.ref && (INTERACTIVE_ROLES.has(node.role) || homemade)) {
+    const item: ViewItem = { ref: node.ref, role: homemade ? 'clickable' : node.role, name: nameOf(node), region };
     if (node.url !== undefined) item.url = node.url;
     if (node.checked !== undefined) item.checked = node.checked;
     if (node.disabled !== undefined) item.disabled = node.disabled;
@@ -91,16 +109,20 @@ function walk(node: AriaNode, region: string, out: ViewItem[]): void {
   }
   const childRegion = LANDMARK_REGION[node.role] ?? region;
   for (const child of node.children ?? []) {
-    walk(child, childRegion, out);
+    walk(child, childRegion, out, clickables && !homemade);
   }
+}
+
+function hasControl(node: AriaNode): boolean {
+  return (node.children ?? []).some((c) => (c.ref !== undefined && INTERACTIVE_ROLES.has(c.role)) || hasControl(c));
 }
 
 /** Flattens the tree into every interactive element, each tagged with its
  * landmark region, in document order. */
-export function interactiveItems(tree: AriaNode[]): ViewItem[] {
+export function interactiveItems(tree: AriaNode[], opts: { clickables?: boolean } = {}): ViewItem[] {
   const out: ViewItem[] = [];
   for (const node of tree) {
-    walk(node, 'page', out);
+    walk(node, 'page', out, opts.clickables === true);
   }
   return out;
 }

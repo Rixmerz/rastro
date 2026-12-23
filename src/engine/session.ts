@@ -187,6 +187,8 @@ export class Session {
   uploadDirs: string[];
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
+  /** Set by a flood: why a GET must not be sent, or undefined. */
+  denyGet?: (url: string) => string | undefined;
 
   private readonly tabs = new Map<string, TabRecord>();
   private readonly crashedTabs = new Set<string>();
@@ -626,7 +628,21 @@ export class Session {
       this.safeHook(() => this.hooks.onRequestSeen?.(resolvedTabId, method, request.url(), request.resourceType()));
 
       if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-        await route.continue();
+        // A flood presses things nobody chose: a GET whose URL says it logs
+        // out, deletes or buys is held like a write would be.
+        const why = /^(?:script|stylesheet|image|font|media)$/.test(request.resourceType()) ? undefined : this.denyGet?.(request.url());
+        if (why === undefined) {
+          await route.continue();
+          return;
+        }
+        let getHost = '';
+        try {
+          getHost = new URL(request.url()).hostname;
+        } catch {
+          // keep it empty
+        }
+        this.safeHook(() => this.hooks.onBlockedWrite(resolvedTabId, method, request.url(), getHost, undefined, undefined));
+        await route.abort('blockedbyclient');
         return;
       }
 

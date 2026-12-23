@@ -91,6 +91,7 @@ async function runForeground(opts: FloodOptions, json: boolean, resume?: { from?
     if (!json) console.error(line);
   };
   const map = await runFloodHere(opts, call, log, resume);
+  if (map.status === 'failed') process.exitCode = 1;
   const paths = mapPaths(opts.dir);
   if (json) {
     printJson({ name: opts.name, status: map.status, stopReason: map.stopReason ?? null, map: paths.json, md: paths.md, summary: summaryLine(map) });
