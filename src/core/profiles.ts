@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, 
 import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import type { SessionPaths } from './paths.ts';
+import { commandLineOf, pidAlive } from './process.ts';
 import { RastroError } from './types.ts';
 
 /** A Chromium-family browser whose profiles Rastro knows how to find. */
@@ -229,23 +230,10 @@ export type LockState =
   | { state: 'held'; pid: number; byRastro: boolean }
   | { state: 'other-host'; host: string };
 
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
 /** Rastro (through Playwright) always talks to its browser over a pipe; a
- * browser the user opened by hand never has that switch. Linux only. */
+ * browser the user opened by hand never has that switch. */
 function launchedByRastro(pid: number): boolean {
-  try {
-    return readFileSync(`/proc/${String(pid)}/cmdline`, 'utf8').includes('--remote-debugging-pipe');
-  } catch {
-    return false;
-  }
+  return commandLineOf(pid)?.includes('--remote-debugging-pipe') ?? false;
 }
 
 /**
@@ -266,7 +254,7 @@ export function inspectLock(userDataDir: string, host: string = hostname()): Loc
   const pid = Number(target.slice(dash + 1));
   if (!Number.isInteger(pid) || pid <= 0) return { state: 'free' };
   if (lockHost !== host) return { state: 'other-host', host: lockHost };
-  if (!processAlive(pid)) return { state: 'free' };
+  if (!pidAlive(pid)) return { state: 'free' };
   return { state: 'held', pid, byRastro: launchedByRastro(pid) };
 }
 

@@ -5,10 +5,11 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { existsSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResponse, RpcResult } from '../core/types.ts';
-import { assertSocketPathFits, ensurePrivateDir, runtimeDir, sessionPaths } from '../core/paths.ts';
+import { assertSocketPathFits, ensurePrivateDir, rastroHome, removeSocket, runtimeDir, sessionPaths } from '../core/paths.ts';
 
 export interface CallOptions {
   /** Set to false to fail instead of spawning a daemon (used by `close`, `status`). */
@@ -36,7 +37,7 @@ function roundTrip(socketPath: string, method: RpcMethod, params: Record<string,
     let buffer = '';
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new RastroError(`timed out waiting for ${method} after ${timeoutMs}ms; the session is still working on it`, 'do not retry yet: rastro history shows what it did'));
+      reject(new RastroError(`timed out waiting for ${method} after ${timeoutMs}ms; the session is still working on it`, 'do not retry yet: rastro history shows what it did', 'timeout'));
     }, timeoutMs);
 
     socket.on('connect', () => {
@@ -60,7 +61,7 @@ function roundTrip(socketPath: string, method: RpcMethod, params: Record<string,
       if (response.ok) {
         resolve(response.result);
       } else {
-        reject(new RastroError(response.error.message, response.error.hint));
+        reject(new RastroError(response.error.message, response.error.hint, response.error.kind));
       }
     });
     socket.on('error', (err) => {
@@ -73,7 +74,7 @@ function roundTrip(socketPath: string, method: RpcMethod, params: Record<string,
 function waitForReady(child: ChildProcess, logPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new RastroError('daemon did not become ready in time', `see ${logPath}`));
+      reject(new RastroError('daemon did not become ready in time', `see ${logPath}, or run rastro doctor`));
     }, 20_000);
     let buffer = '';
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -89,7 +90,7 @@ function waitForReady(child: ChildProcess, logPath: string): Promise<void> {
     });
     child.on('exit', (code) => {
       clearTimeout(timer);
-      reject(new RastroError(`daemon exited before becoming ready (code ${String(code)})`, `see ${logPath}`));
+      reject(new RastroError(`daemon exited before becoming ready (code ${String(code)})`, `see ${logPath}, or run rastro doctor`));
     });
   });
 }
@@ -101,6 +102,7 @@ async function spawnDaemon(session: string): Promise<void> {
   const child = spawn(process.execPath, [daemonMainPath(), session], {
     stdio: ['ignore', 'pipe', logFd],
     detached: true,
+    windowsHide: true,
     env: process.env,
   });
   try {
@@ -142,7 +144,7 @@ async function startOnce(session: string, socketPath: string): Promise<void> {
     }
     try {
       if (await answers(socketPath)) return;
-      if (existsSync(socketPath)) rmSync(socketPath, { force: true });
+      removeSocket(socketPath);
       await spawnDaemon(session);
       return;
     } finally {
@@ -175,6 +177,17 @@ export async function call(
   }
 }
 
+/** Pipes leave nothing in the runtime directory: there, the pid files say. */
+function sessionsWithSocket(): string[] {
+  if (process.platform === 'win32') {
+    const dir = join(rastroHome(), 'sessions');
+    return existsSync(dir) ? readdirSync(dir).filter((name) => existsSync(join(dir, name, 'daemon.pid'))) : [];
+  }
+  const dir = runtimeDir();
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((f) => f.endsWith('.sock')).map((f) => f.slice(0, -'.sock'.length));
+}
+
 export type SessionState = 'running' | 'busy' | 'stopped';
 
 /**
@@ -189,19 +202,16 @@ export type SessionState = 'running' | 'busy' | 'stopped';
  * or absent socket means nobody is listening, and only then is it cleaned up.
  */
 export async function listSessions(): Promise<{ session: string; state: SessionState }[]> {
-  const dir = runtimeDir();
-  if (!existsSync(dir)) return [];
-  const sockets = readdirSync(dir).filter((f) => f.endsWith('.sock'));
   const results: { session: string; state: SessionState }[] = [];
-  for (const file of sockets) {
-    const session = file.slice(0, -'.sock'.length);
+  for (const session of sessionsWithSocket()) {
     try {
       await call(session, 'status', {}, { spawn: false, timeoutMs: 2_000 });
       results.push({ session, state: 'running' });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ECONNREFUSED') {
-        rmSync(sessionPaths(session).socket, { force: true });
+        removeSocket(sessionPaths(session).socket);
+        if (process.platform === 'win32') rmSync(sessionPaths(session).pid, { force: true });
         results.push({ session, state: 'stopped' });
       } else {
         results.push({ session, state: 'busy' });
