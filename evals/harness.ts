@@ -4,10 +4,10 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import type { Transport } from '@modelcontextprotocol/client';
 
 export type TransportKind = 'stdio' | 'http';
 
@@ -36,7 +36,7 @@ export interface Outcome {
 export class Recorder {
   readonly steps: Step[] = [];
   readonly outcomes: Outcome[] = [];
-  connection: Partial<Record<TransportKind, { tools: number; toolsTokens: number; instructionsTokens: number }>> = {};
+  connection: Partial<Record<TransportKind, { tools: number; toolsTokens: number; readTokens: number; instructionsTokens: number }>> = {};
 
   outcome(transport: TransportKind, scenario: string, passed: boolean): void {
     const mine = this.steps.filter((s) => s.transport === transport && s.scenario === scenario);
@@ -48,9 +48,9 @@ export class Recorder {
     for (const o of this.outcomes) {
       lines.push(`| ${o.transport} | ${o.scenario} | ${o.passed ? 'pass' : 'FAIL'} | ${o.steps} | ${o.tokens} |`);
     }
-    lines.push('', '| transport | tools | tools/list tokens | instructions tokens |', '| --- | ---: | ---: | ---: |');
+    lines.push('', '| transport | tools | tools/list tokens | of them, read by the model | instructions tokens |', '| --- | ---: | ---: | ---: | ---: |');
     for (const [kind, c] of Object.entries(this.connection)) {
-      lines.push(`| ${kind} | ${c.tools} | ${c.toolsTokens} | ${c.instructionsTokens} |`);
+      lines.push(`| ${kind} | ${c.tools} | ${c.toolsTokens} | ${c.readTokens} | ${c.instructionsTokens} |`);
     }
     const views = this.steps.filter((s) => s.tool === 'rastro_view').map((s) => s.tokens);
     const acts = this.steps.filter((s) => s.tool === 'rastro_act').map((s) => s.tokens);
