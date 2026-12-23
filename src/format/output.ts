@@ -2,8 +2,9 @@
 // cookies, storage, tabs, element detail) for CLI output. Pure functions:
 // callers resolve the data, these only format it.
 
-import type { ActionRecord, CookieRecord, RequestRecord, TraceEvent } from '../core/types.ts';
+import type { ActionRecord, CookieRecord, EffectSummary, RequestRecord, TraceEvent } from '../core/types.ts';
 import { plural, quote, sanitize } from './text.ts';
+import { formatSent, formatSummary, stateText } from './summary.ts';
 import {
   MASK,
   isSensitiveFieldName,
@@ -87,6 +88,8 @@ function historyLine(action: ActionRecord, secrets: SecretRegistry): string {
 
   if (action.error) {
     parts.push(`✗ ${action.error}`);
+    const sent = action.summary ? formatSent(action.summary, action.urlBefore) : '';
+    if (sent) parts.push(sent);
     return parts.join(' · ');
   }
 
@@ -244,6 +247,29 @@ function domLine(events: TraceEvent[]): string | undefined {
   return tagLine('dom', `${parts.join(' ')} nodes${attrsPart}`);
 }
 
+/** What left without a request of the page to show for it. */
+function outsideLines(summary: EffectSummary | undefined): string[] {
+  const lines = [...new Set(summary?.otherWrites ?? [])].map((host) => tagLine('wr', `write sent from another frame or worker (${host})`));
+  for (const host of new Set(summary?.wsOpened ?? [])) lines.push(tagLine('ws', `opened ${host}`));
+  if (summary?.wsSent?.length) lines.push(tagLine('ws', `${plural(summary.wsSent.length, 'message')} sent (${[...new Set(summary.wsSent)].join(', ')})`));
+  for (const tabId of summary?.tabsClosed ?? []) lines.push(tagLine('tab', `${tabId} closed`));
+  if (summary?.crashed) lines.push(tagLine('page', 'crashed'));
+  return lines;
+}
+
+/** What the page shows differently, in full: the summary line cuts it. */
+function pageLines(summary: EffectSummary | undefined): string[] {
+  if (!summary) return [];
+  const lines: string[] = [];
+  for (const text of summary.says ?? []) lines.push(tagLine('says', quote(text, 200)));
+  for (const text of summary.gone ?? []) lines.push(tagLine('gone', quote(text, 200)));
+  for (const s of summary.states ?? []) lines.push(tagLine('ctl', stateText(s)));
+  for (const e of summary.appeared ?? []) lines.push(tagLine('new', `[${e.ref}] ${e.role} ${quote(e.name)}`));
+  return lines.length > MAX_PAGE_LINES ? [...lines.slice(0, MAX_PAGE_LINES), `… ${String(lines.length - MAX_PAGE_LINES)} more (rastro snapshot)`] : lines;
+}
+
+const MAX_PAGE_LINES = 20;
+
 export function formatEffects(
   input: {
     action: ActionRecord;
@@ -252,6 +278,8 @@ export function formatEffects(
     hiddenBackground: number;
     hiddenUnattributed: number;
     all: boolean;
+    /** The details were dropped to keep the trace under its size cap. */
+    pruned?: boolean;
   },
   secrets: SecretRegistry,
 ): string {
@@ -261,6 +289,11 @@ export function formatEffects(
 
   if (action.summary?.navigatedTo) {
     lines.push(tagLine('nav', `→ ${shortUrl(action.summary.navigatedTo, base)}`));
+  }
+
+  if (input.pruned) {
+    const what = action.summary ? formatSummary(action.id, action.summary, { base, ...(action.error === undefined ? {} : { error: action.error }) }) : '';
+    return secrets.mask(`${what}\ndetails dropped to keep the trace small (RASTRO_TRACE_MAX_MB)`.trim());
   }
 
   const attributed = requests.filter((r) => r.bucket === 'attributed');
@@ -278,6 +311,8 @@ export function formatEffects(
   lines.push(...tabLines(events, base));
   lines.push(...downloadLines(events));
   lines.push(...blockedLines(events));
+  lines.push(...outsideLines(action.summary));
+  lines.push(...pageLines(action.summary));
   const dom = domLine(events);
   if (dom) lines.push(dom);
 
@@ -288,6 +323,8 @@ export function formatEffects(
     lines.push(`${hiddenBackground} background hidden (--all) · ${hiddenUnattributed} unattributed`);
   }
 
+  if (action.error !== undefined) lines.unshift(tagLine('err', action.error));
+  if (action.summary?.unread) lines.push(tagLine('page', `could not be read after the action: ${action.summary.unread}`));
   const text = lines.length > 0 ? lines.join('\n') : 'no effects';
   return secrets.mask(text);
 }
@@ -346,8 +383,8 @@ function traceEventBody(
       return { source: 'net', details: `ws → ${shortUrl(d.url, base)} ${quote(secrets.mask(d.payload))}` };
     }
     case 'navigation': {
-      const d = event.data as { url: string; frame: string };
-      return { source: 'page', details: `→ ${shortUrl(d.url, base)} (${d.frame})` };
+      const d = event.data as { url: string; frame: string; sameDocument?: boolean };
+      return { source: 'page', details: `→ ${shortUrl(d.url, base)} (${d.frame}${d.sameDocument ? ', same document' : ''})` };
     }
     case 'console': {
       const d = event.data as { level: string; text: string; url?: string; line?: number };

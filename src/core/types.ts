@@ -58,6 +58,8 @@ export interface Initiator {
   parentRequestId?: string;
 }
 
+/** `worker`: seen leaving the browser from a target the recorder is not
+ * attached to (a worker, a service worker), so its answer is unknown. */
 export type RequestOrigin = 'page' | 'worker' | 'other';
 
 export interface RequestTiming {
@@ -86,7 +88,11 @@ export interface RequestRecord {
   postData?: string;
   bodyHash?: string;
   bodySize?: number;
+  /** Why there is no stored body, when there should be one. */
+  bodyMissing?: string;
   mimeType?: string;
+  /** What the browser negotiated, as CDP spells it: `http/1.1`, `h2`, `h3`. */
+  protocol?: string;
   timing: RequestTiming;
   origin: RequestOrigin;
   /** Public id of the request this one was redirected from. */
@@ -139,6 +145,16 @@ export interface CookieDiff {
   removed: number;
 }
 
+/** A write an action sent, with what is known of its answer. */
+export interface SentWrite {
+  /** Id of its request in the trace. */
+  id: string;
+  method: string;
+  url: string;
+  status?: number;
+  failed?: boolean;
+}
+
 export interface EffectSummary {
   navigatedTo?: string;
   requests: number;
@@ -155,6 +171,28 @@ export interface EffectSummary {
   /** Hosts of writes the guard let out from somewhere the recorder does not
    * watch: another site's iframe, a worker, a page that was leaving. */
   otherWrites?: string[];
+  /** Writes the recorder watched leave; `otherWrites` has the rest. */
+  writes?: SentWrite[];
+  /** `+name`, `~name`, `-name` of local and session storage keys. */
+  storage?: string[];
+  tabsClosed?: string[];
+  /** Hosts the page opened a WebSocket to. */
+  wsOpened?: string[];
+  /** Only the fragment of the URL changed; this is the new one. */
+  hash?: string;
+  /** Text that appeared and text that went away, most important first. */
+  says?: string[];
+  gone?: string[];
+  /** The interactive elements that appeared, when few enough to name. */
+  appeared?: { ref: string; role: string; name: string }[];
+  removedElements?: number;
+  states?: { ref: string; role: string; name: string; state: string; text?: string }[];
+  /** The DOM changed. Said only when nothing above explains it. */
+  dom?: { added: number; removed: number; attributes: number };
+  /** The page's process died. */
+  crashed?: boolean;
+  /** Why the page could not be compared after the action. */
+  unread?: string;
   blocked?: string;
   /** Set when the quiet window hit maxWindowMs before the page settled. */
   windowCutMs?: number;
@@ -238,15 +276,25 @@ export interface RpcResult {
   files?: string[];
 }
 
+/** What the daemon tells the engine about the call it is about to make. */
+export interface CallContext {
+  /** Aborted when the client that asked goes away. */
+  signal: AbortSignal;
+  /** Per-call limit for actions and navigations (`--timeout-ms`). */
+  timeoutMs?: number;
+}
+
 export interface RpcRequest {
   id: number;
   method: string;
   params: Record<string, unknown>;
+  timeoutMs?: number;
 }
 
+/** `version` is the daemon's own; one that predates the field leaves it out. */
 export type RpcResponse =
-  | { id: number; ok: true; result: RpcResult }
-  | { id: number; ok: false; error: { message: string; hint?: string } };
+  | { id: number; ok: true; result: RpcResult; version?: string }
+  | { id: number; ok: false; error: { message: string; hint?: string }; version?: string };
 
 export class RastroError extends Error {
   readonly hint: string | undefined;

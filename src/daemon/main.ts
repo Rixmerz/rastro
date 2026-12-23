@@ -29,6 +29,11 @@ async function main(): Promise<void> {
   }
   assertSessionName(session);
 
+  // Whoever started this may have given up waiting (a loaded machine): the
+  // session is still good for the next command, so a closed pipe is no reason
+  // to die.
+  process.stdout.on('error', () => undefined);
+
   const { createEngine } = await loadEngineModule();
   const engine = await createEngine(session);
   await runDaemon(session, engine, {
