@@ -21,7 +21,8 @@ import { ensureSessionDirs, sessionPaths, type SessionPaths } from '../core/path
 import { describeAllowWrite, describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
 import { TraceStore } from '../store/db.ts';
 import { BodyStore } from '../store/bodies.ts';
-import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskHeaders } from '../security/redact.ts';
+import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
+import { quote, sanitize } from '../format/text.ts';
 import { buildView, findRef, formatView, newInteractiveCount } from '../perception/view.ts';
 import { captureBundle } from '../perception/locators.ts';
 import { attributeEvent, attributeRequests, type ActionWindow } from '../attribution/attribute.ts';
@@ -208,6 +209,8 @@ export interface RunActionCtx {
   targetName?: string;
   value?: string;
   secret: boolean;
+  /** What the step itself learned, printed after the summary. */
+  note?: string;
 }
 
 /** Input to `runAction`, the pipeline every action (agent `act`, a flow step,
@@ -223,6 +226,17 @@ export interface RunActionInput {
   secret?: boolean;
   targetName?: string;
   perform: (page: Page, ctx: RunActionCtx) => Promise<void>;
+}
+
+/** Playwright's message plus the one line of its call log that explains it.
+ * The log repeats the typed value (`fill("…")`) and quotes page markup, so
+ * it is never passed on whole; what it says about the page goes in «». */
+function playwrightError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  // eslint-disable-next-line no-control-regex
+  const [head = '', log = ''] = message.replace(/\u001b\[[0-9;]*m/g, '').split(/\n*Call log:\n/);
+  const why = log.split('\n').map((l) => l.replace(/^[\s-]+/, '')).filter((l) => /intercepts pointer events|not visible|not enabled|not editable|not stable|outside of the viewport|detached/.test(l)).at(-1);
+  return why ? `${head.trim()} · ${quote(why, 160)}` : head.trim();
 }
 
 /** The engine's actual logic; `createEngine` wraps it into the RPC-shaped
@@ -383,7 +397,6 @@ export class EngineCore implements Engine {
     if (this.closed) return;
     this.closed = true;
     if (this.session) await this.session.close().catch(() => {});
-    this.recorder.dispose();
     this.store.close();
   }
 
@@ -493,7 +506,10 @@ export class EngineCore implements Engine {
             }
             this.store.addEvent({ t: this.now(), type: 'blocked_write', actionId: null, bucket: null, tabId, requestId: null, data });
           },
-          onAllowedWrite: (tabId, method, url) => this.recorder.noteAllowedWrite(tabId, method, url),
+          onWriteSent: (tabId, method, url, resourceType) => {
+            this.recorder.markActivity();
+            this.store.addEvent({ t: this.now(), type: 'write_sent', actionId: null, bucket: null, tabId, requestId: null, data: { method, url, resourceType } });
+          },
           onWriteBody: (method, url, body) => {
             this.recorder.noteWriteBody(method, url, body);
           },
@@ -752,7 +768,7 @@ export class EngineCore implements Engine {
         error = err.message;
         hint = err.hint;
       } else {
-        error = err instanceof Error ? err.message : String(err);
+        error = playwrightError(err);
       }
     }
 
@@ -899,7 +915,7 @@ export class EngineCore implements Engine {
     if (ctx.target !== undefined) patch.target = ctx.target;
     if (ctx.targetName !== undefined) patch.targetName = ctx.targetName;
     if (finalValue !== undefined) patch.value = finalSecret ? MASK : finalValue;
-    if (error !== undefined) patch.error = error;
+    if (error !== undefined) patch.error = this.secrets.mask(error);
     this.store.updateAction(id, patch);
     this.emitLifecycle('action_end', id, tabId, input.kind, input.source);
 
@@ -918,19 +934,20 @@ export class EngineCore implements Engine {
     // R6: `waitForQuiet` already tells us when it hit the ceiling instead of
     // settling; say so instead of silently reporting a summary as if the
     // window had closed naturally.
+    const learned: string[] = [];
     const said = urlAfter === urlBefore ? newText(beforeTree, afterTree) : '';
-    let text = withWindowCutNote(formatSummary(id, summary, { base: urlBefore }), timedOut, this.config.maxWindowMs);
-    if (said) text = text.endsWith('no effects') ? text.replace('no effects', said) : `${text} · ${said}`;
+    if (said) learned.push(said);
     if ((input.kind === 'fill' || input.kind === 'type') && input.ref !== undefined && !finalSecret) {
-      const field = findRef(afterTree, input.ref) as (AriaNode & { text?: string }) | null;
-      const now = field?.text ?? '';
-      const typed = String(finalValue ?? '');
+      const field = findRef(afterTree, input.ref);
       if (field) {
-        const echo = input.kind === 'fill' && now !== typed ? `field now holds «${now}», not «${typed}»` : `= «${now}»`;
-        text = text.endsWith('no effects') ? text.replace('no effects', echo) : `${text} · ${echo}`;
+        const now = field.text ?? '';
+        const typed = String(finalValue ?? '');
+        learned.push(input.kind === 'fill' && now !== typed ? `field now holds «${now}», not «${typed}»` : `= «${now}»`);
       }
     }
-    text = String(this.maskData({ text }).text);
+    if (ctx.note !== undefined) learned.push(ctx.note);
+    const line = withWindowCutNote(formatSummary(id, summary, { base: urlBefore }), timedOut, this.config.maxWindowMs);
+    const text = this.secrets.mask(learned.length === 0 ? line : `${line.replace(' · no effects', '')} · ${learned.join(' · ')}`);
     return { text: `${lateNote}${recoveredPrefix}${text}`, data: this.maskData({ action: id, summary }) };
   }
 
@@ -1143,12 +1160,14 @@ export class EngineCore implements Engine {
         const buf = this.bodies.read(rec.bodyHash);
         if (buf) {
           const filePath = join(this.paths.out, `${rec.id}-body`);
-          writeFileSync(filePath, buf);
+          writeFileSync(filePath, reveal ? buf : this.maskBodyBytes(buf, rec.mimeType), { mode: 0o600 });
           files.push(filePath);
         }
       } else {
-        const buf = this.bodies.read(rec.bodyHash, 1024);
-        if (buf) body = { text: buf.toString('utf8'), truncated: (rec.bodySize ?? 0) > 1024 };
+        // Masked whole, then cut: half a JSON document cannot be masked by field.
+        const buf = this.bodies.read(rec.bodyHash);
+        const whole = buf === null ? null : (reveal ? buf : this.maskBodyBytes(buf, rec.mimeType));
+        if (whole) body = { text: whole.subarray(0, 1024).toString('utf8'), truncated: whole.length > 1024 };
       }
     }
 
@@ -1157,6 +1176,13 @@ export class EngineCore implements Engine {
     // headers and nothing else. Carry whatever the text form carries.
     const data = { ...this.maskData(rec, reveal), ...(body ? { body: body.text, bodyTruncated: body.truncated } : {}) };
     return { text, data, ...(files.length ? { files } : {}) };
+  }
+
+  /** A stored body with its credential fields masked; binary content as is. */
+  private maskBodyBytes(buf: Buffer, mimeType: string | undefined): Buffer {
+    const text = buf.toString('utf8');
+    if (text.includes('\u0000')) return buf;
+    return Buffer.from(this.secrets.mask(maskBody(text, mimeType, false)));
   }
 
   async snapshot(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1304,7 +1330,11 @@ export class EngineCore implements Engine {
           headers: rec.requestHeaders,
         };
         if (rec.postData !== undefined) options.data = rec.postData;
-        await session.context.request.fetch(rec.url, options);
+        // Never followed: a 307 would hand the same body to a host nobody
+        // checked. What it answered is what the caller needs to know.
+        const res = await session.context.request.fetch(rec.url, { ...options, maxRedirects: 0 });
+        const location = res.headers()['location'];
+        ctx.note = `replayed ${rec.method} → ${String(res.status())}${location ? ` · redirect to ${sanitize(location)} not followed` : ''}`;
       },
     });
   }
@@ -1338,7 +1368,7 @@ export class EngineCore implements Engine {
       const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.har`);
       // Belt-and-suspenders: also scrub any typed secret that slipped past
       // the structural header/body masking above (e.g. echoed into a URL).
-      writeFileSync(filePath, this.secrets.mask(JSON.stringify(har)), { mode: 0o600 });
+      writeFileSync(filePath, maskUrlSecrets(this.secrets.mask(JSON.stringify(har))), { mode: 0o600 });
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
@@ -1350,7 +1380,7 @@ export class EngineCore implements Engine {
         sessionName: sessionRec?.name ?? 'default',
       });
       const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.json`);
-      writeFileSync(filePath, this.secrets.mask(JSON.stringify(perfetto)), { mode: 0o600 });
+      writeFileSync(filePath, maskUrlSecrets(this.secrets.mask(JSON.stringify(perfetto))), { mode: 0o600 });
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 

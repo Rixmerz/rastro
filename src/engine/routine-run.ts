@@ -43,15 +43,31 @@ function writesOf(core: EngineCore, firstAction: number): WriteRecord[] {
   const start = core.store.actions({ from: firstAction, limit: 1 })[0]?.t0;
   if (start === undefined) return [];
   const writes: WriteRecord[] = [];
+  const seen = new Map<string, number>();
   for (const req of core.store.requests({ since: start })) {
-    if (!isWriteMethod(req.method) || req.redirectedFrom !== undefined || req.bucket === 'background') continue;
+    if (!isWriteMethod(req.method) || (req.redirectedFrom === undefined && req.bucket === 'background')) continue;
     if (req.failed !== undefined && /BLOCKED_BY_CLIENT/i.test(req.failed)) continue;
+    const key = `${req.method.toUpperCase()} ${req.url}`;
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+    if (req.redirectedFrom !== undefined) continue;
     const write: WriteRecord = { method: req.method.toUpperCase(), path: bareOf(req.url) };
     if (req.resourceType !== 'document') write.xhr = true;
     if (req.status !== undefined) write.status = req.status;
     const location = req.responseHeaders?.['location'] ?? req.responseHeaders?.['Location'];
     if (location) write.location = new URL(location, req.url).href;
     writes.push(write);
+  }
+  for (const ev of core.store.events({ since: start })) {
+    // What the guard let out is the truth; the request table only has what the
+    // page's own target showed.
+    if (ev.type === 'write_sent') {
+      const d = ev.data as { method: string; url: string; resourceType: string };
+      const key = `${d.method.toUpperCase()} ${d.url}`;
+      const left = seen.get(key) ?? 0;
+      if (left > 0) seen.set(key, left - 1);
+      else writes.push({ method: d.method.toUpperCase(), path: bareOf(d.url), ...(d.resourceType === 'document' ? {} : { xhr: true }) });
+    }
+    if (ev.type === 'ws_sent') writes.push({ method: 'WEBSOCKET', path: bareOf(String(ev.data['url'] ?? '')), xhr: true });
   }
   return writes;
 }

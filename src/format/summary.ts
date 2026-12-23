@@ -61,6 +61,11 @@ export function buildSummary(input: SummaryInput): EffectSummary {
   const tabsOpened: string[] = [];
   const downloads: string[] = [];
   const blockedWrites: string[] = [];
+  const wsSent: string[] = [];
+  const otherWrites: string[] = [];
+  // Writes the recorder saw are already in «N req».
+  const counted = new Map<string, number>();
+  for (const r of attributedRequests) counted.set(`${r.method} ${r.url}`, (counted.get(`${r.method} ${r.url}`) ?? 0) + 1);
   let blockedState: string | undefined;
 
   for (const event of attributedEvents) {
@@ -100,6 +105,19 @@ export function buildSummary(input: SummaryInput): EffectSummary {
         blockedWrites.push(d.host);
         break;
       }
+      case 'ws_sent': {
+        const d = event.data as { url: string };
+        wsSent.push(URL.canParse(d.url) ? new URL(d.url).host : d.url);
+        break;
+      }
+      case 'write_sent': {
+        const d = event.data as { method: string; url: string };
+        const key = `${d.method} ${d.url}`;
+        const left = counted.get(key) ?? 0;
+        if (left > 0) counted.set(key, left - 1);
+        else otherWrites.push(URL.canParse(d.url) ? new URL(d.url).host : d.url);
+        break;
+      }
       case 'blocked_state': {
         const d = event.data as { reason: string };
         blockedState = d.reason;
@@ -121,6 +139,8 @@ export function buildSummary(input: SummaryInput): EffectSummary {
     tabsOpened,
     downloads,
     blockedWrites,
+    wsSent,
+    otherWrites,
     blocked: blocked ?? blockedState,
     hiddenBackground,
     hiddenUnattributed,
@@ -171,6 +191,14 @@ function summaryParts(summary: EffectSummary, base?: string): string[] {
   if (summary.blockedWrites.length > 0) {
     const hosts = [...new Set(summary.blockedWrites)];
     parts.push(`${plural(summary.blockedWrites.length, 'write')} blocked (${hosts.join(', ')})`);
+  }
+
+  if (summary.otherWrites && summary.otherWrites.length > 0) {
+    parts.push(`${plural(summary.otherWrites.length, 'write')} sent from another frame or worker (${[...new Set(summary.otherWrites)].join(', ')})`);
+  }
+
+  if (summary.wsSent && summary.wsSent.length > 0) {
+    parts.push(`${plural(summary.wsSent.length, 'websocket message')} sent (${[...new Set(summary.wsSent)].join(', ')})`);
   }
 
   if (summary.blocked) parts.push(`blocked: ${summary.blocked}`);

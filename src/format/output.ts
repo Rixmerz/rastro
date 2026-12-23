@@ -337,6 +337,14 @@ function traceEventBody(
     case 'ws_close':
     case 'ws_frames':
       return { source: 'net', details: event.type };
+    case 'write_sent': {
+      const d = event.data as { method: string; url: string };
+      return { source: 'guard', details: `let out ${sanitize(d.method)} ${shortUrl(d.url, base)}` };
+    }
+    case 'ws_sent': {
+      const d = event.data as { url: string; payload: string };
+      return { source: 'net', details: `ws → ${shortUrl(d.url, base)} ${quote(secrets.mask(d.payload))}` };
+    }
     case 'navigation': {
       const d = event.data as { url: string; frame: string };
       return { source: 'page', details: `→ ${shortUrl(d.url, base)} (${d.frame})` };
@@ -469,7 +477,9 @@ const CURL_SKIP_HEADERS = new Set(['host', 'content-length']);
 
 export function toCurl(r: RequestRecord, reveal: boolean, secrets: SecretRegistry): string {
   const parts = [`curl '${escapeSingleQuoted(r.url)}'`];
-  if (r.method !== 'GET') parts.push(`-X ${r.method}`);
+  // `fetch` accepts any token as a method, `|`, `$` and `&` included: this
+  // line is meant to be pasted in a shell, so it is quoted like the rest.
+  if (r.method !== 'GET') parts.push(`-X ${/^[A-Z]+$/.test(r.method) ? r.method : `'${escapeSingleQuoted(r.method)}'`}`);
 
   const headers = maskHeaders(r.requestHeaders, reveal);
   for (const [name, value] of Object.entries(headers)) {

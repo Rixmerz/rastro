@@ -13,6 +13,7 @@ import { navigationHosts } from '../flow/format.ts';
 import { CookieJar } from '../link/jar.ts';
 import { isWriteRequest, type Recipe } from '../link/recipe.ts';
 import { runRecipe } from '../link/run.ts';
+import { hostAllowed } from '../engine/session.ts';
 import { SecretRegistry } from '../security/redact.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
 import { resolveRunValues } from './params.ts';
@@ -60,7 +61,8 @@ async function runOverHttp(routine: Routine, params: Record<string, unknown>, se
   const link = routine.link!;
   const recipe = link.recipe!;
   const { values, secret } = resolveRunValues(routine.flow, params);
-  assertRecipeHosts(recipe, routine.tool.allowWrite ?? navigationHosts(routine.flow.steps, values));
+  const allowed = routine.tool.allowWrite ?? navigationHosts(routine.flow.steps, values);
+  assertRecipeHosts(recipe, allowed);
 
   const paths = sessionPaths(session);
   ensurePrivateDir(paths.root);
@@ -71,6 +73,7 @@ async function runOverHttp(routine: Routine, params: Record<string, unknown>, se
     params: values,
     jar,
     assertUploadAllowed: (p) => assertInsideDirs(p, uploadDirs),
+    allowHost: (host) => hostAllowed(host, allowed),
     ...(fetchImpl ? { fetchImpl } : {}),
   });
   jar.save(paths.cookies);

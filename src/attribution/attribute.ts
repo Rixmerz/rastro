@@ -12,6 +12,7 @@ export interface ActionWindow {
   openedTabIds: string[];
 }
 
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const BACKGROUND_RESOURCE_TYPES = new Set(['ping', 'cspviolationreport', 'beacon']);
 
 const ANALYTICS_HOSTS = new Set([
@@ -156,6 +157,10 @@ function isBackgroundRequest(req: RequestRecord, history: RequestRecord[], t0: n
   if (req.initiator.stackHasInterval || req.initiator.selfScheduling) return true;
   const host = hostOf(req.url);
   if (host && isAnalyticsHost(host)) return true;
+  // Four «Add to cart» clicks in a row look like polling. A write is never
+  // hidden for repeating: the summary would say `no effects` and a routine
+  // would call the retry safe.
+  if (!READ_METHODS.has(req.method.toUpperCase())) return false;
   return isPollingRecurrence(req, history, t0, clock);
 }
 
@@ -258,6 +263,8 @@ const ATTRIBUTED_IF_IN_SCOPE: ReadonlySet<EventType> = new Set([
   'cookie_diff',
   'storage_diff',
   'blocked_write',
+  'ws_sent',
+  'write_sent',
   'blocked_state',
   'tab_open',
 ]);

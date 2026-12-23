@@ -61,7 +61,9 @@ function header(recipe: Recipe, info: EmitInfo, comment: string): string {
     'Linking again changes the recipe: emit again, do not edit by hand.',
   ];
   for (const w of recipe.warnings ?? []) lines.push(`warning: ${w}`);
-  return lines.map((l) => `${comment} ${l}`).join('\n');
+  // A warning carries names the page chose. Anything that ends a line in either
+  // language would turn the rest of the comment into code.
+  return lines.map((l) => `${comment} ${l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')}`).join('\n');
 }
 
 export function emitClient(recipe: Recipe, lang: EmitLang, info: EmitInfo): string {
@@ -387,12 +389,16 @@ async function replay(recipe: Recipe, params: Record<string, string>, options: O
       const location = res.headers.get('location');
       if (res.status >= 300 && res.status < 400 && location && hop < 10) {
         await res.arrayBuffer().catch(() => undefined);
-        url = new URL(location, url).href;
+        const next = new URL(location, url);
+        const crossed = next.host !== new URL(url).host;
         if (res.status === 303 || ((res.status === 301 || res.status === 302) && method !== 'GET' && method !== 'HEAD')) {
           method = 'GET';
           body = undefined;
           headers.delete('content-type');
         }
+        if (crossed && isWrite(method)) throw new ReplayError(method + ' was redirected to ' + next.host + '; not followed', writes);
+        if (crossed) for (const name of [...headers.keys()]) if (name === 'authorization' || name.startsWith('x-')) headers.delete(name);
+        url = next.href;
         continue;
       }
       return { first, res, url };
@@ -903,10 +909,16 @@ def _replay(recipe, params, cookie, cookie_file, allow_file, timeout):
                 on_first(status, res_headers)
             location = res_headers.get("Location") if res_headers is not None else None
             if 300 <= status < 400 and location and hop < 10:
-                url = urllib.parse.urljoin(url, location)
+                next_url = urllib.parse.urljoin(url, location)
+                crossed = urllib.parse.urlsplit(next_url).netloc != urllib.parse.urlsplit(url).netloc
                 if status == 303 or (status in (301, 302) and method not in ("GET", "HEAD")):
                     method, body = "GET", None
                     headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+                if crossed and method not in ("GET", "HEAD"):
+                    raise ReplayError(method + " was redirected to " + urllib.parse.urlsplit(next_url).netloc + "; not followed", writes)
+                if crossed:
+                    headers = {k: v for k, v in headers.items() if k.lower() != "authorization" and not k.lower().startswith("x-")}
+                url = next_url
                 continue
             return first, _decode(data, res_headers), url
         raise ReplayError("too many redirects", writes)

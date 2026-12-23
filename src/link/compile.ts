@@ -13,6 +13,7 @@ import type { RequestRecord } from '../core/types.ts';
 import type { ExtractRule, Recipe, RecipeOutput, RecipePart, RecipeRequest } from './recipe.ts';
 import { isWriteRequest, stringifyRecipe } from './recipe.ts';
 import { matchesRequestPattern } from '../flow/format.ts';
+import { sanitize } from '../format/text.ts';
 import { describePagination, detectPagination } from './paginate.ts';
 
 export class NotLinkable extends Error {}
@@ -374,7 +375,7 @@ export function compileRecipe(input: CompileInput): Recipe {
       if (bound === value && looksLikeToken(value)) {
         // Held until pruning: a warning about a request that is dropped anyway
         // would send someone to fix nothing.
-        tokenWarnings.push({ index: i, text: `${id} ${key}: sends a constant that looks like a token and was not found in any earlier response` });
+        tokenWarnings.push({ index: i, text: `${id} ${sanitize(key)}: sends a constant that looks like a token and was not found in any earlier response` });
       }
       return bound;
     };

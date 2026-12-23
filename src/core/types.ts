@@ -13,6 +13,8 @@ export type EventType =
   | 'ws_open'
   | 'ws_close'
   | 'ws_frames'
+  | 'ws_sent'
+  | 'write_sent'
   | 'navigation'
   | 'console'
   | 'exception'
@@ -148,6 +150,11 @@ export interface EffectSummary {
   tabsOpened: string[];
   downloads: string[];
   blockedWrites: string[];
+  /** Hosts a WebSocket message went out to, one entry per message. */
+  wsSent?: string[];
+  /** Hosts of writes the guard let out from somewhere the recorder does not
+   * watch: another site's iframe, a worker, a page that was leaving. */
+  otherWrites?: string[];
   blocked?: string;
   /** Set when the quiet window hit maxWindowMs before the page settled. */
   windowCutMs?: number;

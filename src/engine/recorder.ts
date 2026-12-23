@@ -75,6 +75,11 @@ interface CdpWebSocketClosed {
   requestId: string;
 }
 
+interface CdpWebSocketFrame {
+  requestId: string;
+  response: { opcode: number; payloadData: string };
+}
+
 interface CdpExtraInfoHeaders {
   requestId: string;
   headers: Record<string, string>;
@@ -336,7 +341,10 @@ export class Recorder {
     client.on('Network.loadingFailed', (e) => this.onLoadingFailed(e as CdpLoadingFailed, tabId));
     client.on('Network.webSocketCreated', (e) => this.onWebSocketCreated(e as CdpWebSocketCreated, tabId));
     client.on('Network.webSocketClosed', (e) => this.onWebSocketClosed(e as CdpWebSocketClosed, tabId));
-    client.on('Network.webSocketFrameSent', (e) => this.onWebSocketFrame(e as CdpWebSocketClosed));
+    client.on('Network.webSocketFrameSent', (e) => {
+      this.onWebSocketFrame(e as CdpWebSocketClosed);
+      this.onWebSocketSent(e as CdpWebSocketFrame, tabId);
+    });
     client.on('Network.webSocketFrameReceived', (e) => this.onWebSocketFrame(e as CdpWebSocketClosed));
     client.on('Runtime.consoleAPICalled', (e) => this.onConsole(e as CdpConsoleApiCalled, tabId));
     client.on('Runtime.exceptionThrown', (e) => this.onException(e as CdpExceptionThrown, tabId));
@@ -698,29 +706,6 @@ export class Recorder {
     this.routeBodies.set(key, queue.slice(-4));
   }
 
-  /** The router saw a write leave. If CDP did not report it shortly after (popup, worker, frame), record it anyway. */
-  noteAllowedWrite(tabId: string, method: string, url: string): void {
-    const seenAt = this.now();
-    this.markActivity();
-    const timer = setTimeout(() => {
-      this.ledgerTimers.delete(timer);
-      const known = this.store.requests({ since: Math.max(0, seenAt - 1500) }).some((r) => r.method === method && r.url === url && !this.ledger.has(r.id));
-      if (known) return;
-      const id = this.store.nextRequestId();
-      this.ledger.add(id);
-      this.store.upsertRequest({ id, cdpId: `router-${id}`, tabId, t: seenAt, method, url, resourceType: 'other', initiator: { type: 'script', stackHasInterval: false }, requestHeaders: {}, timing: { startMs: seenAt }, origin: 'page', isNavigation: false, actionId: null, bucket: null });
-      this.emit('request', tabId, id, { method, url, source: 'router' });
-    }, 250);
-    this.ledgerTimers.add(timer);
-  }
-  private readonly ledger = new Set<string>();
-  private readonly ledgerTimers = new Set<NodeJS.Timeout>();
-  /** The store is about to close. */
-  dispose(): void {
-    for (const t of this.ledgerTimers) clearTimeout(t);
-    this.ledgerTimers.clear();
-  }
-
   private takeRouteBody(method: string, url: string): string | undefined {
     const key = `${method} ${url}`;
     const queue = this.routeBodies.get(key);
@@ -792,6 +777,7 @@ export class Recorder {
     this.wsFrameCounts.set(e.requestId, 0);
     const publicId = this.store.nextRequestId();
     this.cdpToPublic.set(e.requestId, publicId);
+    this.wsUrls.set(e.requestId, e.url);
     this.emit('ws_open', tabId, publicId, { url: e.url });
   }
 
@@ -801,6 +787,18 @@ export class Recorder {
     this.wsFrameCounts.delete(e.requestId);
     this.emit('ws_close', tabId, publicId ?? null, {});
     this.emit('ws_frames', tabId, publicId ?? null, { frames });
+  }
+
+  private readonly wsUrls = new Map<string, string>();
+
+  /** A message the page sent: the closest thing a WebSocket has to a write.
+   * The same payload on a steady beat is a heartbeat and is left out. */
+  private onWebSocketSent(e: CdpWebSocketFrame, tabId: string): void {
+    const url = this.wsUrls.get(e.requestId) ?? '';
+    const payload = e.response.payloadData;
+    if (payload.length <= 2 || this.requestRhythm.note(`ws|${url}|${payload.slice(0, 200)}`, this.now())) return;
+    this.markActivity();
+    this.emit('ws_sent', tabId, this.cdpToPublic.get(e.requestId) ?? null, { url, bytes: payload.length, payload: payload.slice(0, 1000) });
   }
 
   private onWebSocketFrame(e: CdpWebSocketClosed): void {

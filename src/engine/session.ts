@@ -41,7 +41,6 @@ export interface SessionHooks {
    * miss a popup's opening requests, R5) it never misses a popup's earliest
    * traffic. Optional: callers that don't need it aren't forced to wire it.
    */
-  onAllowedWrite?(tabId: string, method: string, url: string): void;
   onRequestSeen?(tabId: string, method: string, url: string, resourceType: string): void;
   /**
    * The body of an allowed write, as the router saw it. CDP's Network domain
@@ -50,6 +49,13 @@ export interface SessionHooks {
    * it — but the router gets the full structure.
    */
   onWriteBody?(method: string, url: string, body: string): void;
+  /**
+   * Every write the guard let out, whichever frame, worker or tab sent it and
+   * whether or not the recorder is attached to that target. The one complete
+   * list of writes a session makes: "no write was sent" is only true if this
+   * never fired.
+   */
+  onWriteSent?(tabId: string, method: string, url: string, resourceType: string): void;
 }
 
 /**
@@ -141,7 +147,6 @@ export function hostAllowed(host: string, allowlist: string[]): boolean {
   });
 }
 
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 const EGL_VENDOR_DIR = '/usr/share/glvnd/egl_vendor.d';
@@ -356,7 +361,8 @@ export class Session {
    * detection) that must be re-installed on every fresh context, whether
    * from `launch()` or `relaunch()`. */
   private wireContext(): void {
-    this.installWriteGuard();
+    this.guardInstalled = this.installWriteGuard();
+    this.guardInstalled.catch(() => undefined); // surfaced by whenWriteGuardReady
     this.context.on('page', (page) => this.registerPage(page, true));
     this.context.on('close', () => {
       if (this.closedByUs) return;
@@ -528,8 +534,13 @@ export class Session {
    * session never registered.
    */
   private async whenWriteGuardReady(page: Page): Promise<void> {
+    await this.guardInstalled; // throws: a session without its guard must not open
     await this.writeGuardReady.get(page);
   }
+
+  private guardInstalled: Promise<void> = Promise.resolve();
+  /** Main-frame (target) id → tab id, to credit a write to its tab. */
+  private readonly tabByTarget = new Map<string, string>();
 
   private wirePage(page: Page, id: string): Promise<void> {
     page.on('crash', () => {
@@ -597,122 +608,98 @@ export class Session {
     // page, including popups, and adding both would register each popup as
     // two tabs.
 
-    return this.installRedirectGuard(page).catch((err: unknown) => {
-      console.error('rastro: redirect guard failed to attach', err);
+    return this.noteTarget(page, id).catch((err: unknown) => {
+      console.error('rastro: could not read the target id of a page', err);
     });
   }
 
-  /**
-   * Blocks unsafe methods to hosts outside the allowlist, for every request
-   * the context routes.
-   *
-   * Blind spot: what the context routes is page traffic. An extension's
-   * background service worker is its own target, so its requests bypass this
-   * entirely — they are not blocked and not traced. Extensions are enabled
-   * (see `createContext`), so a session is only as trustworthy as the
-   * extensions in its profile.
-   */
-  private installWriteGuard(): void {
-    void this.context.route('**/*', async (route) => {
-      const request = route.request();
-      const method = request.method();
-
-      let tabId: string | undefined;
-      try {
-        tabId = this.tabIdForPage(request.frame().page());
-      } catch {
-        // requests without an owning frame (e.g. from a worker) fall back below.
-      }
-      const resolvedTabId = tabId ?? this.activeTabId;
-      this.safeHook(() => this.hooks.onRequestSeen?.(resolvedTabId, method, request.url(), request.resourceType()));
-
-      if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-        await route.continue();
-        return;
-      }
-
-      let host = '';
-      try {
-        host = new URL(request.url()).hostname;
-      } catch {
-        // malformed URL: falls through to blocked below.
-      }
-
-      if (hostAllowed(host, this.allowWrite)) {
-        this.safeHook(() => this.hooks.onAllowedWrite?.(resolvedTabId, method, request.url()));
-        const body = request.postData();
-        if (body !== null) this.safeHook(() => this.hooks.onWriteBody?.(method, request.url(), body));
-        await route.continue();
-        return;
-      }
-
-      const blockedBody = request.postData() ?? undefined;
-      const contentType = request.headers()['content-type'];
-      this.safeHook(() => this.hooks.onBlockedWrite(resolvedTabId, method, request.url(), host, blockedBody, contentType));
-      await route.abort('blockedbyclient');
-    });
-  }
-
-  /**
-   * `context.route()` only sees the leg it was given: a POST to an allowed
-   * host that 301/302/303/307/308-redirects to a disallowed host is
-   * delivered with its method and body intact, because Chromium's network
-   * stack follows the redirect itself without re-invoking Playwright's route
-   * handler for the new leg (verified against this project's Chromium build
-   * — a POST redirected cross-host reached the second host unblocked). The
-   * CDP Fetch domain, unlike `route()`, does re-pause at the *response*
-   * stage of a redirect, so it can inspect the `Location` header before the
-   * browser follows it (S6).
-   */
-  private async installRedirectGuard(page: Page): Promise<void> {
+  private async noteTarget(page: Page, id: string): Promise<void> {
     const client = await page.context().newCDPSession(page);
-    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Response' }] });
+    const { targetInfo } = (await client.send('Target.getTargetInfo')) as { targetInfo: { targetId: string } };
+    this.tabByTarget.set(targetInfo.targetId, id);
+    await client.detach();
+  }
+
+  /**
+   * Blocks unsafe methods to hosts outside the allowlist.
+   *
+   * One Fetch session on the *browser*, not on a page and not through
+   * `context.route`. Chromium pauses here every request of every target:
+   * cross-site iframes, a popup's first script, workers, shared and service
+   * workers, and the beacons a page fires while it unloads or its tab closes,
+   * which `route` never sees (Playwright continues any paused request without
+   * a networkId). Each redirect hop comes back too, with the method the
+   * browser will really use, so a 302 after a login goes on as the GET it is
+   * and a 307 to another host is judged as the write it is.
+   *
+   * Not requests, so not seen here: WebSocket messages and WebRTC.
+   */
+  private async installWriteGuard(): Promise<void> {
+    const browser = this.context.browser();
+    if (browser === null) throw new RastroError('cannot install the write guard: no browser handle');
+    const client = await browser.newBrowserCDPSession();
     client.on('Fetch.requestPaused', (event) => {
-      void this.handleRedirectPaused(client, page, event as CdpFetchRequestPaused).catch((err: unknown) => {
-        console.error('rastro: redirect guard failed to resolve a paused request', err);
+      void this.guardRequest(client, event as CdpFetchRequestPaused).catch(() => {
+        // The request died with its page before we answered: nothing was sent.
       });
     });
+    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+    // Workers already running (an extension's starts with the browser) keep the
+    // unguarded loader they were born with: stop them, the next event starts
+    // them again behind the guard.
+    const page = this.context.pages()[0] ?? (await this.context.newPage());
+    const local = await this.context.newCDPSession(page);
+    await local.send('ServiceWorker.enable');
+    await local.send('ServiceWorker.stopAllWorkers');
+    await local.detach();
   }
 
-  private async handleRedirectPaused(client: CDPSession, page: Page, event: CdpFetchRequestPaused): Promise<void> {
-    const { requestId, request, responseStatusCode, responseHeaders } = event;
-    const isRedirect = responseStatusCode !== undefined && REDIRECT_STATUSES.has(responseStatusCode);
-    const nonIdempotent = !IDEMPOTENT_METHODS.has(request.method);
+  private async guardRequest(client: CDPSession, event: CdpFetchRequestPaused): Promise<void> {
+    const { requestId, request } = event;
+    const resourceType = event.resourceType.toLowerCase();
+    const tabId = (event.frameId === undefined ? undefined : this.tabByTarget.get(event.frameId)) ?? this.activeTabId;
+    this.safeHook(() => this.hooks.onRequestSeen?.(tabId, request.method, request.url, resourceType));
 
-    if (isRedirect && nonIdempotent) {
-      const location = responseHeaders?.find((h) => h.name.toLowerCase() === 'location')?.value;
-      if (location) {
-        let host = '';
-        try {
-          host = new URL(location, request.url).hostname;
-        } catch {
-          // malformed Location: treat as blocked below, same as an unresolvable host anywhere else.
-        }
-        if (!hostAllowed(host, this.allowWrite)) {
-          const tabId = this.tabIdForPage(page) ?? this.activeTabId;
-          this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, location, host));
-          await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
-          return;
-        }
-      }
+    if (IDEMPOTENT_METHODS.has(request.method.toUpperCase())) {
+      await client.send('Fetch.continueRequest', { requestId });
+      return;
     }
 
-    await client.send('Fetch.continueResponse', { requestId });
+    const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
+    const body = postDataOf(request);
+    if (!hostAllowed(host, this.allowWrite)) {
+      const contentType = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+      this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host, body, contentType));
+      await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+      return;
+    }
+    if (body !== undefined) this.safeHook(() => this.hooks.onWriteBody?.(request.method, request.url, body));
+    this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType));
+    await client.send('Fetch.continueRequest', { requestId });
   }
+}
+
+function postDataOf(request: CdpFetchRequest): string | undefined {
+  if (request.postData !== undefined) return request.postData;
+  const parts = request.postDataEntries?.map((e) => e.bytes ?? '').filter(Boolean);
+  return parts?.length ? parts.map((b) => Buffer.from(b, 'base64').toString('utf8')).join('') : undefined;
 }
 
 // --- Minimal shape of the CDP Fetch payload this module reads; see the note
 // atop recorder.ts's own CDP interfaces for why these are hand-written rather
 // than imported from playwright-core's unexported protocol module.
 
-interface CdpFetchHeaderEntry {
-  name: string;
-  value: string;
+interface CdpFetchRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  postData?: string;
+  postDataEntries?: { bytes?: string }[];
 }
 
 interface CdpFetchRequestPaused {
   requestId: string;
-  request: { url: string; method: string };
-  responseStatusCode?: number;
-  responseHeaders?: CdpFetchHeaderEntry[];
+  frameId?: string;
+  resourceType: string;
+  request: CdpFetchRequest;
 }
