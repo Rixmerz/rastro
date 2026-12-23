@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createConnection } from 'node:net';
-import { existsSync, openSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResponse, RpcResult } from '../core/types.ts';
@@ -112,6 +112,45 @@ async function spawnDaemon(session: string): Promise<void> {
   }
 }
 
+function answers(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = createConnection(socketPath);
+    s.on('connect', () => { s.destroy(); resolve(true); });
+    s.on('error', () => resolve(false));
+  });
+}
+
+/** Only one client starts the daemon: an exclusive lock file, and the others wait for its socket. */
+async function startOnce(session: string, socketPath: string): Promise<void> {
+  const paths = sessionPaths(session);
+  ensurePrivateDir(paths.root);
+  const lock = `${paths.root}/start.lock`;
+  const giveUp = Date.now() + 20_000;
+  for (;;) {
+    if (await answers(socketPath)) return;
+    try {
+      writeFileSync(lock, `${String(process.pid)}\n`, { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const owner = Number(readFileSync(lock, 'utf8').trim() || 0);
+      let alive = true;
+      try { process.kill(owner, 0); } catch { alive = false; }
+      if (!alive) { rmSync(lock, { force: true }); continue; }
+      if (Date.now() > giveUp) throw new RastroError('another command is still starting this session', `if it is stuck, delete ${lock}`);
+      await new Promise((r) => setTimeout(r, 50));
+      continue;
+    }
+    try {
+      if (await answers(socketPath)) return;
+      if (existsSync(socketPath)) rmSync(socketPath, { force: true });
+      await spawnDaemon(session);
+      return;
+    } finally {
+      rmSync(lock, { force: true });
+    }
+  }
+}
+
 /** Calls `method` on `session`'s daemon, spawning it first if needed. */
 export async function call(
   session: string,
@@ -131,10 +170,7 @@ export async function call(
     if (!allowSpawn || (code !== 'ENOENT' && code !== 'ECONNREFUSED')) {
       throw err;
     }
-    if (existsSync(paths.socket)) {
-      rmSync(paths.socket, { force: true });
-    }
-    await spawnDaemon(session);
+    await startOnce(session, paths.socket);
     return roundTrip(paths.socket, method, params, timeoutMs);
   }
 }

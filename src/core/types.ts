@@ -50,6 +50,8 @@ export interface Initiator {
   line?: number;
   /** True when any frame or async parent in the CDP stack is a setInterval. */
   stackHasInterval: boolean;
+  /** The async chain passes twice through the same code: a loop that schedules itself. */
+  selfScheduling?: boolean;
   /** Request id ('rN') of the request that initiated this one, if known. */
   parentRequestId?: string;
 }

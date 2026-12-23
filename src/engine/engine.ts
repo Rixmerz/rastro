@@ -43,6 +43,7 @@ import { toHar } from '../export/har.ts';
 import { toPerfetto } from '../export/perfetto.ts';
 import { Session, type TabRecord } from './session.ts';
 import { Recorder } from './recorder.ts';
+import { newText } from '../perception/text-diff.ts';
 import { detectBlocked } from './blocked.ts';
 import { VERSION } from '../version.ts';
 import { FlowController } from './flows.ts';
@@ -382,6 +383,7 @@ export class EngineCore implements Engine {
     if (this.closed) return;
     this.closed = true;
     if (this.session) await this.session.close().catch(() => {});
+    this.recorder.dispose();
     this.store.close();
   }
 
@@ -491,6 +493,7 @@ export class EngineCore implements Engine {
             }
             this.store.addEvent({ t: this.now(), type: 'blocked_write', actionId: null, bucket: null, tabId, requestId: null, data });
           },
+          onAllowedWrite: (tabId, method, url) => this.recorder.noteAllowedWrite(tabId, method, url),
           onWriteBody: (method, url, body) => {
             this.recorder.noteWriteBody(method, url, body);
           },
@@ -531,7 +534,7 @@ export class EngineCore implements Engine {
           kind: 'open',
           source: 'agent',
           perform: async (page) => {
-            await page.goto(params.url!, { timeout: this.config.timeoutMs });
+            await page.goto(params.url!, { timeout: this.config.timeoutMs, waitUntil: 'domcontentloaded' });
           },
         })
       : { text: `session open · ${page.url()}`, data: { url: page.url() } };
@@ -553,7 +556,7 @@ export class EngineCore implements Engine {
       kind: 'goto',
       source: 'agent',
       perform: async (page) => {
-        await page.goto(params.url!, { timeout: this.config.timeoutMs });
+        await page.goto(params.url!, { timeout: this.config.timeoutMs, waitUntil: 'domcontentloaded' });
       },
     });
   }
@@ -697,6 +700,7 @@ export class EngineCore implements Engine {
     // own window closed; catch it up before this action starts its own
     // classification so a stale null-actionId event doesn't linger forever.
     this.reattributeLateNetworkEvents();
+    const lateNote = this.adoptLateRequests(tabId);
 
     const id = this.store.nextActionId();
     const t0 = this.now();
@@ -709,6 +713,7 @@ export class EngineCore implements Engine {
     const cookiesBefore = await this.recorder.cookies(session.context);
     const storageBefore = await this.recorder.storage(page);
     const domBefore = await this.recorder.domCounters(page);
+    const moving = await this.recorder.alreadyMoving(page);
     const tabsBefore = new Set(session.allTabs().map((t) => t.id));
 
     const action: ActionRecord = {
@@ -740,6 +745,7 @@ export class EngineCore implements Engine {
     let error: string | undefined;
     let hint: string | undefined;
     try {
+      this.performStarts.set(id, this.now());
       await input.perform(page, ctx);
     } catch (err) {
       if (err instanceof RastroError) {
@@ -764,13 +770,13 @@ export class EngineCore implements Engine {
     if (error === undefined) {
       const currentPage = session.tab(tabId)?.page ?? page;
       ({ timedOut } = await waitForQuiet({
-        pending: () => this.recorder.pending(),
+        pending: () => this.recorder.pending(t0),
         lastActivity: () => this.recorder.lastActivity(),
         now: () => this.now(),
         quietMs: this.config.quietMs,
         maxWindowMs: this.config.maxWindowMs,
         poll: async () => {
-          await this.recorder.pollDomActivity(currentPage).catch(() => {});
+          await this.recorder.pollDomActivity(currentPage, moving && currentPage.url() === urlBefore).catch(() => {});
           await new Promise((resolve) => setTimeout(resolve, 30));
         },
       }));
@@ -822,7 +828,7 @@ export class EngineCore implements Engine {
     // session runs long enough for this to show up in profiling.
     const historyWindowMs = Math.max(this.config.maxWindowMs * 10, 30_000);
     const history = this.store.requests({ since: Math.max(0, t0 - historyWindowMs), until: t0 });
-    const reqBuckets = attributeRequests(window, inWindowRequests, history);
+    const reqBuckets = attributeRequests(window, inWindowRequests, history, { starts: this.performStarts, start: this.performStarts.get(id), inWindow: inWindowRequests });
     for (const [reqId, bucket] of reqBuckets) {
       this.store.setRequestAttribution(reqId, bucket === 'attributed' ? id : null, bucket);
     }
@@ -912,8 +918,42 @@ export class EngineCore implements Engine {
     // R6: `waitForQuiet` already tells us when it hit the ceiling instead of
     // settling; say so instead of silently reporting a summary as if the
     // window had closed naturally.
-    const text = withWindowCutNote(formatSummary(id, summary, { base: urlBefore }), timedOut, this.config.maxWindowMs);
-    return { text: `${recoveredPrefix}${text}`, data: this.maskData({ action: id, summary }) };
+    const said = urlAfter === urlBefore ? newText(beforeTree, afterTree) : '';
+    let text = withWindowCutNote(formatSummary(id, summary, { base: urlBefore }), timedOut, this.config.maxWindowMs);
+    if (said) text = text.endsWith('no effects') ? text.replace('no effects', said) : `${text} · ${said}`;
+    if ((input.kind === 'fill' || input.kind === 'type') && input.ref !== undefined && !finalSecret) {
+      const field = findRef(afterTree, input.ref) as (AriaNode & { text?: string }) | null;
+      const now = field?.text ?? '';
+      const typed = String(finalValue ?? '');
+      if (field) {
+        const echo = input.kind === 'fill' && now !== typed ? `field now holds «${now}», not «${typed}»` : `= «${now}»`;
+        text = text.endsWith('no effects') ? text.replace('no effects', echo) : `${text} · ${echo}`;
+      }
+    }
+    text = String(this.maskData({ text }).text);
+    return { text: `${lateNote}${recoveredPrefix}${text}`, data: this.maskData({ action: id, summary }) };
+  }
+
+  /** Requests that started after the last action's window closed and before this action: one-shot ones are its late effects. */
+  private readonly performStarts = new Map<number, number>();
+
+  private adoptLateRequests(tabId: string): string {
+    const last = this.store.actions().at(-1);
+    if (!last?.t1 || last.tabId !== tabId) return '';
+    const late = this.store.requests({ since: last.t1 }).filter((r) => r.bucket === null);
+    if (late.length === 0) return '';
+    const before = this.store.requests({ since: Math.max(0, last.t0 - 30_000), until: last.t1 });
+    const buckets = new Map<string, EventBucket>();
+    for (const r of late) {
+      const verdict = attributeRequests({ id: last.id, t0: r.t, t1: this.now(), tabId, navigated: false, openedTabIds: [] }, [r], before, { starts: this.performStarts, inWindow: [r] }).get(r.id)!;
+      buckets.set(r.id, verdict);
+      before.push({ ...r, actionId: verdict === 'attributed' ? last.id : null });
+    }
+    const mine = late.filter((r) => buckets.get(r.id) === 'attributed');
+    for (const r of late) this.store.setRequestAttribution(r.id, buckets.get(r.id) === 'attributed' ? last.id : null, buckets.get(r.id)!);
+    if (mine.length === 0) return '';
+    const names = mine.slice(0, 3).map((r) => `${r.method} ${new URL(r.url).pathname} ${r.failed ? 'failed' : (r.status ?? 'pending')}`);
+    return `late from #${last.id}: ${names.join(', ')}${mine.length > 3 ? ` +${mine.length - 3}` : ''}\n`;
   }
 
   private emitLifecycle(type: 'action_start' | 'action_end', actionId: number, tabId: string, kind: ActionKind, source: ActionRecord['source']): void {
