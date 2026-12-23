@@ -80,10 +80,20 @@ or run the agent as another user.
 ## Secrets
 
 ```bash
-rastro secret set shop.password      # asks for the value with the echo off
-rastro secret list                   # names only
+rastro secret set shop.password --host shop.test   # asks for the value, echo off
+rastro secret bind shop.password --host shop.test  # the same tie, for a stored one
+rastro secret list                                 # names only
 rastro secret rm shop.password
 ```
+
+```bash
+rastro fill e4 --from secret:shop.password
+rastro fill e3=ana@example.test e4=secret:shop.password --submit e5
+```
+
+A secret is typed only on the sites it is tied to, whatever the page or the agent
+asks. One that is tied to no site is refused, except when a flow declares it with
+`from:`; that works and warns. A secret never goes in an address.
 
 The value goes to the system keyring and never on a command line, where the shell
 history and the agent's transcript would keep it. Fields and flow parameters
@@ -92,6 +102,10 @@ refer to it by name.
 Passwords, tokens, cookies, one-time codes and card numbers print as `•••` in
 every output: view, traces, HAR, reports, snapshots and MCP answers. `--reveal`
 shows them, for a person who needs to.
+
+While a session is open its trace holds the real values, because `replay` and
+`flow link` need them. `rastro close` takes passwords, cookies, tokens and bodies
+out of it. `rastro close --keep-raw` leaves them, to link a flow later.
 
 With the keyring unlocked, any program of yours can read those values, as happens
 with the passwords your browser saves.

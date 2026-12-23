@@ -61,7 +61,8 @@ rastro doctor
 It needs Node.js 22.13 or later and an installed Chromium-family browser
 (Chromium, Chrome, Brave, Edge or Vivaldi); it never downloads one. `rastro
 doctor` checks both, and the keyring and the display. It is tested on Linux. The
-macOS and Windows parts exist, but no automated test covers them yet.
+macOS parts exist, but no automated test covers them yet. Windows is not
+supported.
 
 **Claude Code**, with the skill and the browsing agent:
 
@@ -112,7 +113,7 @@ How to read an action line:
 `rastro -h` lists the commands and `rastro <command> -h` explains one. With
 `--json`, a command prints one line, `{schemaVersion, ok, data}` or
 `{schemaVersion, ok: false, error}`. Exit codes are 0 for success, 1 for a
-failure and 2 for a usage error.
+failure, 2 for a usage error and 3 when a flow needs a person.
 
 ## Limits are set by the person
 

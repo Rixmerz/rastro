@@ -26,6 +26,11 @@ Permissions:
 - `export pw-trace` always needs `--reveal`. `export` and `screenshot` do not
   replace a file without `--force`.
 - A file with a hard link somewhere else cannot be uploaded.
+- `secret:<name>` given by the caller needs the secret tied to a site:
+  `rastro secret bind <name> --host <site>`. One declared in a flow still works, with
+  a warning.
+- `close` removes passwords, cookies, tokens and bodies from the trace. Use
+  `--keep-raw` to replay or link from it later.
 
 Actions and output:
 
@@ -77,6 +82,8 @@ Recipes, clients and floods:
   reads.
 - **A policy file**, `~/.config/rastro/policy.yaml` or `/etc/rastro/policy.yaml`,
   that only takes permissions away.
+- **Secrets by name**: `fill e4 --from secret:shop.password`, typed only on the sites
+  the secret is tied to.
 - **Actions**: `clear`, `drag`, `wait`, `dialog`, `steps`, `tabs select|close`, mouse
   buttons and modifiers, `--text` instead of a ref, several fields in one `fill`,
   several values in `select` and `upload`, `scroll --until`.

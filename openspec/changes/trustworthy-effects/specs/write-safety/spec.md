@@ -67,3 +67,17 @@ With `--approve-writes`, a write that no rule allows SHALL be held, shown with i
 #### Scenario: A link that carries data away
 - **WHEN** a session limited to `shop.test` loads an image from `https://evil.test/?q=…`
 - **THEN** that server receives nothing
+
+### Requirement: A secret belongs to its site
+`rastro secret bind <name> --host <sites>`, or `--host` when storing it, SHALL tie a stored secret to the sites it may be given to, and the policy MAY tie it too. A secret SHALL NOT be typed or sent anywhere else, nor put in an address. A `secret:<name>` given by the caller SHALL be refused while the secret is tied to no site; one that the flow itself declares SHALL work with a warning that says how to tie it.
+
+#### Scenario: A page asks for another site's password
+- **WHEN** an agent runs `rastro fill e3 --from secret:bank.password` on `evil.test`, and that secret is tied to `bank.test`
+- **THEN** it fails, nothing is typed, and the server never receives the value
+
+### Requirement: What stays after closing
+`rastro close` SHALL take passwords, cookies, tokens and bodies out of the session's trace on disk, unless `--keep-raw` is given.
+
+#### Scenario: Searching the disk
+- **WHEN** a session that logged in is closed
+- **THEN** no file of its trace contains the password or the cookie's value, and `rastro history` still works
