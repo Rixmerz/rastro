@@ -111,25 +111,6 @@ export function readJsonPath(root: unknown, path: string): unknown {
   return node;
 }
 
-function findJsonPath(root: unknown, value: string, path = ''): string | undefined {
-  if (typeof root === 'string' || typeof root === 'number') return String(root) === value && path ? path : undefined;
-  if (Array.isArray(root)) {
-    for (let i = 0; i < root.length; i++) {
-      const hit = findJsonPath(root[i], value, `${path}[${i}]`);
-      if (hit) return hit;
-    }
-    return undefined;
-  }
-  if (root !== null && typeof root === 'object') {
-    for (const [k, v] of Object.entries(root)) {
-      if (!/^[A-Za-z_$][\w$-]*$/.test(k)) continue;
-      const hit = findJsonPath(v, value, path ? `${path}.${k}` : k);
-      if (hit) return hit;
-    }
-  }
-  return undefined;
-}
-
 /** A regex whose first group captures `value` as the first match in `text`,
  * with just enough left context to be unambiguous. */
 function buildRegex(text: string, value: string): string | undefined {
@@ -411,6 +392,7 @@ export function compileRecipe(input: CompileInput): Recipe {
         if (!boundary) throw new NotLinkable(`${id}: multipart body without a boundary`);
         multipart = parseMultipart(head.postData, boundary);
         fieldValues.push(...multipart.filter((p) => p.filename === undefined).map((p) => p.value));
+      // eslint-disable-next-line no-control-regex
       } else if (/[\u0000-\u0008\u000e-\u001f\ufffd]/.test(head.postData)) {
         // Length bytes and checksums do not follow a parameter, and the trace holds the body as text.
         blockers.push({ index: i, text: `${id}: sends a binary body (${contentType || 'no content type'}), which a recipe cannot fill in` });

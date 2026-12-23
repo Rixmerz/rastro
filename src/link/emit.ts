@@ -68,6 +68,7 @@ function header(recipe: Recipe, info: EmitInfo, comment: string): string {
   for (const w of recipe.warnings ?? []) lines.push(`warning: ${w}`);
   // A warning carries names the page chose. Anything that ends a line in either
   // language would turn the rest of the comment into code.
+  // eslint-disable-next-line no-control-regex
   return lines.map((l) => `${comment} ${l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')}`).join('\n');
 }
 
