@@ -201,7 +201,10 @@ describe('clients that leave (FI6, FI8)', () => {
 
   test('each call can carry its own limit', async () => {
     const ref = refIn((await call('leave', 'goto', { url: `${pages.origin}/covered` }).then(() => call('leave', 'view', {}))).data, 'Hidden');
+    const start = performance.now();
     await expect(call('leave', 'act', { ref, kind: 'click' }, { actionTimeoutMs: 300 })).rejects.toThrow(/is covered by/);
+    // The session's own limit is 5 s.
+    expect(performance.now() - start).toBeLessThan(4000);
   });
 
   test('a daemon that dies mid-call is reported at once', async () => {
