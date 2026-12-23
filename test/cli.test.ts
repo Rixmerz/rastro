@@ -85,11 +85,11 @@ describe('rastro CLI', () => {
 
   test('fill shorthand maps to act with secret', async () => {
     const session = track('cli-fill');
-    const { stdout, code } = await runCli(['-s', session, 'fill', 'e3', 'hola', '--secret', '--json']);
+    const { stdout, code } = await runCli(['-s', session, 'fill', 'e3', 'hello', '--secret', '--json']);
     expect(code).toBe(0);
     const data = dataOf(stdout) as { method: string; params: Record<string, unknown> };
     expect(data.method).toBe('act');
-    expect(data.params).toMatchObject({ ref: 'e3', kind: 'fill', value: 'hola', secret: true });
+    expect(data.params).toMatchObject({ ref: 'e3', kind: 'fill', value: 'hello', secret: true });
   });
 
   test('open maps --allow-upload to absolute allowUpload paths', async () => {

@@ -80,9 +80,9 @@ describe('rastro mcp --http', () => {
     expect(tools.map((t) => t.name)).toContain('rastro_routines');
     expect(c.getInstructions()).toMatch(/rastro_routines/);
 
-    const result = await c.callTool({ name: 'rastro_view', arguments: { find: 'Entrar' } });
+    const result = await c.callTool({ name: 'rastro_view', arguments: { find: 'Sign in' } });
     expect((result.content as { text: string }[])[0]!.text).toBe('#1 · view');
-    expect(calls[0]).toMatchObject({ session: 'default', method: 'view', params: { find: 'Entrar' } });
+    expect(calls[0]).toMatchObject({ session: 'default', method: 'view', params: { find: 'Sign in' } });
     expect(server.sessions()).toBe(1);
     await c.close();
   });

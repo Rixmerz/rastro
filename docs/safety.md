@@ -83,17 +83,21 @@ or run the agent as another user.
 ## Secrets
 
 ```bash
-rastro secret set shop.password --host shop.example   # asks for the value with the echo off
-rastro secret bind shop.password --host shop.example  # ties, or ties again, one already stored
-rastro secret list                                    # names and their sites
+rastro secret set shop.password --host shop.test   # asks for the value with the echo off
+rastro secret bind shop.password --host shop.test  # ties, or ties again, one already stored
+rastro secret list                                 # names and their sites
 rastro secret rm shop.password
+```
+
+```bash
+rastro fill e4 --from secret:shop.password
+rastro fill e3=ana@example.test e4=secret:shop.password --submit e5
 ```
 
 The value goes to the system keyring and never on a command line, where the shell
 history and the agent's transcript would keep it. Fields and flow parameters
-refer to it by name: `rastro fill e6 secret:shop.password`, the same as
-`--from secret:shop.password`. For a value that is not stored, `rastro fill e6
---stdin` reads it from a pipe.
+refer to it by name. For a value that is not stored, `rastro fill e4 --stdin` reads
+it from a pipe.
 
 A stored secret is typed only into a page of the sites it is tied to: the
 document that owns the field counts, so a frame of another site does not get it.

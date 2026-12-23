@@ -184,7 +184,7 @@ describe('replaying a paginated recipe', () => {
     const origin = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
     const jar = new CookieJar();
     jar.store(origin, ['sid=ok; Path=/']);
-    const result = await runRecipe(recipeFor(origin), { params: { title: 'Hola', apiKey: 'k-123' }, jar, assertUploadAllowed: () => {} });
+    const result = await runRecipe(recipeFor(origin), { params: { title: 'Hello', apiKey: 'k-123' }, jar, assertUploadAllowed: () => {} });
     expect(result.ok).toBe(true);
     expect(result.requestsSent).toBe(5);
     expect(result.outputs?.['jobs']).toHaveLength(5);
@@ -240,11 +240,11 @@ describe('emitted clients', () => {
     state = site();
     const file = join(dir, 'add-note.client.mts');
     writeFileSync(file, emitClient(recipeFor(origin), 'ts', { source: 'add-note.link.yaml', verified: true }));
-    const { stdout } = await run(process.execPath, [file, '--title', 'Desde TS', '--cookie', 'sid=ok'], { env: { ...process.env, API_KEY: 'k-123' } });
+    const { stdout } = await run(process.execPath, [file, '--title', 'From TS', '--cookie', 'sid=ok'], { env: { ...process.env, API_KEY: 'k-123' } });
     const result = JSON.parse(stdout) as Record<string, unknown>;
     expect(result).toMatchObject({ ...expected, finalUrl: `${origin}/notes` });
     expect(result['writes']).toEqual([{ method: 'POST', url: `${origin}/note`, status: 303 }]);
-    expect(state.created).toEqual(['Desde TS']);
+    expect(state.created).toEqual(['From TS']);
   });
 
   test('TypeScript: an expired session stops before the write', async () => {
@@ -263,11 +263,11 @@ describe('emitted clients', () => {
     writeFileSync(file, emitClient(recipeFor(origin), 'py', { source: 'add-note.link.yaml', verified: true }));
     const cookies = join(dir, 'cookies.json');
     writeFileSync(cookies, JSON.stringify([{ name: 'sid', value: 'ok', domain: '127.0.0.1', hostOnly: true, path: '/', secure: false, expires: -1 }]));
-    const { stdout } = await run('python3', ['-I', file, '--title', 'Desde Py', '--cookie-file', cookies], { env: { ...process.env, API_KEY: 'k-123' } });
+    const { stdout } = await run('python3', ['-I', file, '--title', 'From Py', '--cookie-file', cookies], { env: { ...process.env, API_KEY: 'k-123' } });
     const result = JSON.parse(stdout) as Record<string, unknown>;
     expect(result).toMatchObject({ ...expected, finalUrl: `${origin}/notes` });
     expect(result['writes']).toEqual([{ method: 'POST', url: `${origin}/note`, status: 303 }]);
-    expect(state.created).toEqual(['Desde Py']);
+    expect(state.created).toEqual(['From Py']);
   });
 
   test('Python: a missing keyring variable fails before any request', async () => {

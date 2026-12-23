@@ -40,15 +40,15 @@ const SAMPLE: AriaNode[] = [
               { role: 'textbox', name: 'Pass', ref: 'e9' },
               {
                 role: 'combobox',
-                name: 'Pais',
+                name: 'Country',
                 ref: 'e10',
                 children: [{ role: 'option', name: 'CL', selected: true }],
               },
-              { role: 'checkbox', name: 'Recordar', ref: 'e11' },
-              { role: 'button', name: 'Entrar', ref: 'e12' },
+              { role: 'checkbox', name: 'Remember me', ref: 'e11' },
+              { role: 'button', name: 'Sign in', ref: 'e12' },
             ],
           },
-          { role: 'paragraph', ref: 'e13', text: 'texto' },
+          { role: 'paragraph', ref: 'e13', text: 'text' },
         ],
       },
       {
@@ -108,7 +108,7 @@ describe('formatView — sample page', () => {
       [
         'https://example.test/login · «Login»',
         'nav: [e3] link «X» · [e4] link «Y»',
-        'main: [e8] textbox «Email» · [e9] textbox «Pass» · [e10] combobox «Pais» =«CL» · [e11] checkbox «Recordar» · [e12] button «Entrar»',
+        'main: [e8] textbox «Email» · [e9] textbox «Pass» · [e10] combobox «Country» =«CL» · [e11] checkbox «Remember me» · [e12] button «Sign in»',
         'footer: [e15] link «Z»',
       ].join('\n'),
     );
@@ -139,13 +139,13 @@ describe('region collapsing', () => {
         ref: 'e1',
         children: [
           ...Array.from({ length: 30 }, (_, i) => ({ role: 'link', name: `L${i}`, ref: `e${i + 2}` })),
-          { role: 'textbox', name: 'Buscar', ref: 'e99' },
-          { role: 'button', name: 'Ir', ref: 'e98' },
+          { role: 'textbox', name: 'Search', ref: 'e99' },
+          { role: 'button', name: 'Go', ref: 'e98' },
         ],
       },
     ];
     const text = formatView(buildView({ url: 'https://example.test/', title: 'Home', tree }));
-    expect(text).toContain('page: [e99] textbox «Buscar» · [e98] button «Ir» · [e2] link «L0»');
+    expect(text).toContain('page: [e99] textbox «Search» · [e98] button «Go» · [e2] link «L0»');
     expect(text).toContain('+24 more (24 links;');
   });
 
@@ -174,7 +174,7 @@ describe('region collapsing', () => {
 
 describe('find filter', () => {
   test('matches by substring, case-insensitive', () => {
-    const view = buildView({ url: 'u', title: 't', tree: SAMPLE }, { find: 'entrar' });
+    const view = buildView({ url: 'u', title: 't', tree: SAMPLE }, { find: 'sign in' });
     expect(view.regions).toHaveLength(1);
     expect(view.regions[0]?.items.map((i) => i.ref)).toEqual(['e12']);
   });

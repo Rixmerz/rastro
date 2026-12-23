@@ -84,10 +84,10 @@ describe('compile', () => {
       url: 'https://app.test/api/save',
       resourceType: 'xhr',
       requestHeaders: { 'content-type': 'application/json' },
-      postData: JSON.stringify({ itemid: 834211, name: 'Clase 5' }),
+      postData: JSON.stringify({ itemid: 834211, name: 'Lesson 5' }),
     });
     const recipe = compileRecipe(
-      input([draft, save], { [draft.id]: JSON.stringify({ data: { itemid: 834211 } }) }, { params: { name: 'Clase 5' }, callerParams: ['name'] }),
+      input([draft, save], { [draft.id]: JSON.stringify({ data: { itemid: 834211 } }) }, { params: { name: 'Lesson 5' }, callerParams: ['name'] }),
     );
     expect(recipe.requests[0]!.extract).toEqual({ itemid: { json: 'data.itemid' } });
     expect(recipe.requests[1]!.json).toEqual({ itemid: '{{itemid|number}}', name: '{{name}}' });
@@ -159,7 +159,7 @@ describe('compile', () => {
       requestHeaders: { 'content-type': 'application/x-www-form-urlencoded' },
       postData: 'section=1&course=1',
     });
-    const recipe = compileRecipe(input([post], {}, { params: { seccion: '1' } }));
+    const recipe = compileRecipe(input([post], {}, { params: { part: '1' } }));
     expect(recipe.requests[0]!.form).toEqual([
       { name: 'section', value: '1' },
       { name: 'course', value: '1' },
@@ -222,9 +222,9 @@ describe('compile', () => {
       '--XYZ',
       'Content-Disposition: form-data; name="title"',
       '',
-      'Clase 5',
+      'Lesson 5',
       '--XYZ',
-      'Content-Disposition: form-data; name="repo_upload_file"; filename="clase5.pdf"',
+      'Content-Disposition: form-data; name="repo_upload_file"; filename="lesson5.pdf"',
       'Content-Type: application/pdf',
       '',
       '',
@@ -232,10 +232,10 @@ describe('compile', () => {
       '',
     ].join('\r\n');
     const post = req({ method: 'POST', url: 'https://app.test/upload', resourceType: 'xhr', requestHeaders: { 'content-type': 'multipart/form-data; boundary=XYZ' }, postData: body });
-    const recipe = compileRecipe(input([post], {}, { params: { name: 'Clase 5', archivo: '/home/u/clase5.pdf' }, uploads: { 'clase5.pdf': 'archivo' } }));
+    const recipe = compileRecipe(input([post], {}, { params: { name: 'Lesson 5', file: '/home/u/lesson5.pdf' }, uploads: { 'lesson5.pdf': 'file' } }));
     expect(recipe.requests[0]!.multipart).toEqual([
       { name: 'title', value: '{{name}}' },
-      { name: 'repo_upload_file', file: '{{archivo}}', contentType: 'application/pdf' },
+      { name: 'repo_upload_file', file: '{{file}}', contentType: 'application/pdf' },
     ]);
     expect(recipe.requests[0]!.headers?.['content-type']).toBeUndefined();
     expect(parseMultipart(body, 'XYZ').map((p) => p.name)).toEqual(['title', 'repo_upload_file']);

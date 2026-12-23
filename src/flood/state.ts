@@ -98,7 +98,7 @@ export function endpointTemplate(url: string): { host: string; path: string } {
 }
 
 /** Names are compared lowercased, whitespace collapsed and digits folded, so a
- * counter («Carrito (3)») does not make a new element on every visit. */
+ * counter («Cart (3)») does not make a new element on every visit. */
 export function normalizeName(name: string): string {
   return name.normalize('NFC').toLowerCase().replace(/\s+/g, ' ').trim().replace(/\d+/g, '#').slice(0, 80);
 }

@@ -43,7 +43,7 @@ test(
       `name: rt-login
 steps:
   - open: ${server.origin}/rt/login
-  - click: { role: button, name: Entrar }
+  - click: { role: button, name: Sign in }
     expect: { url: /rt/form }
 `,
     );
@@ -61,9 +61,9 @@ params:
   title: { type: string, description: the note title }
 steps:
   - open: ${server.origin}/rt/form
-  - fill: { role: textbox, name: Título }
+  - fill: { role: textbox, name: Title }
     value: "{{title}}"
-  - click: { role: button, name: Guardar }
+  - click: { role: button, name: Save }
     expect: { url: /rt/notes/* }
 `,
     );
