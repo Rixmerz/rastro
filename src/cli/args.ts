@@ -88,26 +88,31 @@ export interface Dispatch {
 }
 
 export const USAGE: Record<string, string> = {
-  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--dialogs accept|dismiss] [--proxy url|none] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile]',
+  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--dialogs accept|dismiss] [--proxy url|none] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile] [--geolocation lat,lon] [--http-auth user:secret:name]',
   goto: 'rastro goto <url|host|file>',
   viewport: 'rastro viewport [WxH|mobile|tablet|desktop] [--mobile] [--scale n]',
   back: 'rastro back',
   forward: 'rastro forward',
   reload: 'rastro reload',
-  view: 'rastro view [--region r] [--all] [--urls] [--find text]',
-  read: 'rastro read [--region r] [--ref e5] [--find text] [--max n]',
-  act: 'rastro act <ref> <kind> [value] [--secret]',
-  click: 'rastro click <ref>',
-  fill: 'rastro fill <ref> <value> [--secret]',
-  type: 'rastro type <ref> [value] [--secret]',
-  press: 'rastro press <ref> <key>',
-  select: 'rastro select <ref> <value>',
+  view: 'rastro view [region] [--find text] [--from n] [--urls] [--all]',
+  read: 'rastro read [region|ref] [--find text] [--max n]',
+  act: 'rastro act <ref> <click|dblclick|fill|clear|type|press|select|check|uncheck|hover|scroll|upload|drag> [value] (same as rastro <kind> <ref> [value])',
+  click: 'rastro click <ref>|--text "exact text" [--button right|middle] [--modifiers Control,Shift] [--dialog accept|dismiss] [--dialog-text t]',
+  fill: 'rastro fill <ref>|--text label <value> [--secret] | rastro fill <ref>=<value> <ref>=<value>... [--submit ref | --press Enter] [--secret] [--dialog accept|dismiss]',
+  clear: 'rastro clear <ref>',
+  type: 'rastro type <ref> <text> [--secret]',
+  press: 'rastro press [ref] <key> (Enter, Escape, Control+k...)',
+  select: 'rastro select <ref> <option> [option...]',
   check: 'rastro check <ref>',
   uncheck: 'rastro uncheck <ref>',
   hover: 'rastro hover <ref>',
-  dblclick: 'rastro dblclick <ref>',
-  scroll: 'rastro scroll <ref> [up|down]',
-  upload: 'rastro upload <ref> <file>',
+  dblclick: 'rastro dblclick <ref>|--text "exact text" [--button right|middle] [--modifiers Control,Shift]',
+  scroll: 'rastro scroll [ref] [up|down|left|right|top|bottom|50%] [--until text]',
+  upload: 'rastro upload <ref> <file> [file...]',
+  drag: 'rastro drag <ref> <target ref|"text">',
+  wait: 'rastro wait <text> | --gone text | --url /path/* | --ref e5 | --download | --ms n [--timeout-ms n]',
+  dialog: 'rastro dialog [accept [text] | dismiss] (answers what the next action asks)',
+  steps: 'rastro steps "click e5" "wait Done" "read main" [--keep-going]',
   detail: 'rastro detail <ref>',
   history: 'rastro history [--limit n] [--from id] [--to id]',
   effects: 'rastro effects <id> [--all]',
@@ -115,10 +120,10 @@ export const USAGE: Record<string, string> = {
   request: 'rastro request <id> [--body] [--full] [--curl] [--reveal]',
   snapshot: 'rastro snapshot <id> [--before|--after]',
   screenshot: 'rastro screenshot [path] [--full]',
-  console: 'rastro console [--errors] [--limit n]',
+  console: 'rastro console [--errors] [--all] [--limit n]',
   cookies: 'rastro cookies [--reveal]',
   storage: 'rastro storage [--reveal]',
-  tabs: 'rastro tabs [--select t2] [--close t2]',
+  tabs: 'rastro tabs [select t2 | close t2]',
   eval: 'rastro eval <expr> [--ref e5]',
   replay: 'rastro replay <requestId> [--yes]',
   export: 'rastro export <har|perfetto|pw-trace> [path] [--bodies] [--reveal]',
@@ -159,7 +164,8 @@ usage: rastro [-s|--session name] [--json] <command> [args]
 
 commands:
   open, goto, back, forward, reload
-  view, read, act (click, fill, type, press, select, check, uncheck, hover, dblclick, scroll, upload)
+  view, read, wait, dialog, steps
+  click, fill, clear, type, press, select, check, uncheck, hover, dblclick, scroll, upload, drag
   detail, history, effects, trace, request, snapshot, screenshot
   console, cookies, storage, tabs, viewport, eval, replay, export
   record start|stop, flow save|run|link|emit|export|import

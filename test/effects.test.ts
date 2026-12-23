@@ -119,7 +119,7 @@ describe('requests (EF3, EF4, FI2)', () => {
     engine.setCall({ signal: new AbortController().signal, timeoutMs: 800 });
     try {
       await expect(engine.act({ ref: order, kind: 'click' })).rejects.toThrow(
-        /^#\d+ ✗ .*Timeout.* · 1 write sent: POST \/api\/hang\/order \(no answer yet\).* · do not retry before checking$/s,
+        /^#\d+ ✗ timed out after .* · 1 write sent: POST \/api\/hang\/order \(no answer yet\).* · do not retry before checking$/s,
       );
     } finally {
       engine.setCall(undefined);
