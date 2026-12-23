@@ -2,7 +2,7 @@
 // thing whose truth the server also knows.
 
 import { createServer } from 'node:http';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 export interface Hit {
@@ -47,7 +47,7 @@ const PAGES: Record<string, string> = {
 
 const WORKER = "onmessage=()=>fetch('/api/ok/from-worker',{method:'POST',body:'w'})";
 
-function answer(req: IncomingMessage, res: ServerResponse, path: string): void {
+function answer(res: ServerResponse, path: string): void {
   if (path.startsWith('/api/hang/')) return; // never
   if (path.startsWith('/api/ok/')) {
     res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
@@ -82,7 +82,7 @@ export async function startEnginePages(): Promise<EnginePages> {
     hits.push(hit);
     req.on('end', () => {
       hit.body = body;
-      answer(req, res, path);
+      answer(res, path);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
