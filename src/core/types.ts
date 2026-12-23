@@ -20,6 +20,7 @@ export type EventType =
   | 'exception'
   | 'dialog'
   | 'download'
+  | 'download_start'
   | 'tab_open'
   | 'tab_close'
   | 'cookie_diff'
@@ -130,6 +131,7 @@ export type ActionKind =
   | 'hover'
   | 'scroll'
   | 'upload'
+  | 'drag'
   | 'submit'
   | 'replay';
 
@@ -149,6 +151,10 @@ export interface EffectSummary {
   dialogs: string[];
   tabsOpened: string[];
   downloads: string[];
+  /** The same files as printed: where each one was saved, and its size. */
+  downloadFiles?: string[];
+  /** Downloads that had not ended when the action did. */
+  downloading?: string[];
   blockedWrites: string[];
   /** Hosts a WebSocket message went out to, one entry per message. */
   wsSent?: string[];
@@ -173,6 +179,16 @@ export interface ActionRecord {
   targetName?: string;
   /** Stored masked when secret is true. */
   value?: string;
+  /** Several options of a multiple select, or several files. */
+  values?: string[];
+  /** Drop target of a `drag`. */
+  to?: LocatorBundle;
+  button?: 'left' | 'right' | 'middle';
+  modifiers?: ('Alt' | 'Control' | 'Meta' | 'Shift')[];
+  /** `scroll`: until this text was on the page. */
+  until?: string;
+  /** How the question it opened (confirm, prompt, leave page) was answered. */
+  dialog?: { action: 'accept' | 'dismiss'; text?: string };
   secret: boolean;
   t0: number;
   t1?: number;
@@ -275,13 +291,8 @@ export interface ViewParams {
   all?: boolean;
   urls?: boolean;
   find?: string;
-}
-
-export interface ActParams {
-  ref: string;
-  kind: ActionKind;
-  value?: string;
-  secret?: boolean;
+  /** First item to list of a region asked for by name, counted from 1. */
+  from?: number;
 }
 
 export type RpcMethod =
@@ -292,6 +303,10 @@ export type RpcMethod =
   | 'reload'
   | 'view'
   | 'act'
+  | 'fillForm'
+  | 'steps'
+  | 'wait'
+  | 'dialog'
   | 'detail'
   | 'history'
   | 'effects'

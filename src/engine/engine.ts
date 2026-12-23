@@ -24,11 +24,13 @@ import { TraceStore } from '../store/db.ts';
 import { BodyStore } from '../store/bodies.ts';
 import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
 import { quote, sanitize } from '../format/text.ts';
-import { buildView, findRef, formatView, newInteractiveCount } from '../perception/view.ts';
+import { buildView, findRef, formatView, interactiveItems, nameOf, newInteractiveCount } from '../perception/view.ts';
+import { ExtraRefs, findExtraControls, hintFor, type ExtraControls } from '../perception/controls.ts';
+import { maskPasswords } from '../perception/passwords.ts';
 import { captureBundle } from '../perception/locators.ts';
 import { attributeEvent, attributeRequests, type ActionWindow } from '../attribution/attribute.ts';
 import { waitForQuiet } from '../attribution/quiet.ts';
-import { buildSummary, formatSummary } from '../format/summary.ts';
+import { buildSummary, describeDialog, describeDownload, formatSummary } from '../format/summary.ts';
 import {
   formatConsole,
   formatCookies,
@@ -43,7 +45,12 @@ import {
 } from '../format/output.ts';
 import { toHar } from '../export/har.ts';
 import { toPerfetto } from '../export/perfetto.ts';
-import { Session, type TabRecord } from './session.ts';
+import { Session, type DialogAnswer, type SeenDialog, type TabRecord } from './session.ts';
+import { ActParamsSchema, checkActParams, locateByText, performAct, targetLabel, type ActParams } from './act.ts';
+import { explainActionError } from './action-error.ts';
+import { formatSize, reserveFile } from './downloads.ts';
+import { fillForm, FillFormSchema, runSteps, StepsSchema, type ActOutcome } from './form.ts';
+import { WaitParamsSchema, waitFor } from './wait.ts';
 import { describeViewport, parseViewport } from './viewport.ts';
 import { Recorder } from './recorder.ts';
 import { newText } from '../perception/text-diff.ts';
@@ -57,6 +64,9 @@ import { linkFlow } from './link.ts';
 import { runRoutineInBrowser, type RoutineRunInput } from './routine-run.ts';
 import { formatRoutineResult } from '../routines/result.ts';
 import { floodExport, floodImport, floodStep } from './flood-step.ts';
+
+/** Controls of one view that get a word on what they look like or why they are invalid. */
+const MAX_HINTS = 40;
 
 /** A blocked write's body is kept for `effects` and flood maps up to this size. */
 const MAX_BLOCKED_BODY_BYTES = 64 * 1024;
@@ -88,26 +98,17 @@ const ViewParamsSchema = z.object({
   all: z.boolean().optional(),
   urls: z.boolean().optional(),
   find: z.string().optional(),
+  from: z.number().int().positive().optional(),
 });
 
-const ActParamsSchema = z.object({
-  ref: z.string(),
-  kind: z.enum([
-    'click',
-    'dblclick',
-    'fill',
-    'type',
-    'press',
-    'select',
-    'check',
-    'uncheck',
-    'hover',
-    'scroll',
-    'upload',
-  ]),
-  value: z.string().optional(),
-  secret: z.boolean().optional(),
-});
+const DialogSchema = z.object({ answer: z.enum(['accept', 'dismiss']).optional(), text: z.string().optional() });
+
+/** A text can only be the answer of somebody who accepts. */
+function answerOf(p: { dialog?: 'accept' | 'dismiss' | undefined; dialogText?: string | undefined }): { dialog?: DialogAnswer } {
+  if (p.dialog === 'dismiss' && p.dialogText !== undefined) throw new RastroError('a dialog text only goes with accept');
+  if (p.dialog === undefined && p.dialogText === undefined) return {};
+  return { dialog: { action: p.dialog ?? 'accept', ...(p.dialogText === undefined ? {} : { text: p.dialogText }) } };
+}
 
 const NavParamsSchema = z.object({ url: z.string().optional() });
 const RefParamsSchema = z.object({ ref: z.string() });
@@ -146,7 +147,9 @@ const ReplayParamsSchema = z.object({ id: z.string(), yes: z.boolean().optional(
 
 function parse<T>(schema: z.ZodType<T>, params: Record<string, unknown>): T {
   const result = schema.safeParse(params);
-  if (!result.success) throw new RastroError(`invalid params: ${result.error.message}`);
+  if (!result.success) {
+    throw new RastroError(`invalid params: ${result.error.issues.map((i) => `${i.path.length > 0 ? `${i.path.join('.')}: ` : ''}${i.message}`).join('; ')}`);
+  }
   return result.data;
 }
 
@@ -175,27 +178,37 @@ function headerValueOf(headers: Record<string, string>, name: string): string | 
   return undefined;
 }
 
-/**
- * Selects an option, failing fast when the value matches none of them.
- *
- * `locator.selectOption` waits the whole timeout for an option that is never
- * going to appear and then reports only that it timed out — 30 seconds and no
- * clue, which for an agent means guessing again. Chrome's own matching is by
- * value, label or index, so mirror that check here and name what is on offer.
- */
-async function selectOption(locator: Locator, value: string, timeout: number): Promise<void> {
-  const options = await locator.evaluate((el: Element) =>
-    el instanceof HTMLSelectElement
-      ? Array.from(el.options, (o) => ({ value: o.value, label: o.label }))
-      : null,
-  );
-  if (options && !options.some((o) => o.value === value || o.label === value)) {
-    throw new RastroError(
-      `no option «${value}»`,
-      `available: ${options.map((o) => o.value).join(', ') || '(none)'}`,
-    );
-  }
-  await locator.selectOption(value, { timeout });
+/** Runs in the page. */
+function detailInPage(el: Element): {
+  tag: string;
+  href?: string;
+  formMethod?: string;
+  formAction?: string;
+  inputType?: string;
+  testId?: string;
+  disabled: boolean;
+  value?: string;
+  options?: string[];
+  help?: string;
+} {
+  const tag = el.localName;
+  const form = el.closest('form');
+  const said = (ids: string | null): string => (ids ?? '').split(/\s+/).map((id) => (id === '' ? '' : (document.getElementById(id)?.textContent ?? ''))).join(' ').trim();
+  const given = <K extends string, V>(key: K, value: V | null | undefined | ''): Partial<Record<K, V>> => (value === null || value === undefined || value === '' ? {} : ({ [key]: value } as Partial<Record<K, V>>));
+  const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+  const value = field && !/^(?:checkbox|radio|submit|button|reset|image|file)$/.test(el.type) ? el.value : el instanceof HTMLSelectElement ? Array.from(el.selectedOptions, (o) => o.label.trim()).join(', ') : (el as HTMLElement).isContentEditable ? (el as HTMLElement).innerText.trim() : undefined;
+  return {
+    tag,
+    ...given('href', tag === 'a' ? el.getAttribute('href') : undefined),
+    ...given('formMethod', form?.getAttribute('method')),
+    ...given('formAction', form?.getAttribute('action')),
+    ...given('inputType', tag === 'input' ? (el.getAttribute('type') ?? 'text') : undefined),
+    ...given('testId', el.getAttribute('data-testid') ?? el.getAttribute('data-test') ?? el.getAttribute('data-qa')),
+    disabled: (el as HTMLInputElement).disabled === true,
+    ...(value === undefined ? {} : { value }),
+    ...(el instanceof HTMLSelectElement ? { options: Array.from(el.options, (o) => o.label.trim()).slice(0, 200) } : {}),
+    ...given('help', said(el.getAttribute('aria-describedby')) || said(el.getAttribute('aria-errormessage')) || el.getAttribute('title') || el.getAttribute('placeholder')),
+  };
 }
 
 /** R6: pure so a timed-out quiet window is testable without a real page. */
@@ -215,12 +228,19 @@ interface SessionConfig {
  * computing it from a live `Locator` mid-perform, the way `act()` does. */
 export interface RunActionCtx {
   beforeTree: AriaNode[];
+  /** How many dialogs the session had seen when the action began. */
+  dialogsBefore: number;
   target?: LocatorBundle;
   targetName?: string;
   value?: string;
   secret: boolean;
   /** What the step itself learned, printed after the summary. */
   note?: string;
+  /** Asked once the page has settled, for what only shows then: the value a
+   * field ended up with. */
+  after?: () => Promise<string | undefined>;
+  /** Drop target of a drag. */
+  to?: LocatorBundle;
 }
 
 /** Input to `runAction`, the pipeline every action (agent `act`, a flow step,
@@ -235,19 +255,21 @@ export interface RunActionInput {
   value?: string;
   secret?: boolean;
   targetName?: string;
+  /** How to answer the questions it opens; the session's policy otherwise. */
+  dialog?: DialogAnswer;
+  /** Kept with the action so that a flow can repeat it. */
+  record?: Pick<ActionRecord, 'values' | 'button' | 'modifiers' | 'until'>;
+  /** The next action follows at once: wait for the page to react, not for silence. */
+  quick?: boolean;
+  /** How the caller named the target, for error messages. */
+  label?: string;
   perform: (page: Page, ctx: RunActionCtx) => Promise<void>;
 }
 
-/** Playwright's message plus the one line of its call log that explains it.
- * The log repeats the typed value (`fill("…")`) and quotes page markup, so
- * it is never passed on whole; what it says about the page goes in «». */
-function playwrightError(err: unknown): string {
-  const message = err instanceof Error ? err.message : String(err);
-  // eslint-disable-next-line no-control-regex
-  const [head = '', log = ''] = message.replace(/\u001b\[[0-9;]*m/g, '').split(/\n*Call log:\n/);
-  const why = log.split('\n').map((l) => l.replace(/^[\s-]+/, '')).filter((l) => /intercepts pointer events|not visible|not enabled|not editable|not stable|outside of the viewport|detached/.test(l)).at(-1);
-  return why ? `${head.trim()} · ${quote(why, 160)}` : head.trim();
-}
+/** Settling time of a field in the middle of a form. */
+const QUICK_QUIET_MS = 60;
+/** How long to look for the download that made a navigation stop. */
+const DOWNLOAD_GRACE_MS = 1000;
 
 /** The engine's actual logic; `createEngine` wraps it into the RPC-shaped
  * `Engine` object the daemon/CLI/flow runner call. Public helpers
@@ -273,6 +295,16 @@ export class EngineCore implements Engine {
   /** Set when `ensureAlive` had to relaunch a dead session; consumed by the
    * next `runAction` so its result can say so (R2). */
   private relaunchedPending = false;
+  /** Things that happened with nobody waiting for them (a tab that closed
+   * itself, a download that ended); the next answer says them. */
+  private readonly notices: string[] = [];
+  private readonly extraRefs = new ExtraRefs();
+  /** Answer for the questions of the next action, set by `dialog`. */
+  private armedDialog: DialogAnswer | undefined;
+  /** Downloads by key: the action that started it once that action has ended
+   * without it, and whether it is still going. */
+  private readonly downloads = new Map<number, { running: boolean; lateFor?: number; endedAt?: number }>();
+  private readonly downloadUrls = new Set<string>();
   private readonly secretsFile: string;
 
   private constructor(paths: SessionPaths) {
@@ -497,13 +529,27 @@ export class EngineCore implements Engine {
           onTabClose: (tabId) => {
             this.store.addEvent({ t: this.now(), type: 'tab_close', actionId: null, bucket: null, tabId, requestId: null, data: { tabId } });
           },
-          onDialog: (tabId, kind, message, handled) => {
-            this.store.addEvent({ t: this.now(), type: 'dialog', actionId: null, bucket: null, tabId, requestId: null, data: { kind, message, handled } });
+          onTabFallback: (tabId, backTo) => {
+            this.recorder.markActivity();
+            this.notices.push(`tab ${tabId} closed, back on ${backTo}`);
           },
-          onDownload: (tabId, filename, path, size) => {
-            const data: Record<string, unknown> = { filename, path };
-            if (size !== undefined) data.size = size;
-            this.store.addEvent({ t: this.now(), type: 'download', actionId: null, bucket: null, tabId, requestId: null, data });
+          onDialog: (tabId, dialog: SeenDialog) => {
+            this.recorder.markActivity();
+            this.store.addEvent({ t: this.now(), type: 'dialog', actionId: null, bucket: null, tabId, requestId: null, data: { ...dialog } });
+          },
+          onDownloadStart: (tabId, key, filename, url) => {
+            this.recorder.markActivity();
+            this.downloads.set(key, { running: true });
+            this.downloadUrls.add(url);
+            this.store.addEvent({ t: this.now(), type: 'download_start', actionId: null, bucket: null, tabId, requestId: null, data: { key, filename, url } });
+          },
+          onDownload: (tabId, key, file) => {
+            const lateFor = this.downloads.get(key)?.lateFor;
+            this.downloads.set(key, { running: false, endedAt: this.now() });
+            // Its action is over: it belongs to it all the same, and somebody
+            // has to be told that the file is there.
+            this.store.addEvent({ t: this.now(), type: 'download', actionId: lateFor ?? null, bucket: lateFor === undefined ? null : 'attributed', tabId, requestId: null, data: { key, ...file } });
+            if (lateFor !== undefined) this.notices.push(`from #${String(lateFor)}: ${describeDownload({ ...file })}`);
           },
           onBlockedWrite: (tabId, method, url, host, body, contentType) => {
             const data: Record<string, unknown> = { method, url, host };
@@ -565,9 +611,7 @@ export class EngineCore implements Engine {
           kind: 'open',
           source: 'agent',
           value: url,
-          perform: async (page) => {
-            await page.goto(url, { timeout: this.config.timeoutMs, waitUntil: 'domcontentloaded' });
-          },
+          perform: (page, ctx) => this.navigate(page, url, ctx),
         })
       : { text: `session open · ${page.url()}`, data: { url: page.url() } };
     const borrowed = launching ? loadBinding(this.paths) : null;
@@ -589,10 +633,30 @@ export class EngineCore implements Engine {
       kind: 'goto',
       source: 'agent',
       value: params.url,
-      perform: async (page) => {
-        await page.goto(url, { timeout: this.config.timeoutMs, waitUntil: 'domcontentloaded' });
-      },
+      perform: (page, ctx) => this.navigate(page, url, ctx),
     });
+  }
+
+  /** An address that downloads is not a page: the browser cancels the
+   * navigation, and Playwright calls that an error. */
+  private async navigate(page: Page, url: string, ctx: RunActionCtx): Promise<void> {
+    const before = this.requireSession().downloadsStarted;
+    try {
+      await page.goto(url, { timeout: this.config.timeoutMs, waitUntil: 'domcontentloaded' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '';
+      if (!/ERR_ABORTED|Download is starting/.test(message)) throw err;
+      const deadline = this.now() + DOWNLOAD_GRACE_MS;
+      while (this.requireSession().downloadsStarted === before && !this.stayedOnPage(ctx) && this.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      if (this.requireSession().downloadsStarted === before) throw err;
+      ctx.note = 'the address is a file, not a page: still on the previous one';
+    }
+  }
+
+  private stayedOnPage(ctx: RunActionCtx): boolean {
+    return this.requireSession().seenDialogs.slice(ctx.dialogsBefore).some((d) => d.kind === 'beforeunload' && d.handled === 'dismissed');
   }
 
   async back(): Promise<RpcResult> {
@@ -623,9 +687,30 @@ export class EngineCore implements Engine {
     }
   }
 
+  /** The page's tree, with what its password fields hold already masked. */
+  private async takeTree(page: Page): Promise<AriaNode[]> {
+    const tree = (await page.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
+    await maskPasswords(page, tree, (v) => {
+      this.secrets.add(v);
+    });
+    return tree;
+  }
+
+  /** What nobody was waiting for, one per line, said once. */
+  private drainNotices(): string {
+    const lines = this.notices.splice(0);
+    return lines.length === 0 ? '' : `${this.secrets.mask(lines.join('\n'))}\n`;
+  }
+
+  /** Same, for calls that only look: they may be the first to find a new page. */
+  private pendingNews(): string {
+    const recovered = this.requireSession().consumeRecovered();
+    return `${this.consumeRelaunched() ? 'recovered: browser relaunched\n' : recovered === undefined ? '' : `${recovered}\n`}${this.drainNotices()}`;
+  }
+
   async snapshotNow(): Promise<{ url: string; title: string; tree: AriaNode[] }> {
     const page = await this.ensureAlive();
-    const tree = (await page.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
+    const tree = await this.takeTree(page);
     return { url: page.url(), title: await this.safeTitle(page), tree };
   }
 
@@ -646,8 +731,16 @@ export class EngineCore implements Engine {
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
-    const view = buildView({ url, title, tree }, params);
-    return { text: formatView(view, { urls: params.urls }), data: this.maskData(view) };
+    const extra = await findExtraControls(page, tree, this.extraRefs);
+    const view = buildView({ url, title, tree }, { ...params, extra });
+    const shown = view.regions.flatMap((r) => (r.collapsed ? r.preview : r.items)).filter((i) => i.name === '' || i.invalid === true);
+    await Promise.all(
+      shown.slice(0, MAX_HINTS).map(async (item) => {
+        const hint = await this.resolveRef(page, item.ref).then((l) => hintFor(l, item.invalid === true), () => undefined);
+        if (hint !== undefined) item.hint = hint;
+      }),
+    );
+    return { text: `${this.pendingNews()}${this.secrets.mask(formatView(view, { urls: params.urls, find: params.find }))}`, data: this.maskData(view) };
   }
 
   /** The text a person sees, which `view` leaves out: a region's, or one
@@ -659,60 +752,74 @@ export class EngineCore implements Engine {
     if (params.ref !== undefined) {
       // The ref table lives in the snapshot that minted it; take one so a ref
       // from the last `view` still resolves.
-      await page.ariaSnapshotJSON({ mode: 'ai' });
+      await this.takeTree(page);
       opts.locator = await this.resolveRef(page, params.ref);
+    } else {
+      const pdf = await this.savePdf(page);
+      if (pdf !== undefined) return pdf;
+      // Learns what the password fields hold before their text is read.
+      await this.takeTree(page);
     }
     const result = await readText(page, opts);
     const text = this.secrets.mask(result.text);
-    const header = `${page.url()} · «${await this.safeTitle(page)}» · ${result.region} · ${result.chars} chars`;
-    return { text: `${header}\n${text}`, data: { url: page.url(), region: result.region, chars: result.chars, truncated: result.truncated, text } };
+    const left = result.notRead.length === 0 ? '' : ` · not read: ${this.secrets.mask(result.notRead.slice(0, 5).map((n) => sanitize(n, 60)).join(', '))}${result.notRead.length > 5 ? ` and ${String(result.notRead.length - 5)} more` : ''} (rastro screenshot)`;
+    const header = `${page.url()} · ${quote(await this.safeTitle(page))} · ${result.region} · ${result.chars} chars${left}`;
+    const data = { url: page.url(), region: result.region, chars: result.chars, truncated: result.truncated, text, ...(result.notRead.length > 0 ? { notRead: result.notRead } : {}) };
+    return { text: `${this.pendingNews()}${this.secrets.mask(header)}\n${text}`, data: this.maskData(data) };
+  }
+
+  /** The browser's PDF viewer has no text to read: hand over the file. */
+  private async savePdf(page: Page): Promise<RpcResult | undefined> {
+    const type = await page.evaluate(() => document.contentType).catch(() => '');
+    if (type !== 'application/pdf') return undefined;
+    const res = await page.context().request.get(page.url());
+    if (!res.ok()) throw new RastroError(`this page is a PDF and asking for it again answered ${String(res.status())}`, 'rastro screenshot shows what is on the screen');
+    const body = await res.body();
+    const path = reserveFile(this.paths.downloads, new URL(page.url()).pathname.split('/').at(-1) || 'document.pdf');
+    writeFileSync(path, body, { mode: 0o600 });
+    return { text: `this page is a PDF, saved to ${quote(path, 400)} ${formatSize(body.length)}: read it from there`, data: { url: page.url(), file: path, size: body.length }, files: [path] };
   }
 
   /** Resolves a ref against the page's current aria tree. Callers must have
    * taken a snapshot on this page first (an action's "before" snapshot, or a
    * `view`) so the ref is known to Playwright. */
   async resolveRef(page: Page, ref: string): Promise<Locator> {
+    const missing = (): never => {
+      throw new RastroError(`ref ${sanitize(ref, 40)} not found`, 'run rastro view');
+    };
+    if (/^x\d+$/.test(ref)) return (await this.extraRefs.resolve(ref).catch(() => null)) ?? missing();
+    if (!/^(?:f\d+)?e\d+$/.test(ref)) return missing();
     const locator = page.locator(`aria-ref=${ref}`);
-    if ((await locator.count()) === 0) {
-      throw new RastroError(`ref ${ref} not found`, 'run rastro view');
-    }
+    // A ref of a frame that is gone is not counted as 0: it throws.
+    if ((await locator.count().catch(() => 0)) === 0) return missing();
     return locator;
   }
 
   async detail(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(RefParamsSchema, rawParams);
     const page = await this.ensureAlive();
-    const tree = (await page.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
+    const tree = await this.takeTree(page);
+    const known = this.extraRefs.get(params.ref);
     const node = findRef(tree, params.ref);
-    if (!node) throw new RastroError(`ref ${params.ref} not found`, 'run rastro view');
+    if (!node && !known) throw new RastroError(`ref ${sanitize(params.ref, 40)} not found`, 'run rastro view');
     const locator = await this.resolveRef(page, params.ref);
-    const info = await locator
-      .evaluate((el: Element) => {
-        const tag = el.tagName.toLowerCase();
-        const href = tag === 'a' ? (el.getAttribute('href') ?? undefined) : undefined;
-        const form = el.closest('form');
-        const inputType = tag === 'input' ? (el.getAttribute('type') ?? 'text') : undefined;
-        const testId = el.getAttribute('data-testid') ?? el.getAttribute('data-test') ?? el.getAttribute('data-qa') ?? undefined;
-        const disabled = (el as HTMLInputElement).disabled === true;
-        return {
-          tag,
-          href,
-          formMethod: form?.getAttribute('method') ?? undefined,
-          formAction: form?.getAttribute('action') ?? undefined,
-          inputType,
-          testId,
-          disabled,
-        };
-      })
-      .catch(() => ({ tag: undefined, href: undefined, formMethod: undefined, formAction: undefined, inputType: undefined, testId: undefined, disabled: undefined }));
+    const info = await locator.evaluate(detailInPage).catch(() => ({}) as Partial<ReturnType<typeof detailInPage>>);
+    const extra: ExtraControls = known === undefined ? { byRef: new Map(), loose: [] } : await findExtraControls(page, tree, this.extraRefs);
+    const item = interactiveItems(tree, { clickables: true, extra }).find((i) => i.ref === params.ref);
+    const hint = await hintFor(locator, false).catch(() => undefined);
+    const name = node ? nameOf(node) : known!.text;
 
+    const { inputType } = info;
     const detail = {
       ref: params.ref,
-      role: node.role,
-      name: node.name ?? '',
+      role: known?.role ?? item?.role ?? node!.role,
+      name,
       ...info,
+      ...(inputType === 'password' && info.value ? { value: MASK } : {}),
+      ...(item?.row?.text ? { row: item.row.text } : {}),
+      ...(name === '' && hint !== undefined ? { hint } : {}),
     };
-    return { text: formatDetail(detail), data: detail };
+    return { text: this.secrets.mask(formatDetail(detail)), data: this.maskData(detail) };
   }
 
   /** Timeout (ms) actions and waits should use; set by `open`'s params. */
@@ -727,6 +834,7 @@ export class EngineCore implements Engine {
    * than through the source-'agent' RPC methods above. */
   async runAction(input: RunActionInput): Promise<RpcResult> {
     const page = await this.ensureAlive();
+    const news = this.drainNotices();
     const session = this.requireSession();
     const tabId = session.activeTabId;
 
@@ -740,7 +848,7 @@ export class EngineCore implements Engine {
     const t0 = this.now();
     const urlBefore = page.url();
 
-    const beforeTree = (await page.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
+    const beforeTree = await this.takeTree(page);
     // S3: snapshots are at-rest data; mask before storing, not before use —
     // `beforeTree` itself stays raw for ref lookups and the diff below.
     const snapshotBefore = this.store.addSnapshot({ t: t0, tabId, url: urlBefore, title: await this.safeTitle(page), tree: this.maskData(beforeTree) });
@@ -763,10 +871,17 @@ export class EngineCore implements Engine {
     if (input.ref !== undefined) action.ref = input.ref;
     if (input.targetName !== undefined) action.targetName = input.targetName;
     if (input.value !== undefined) action.value = input.secret ? MASK : input.value;
+    Object.assign(action, input.record);
     this.store.addAction(action);
     this.emitLifecycle('action_start', id, tabId, input.kind, input.source);
 
-    const ctx: RunActionCtx = { beforeTree, secret: input.secret ?? false };
+    // An armed answer is for one action, used or not: left for later it would
+    // answer a question nobody has seen.
+    const dialogsBefore = session.seenDialogs.length;
+    session.dialogAnswer = input.dialog ?? this.armedDialog;
+    this.armedDialog = undefined;
+
+    const ctx: RunActionCtx = { beforeTree, dialogsBefore, secret: input.secret ?? false };
     if (input.value !== undefined) ctx.value = input.value;
     if (input.targetName !== undefined) ctx.targetName = input.targetName;
     if (input.target !== undefined) ctx.target = input.target;
@@ -782,11 +897,17 @@ export class EngineCore implements Engine {
       this.performStarts.set(id, this.now());
       await input.perform(page, ctx);
     } catch (err) {
-      if (err instanceof RastroError) {
-        error = err.message;
-        hint = err.hint;
-      } else {
-        error = playwrightError(err);
+      // The last click of a login window closes it, sometimes before the click
+      // itself has returned.
+      const closedItself = page.isClosed() && !session.dead && input.kind !== 'open' && input.kind !== 'goto';
+      if (!closedItself) {
+        const explained = this.stayedOnPage(ctx) && !(err instanceof RastroError)
+          ? new RastroError('the page asked before leaving, and nobody said yes: still on it', 'to lose what is unsaved: rastro dialog accept, then repeat')
+          : explainActionError(err, { kind: input.kind, ...(input.label ?? input.ref ? { target: input.label ?? input.ref } : {}), ...(input.value === undefined ? {} : { value: input.value }) });
+        error = explained.message;
+        hint = explained.hint;
+        // The whole story stays where a person can find it: daemon.log.
+        if (!(err instanceof RastroError)) console.error(this.secrets.mask(`rastro: #${String(id)} ${input.kind} failed\n${err instanceof Error ? err.message : String(err)}`));
       }
     }
 
@@ -802,28 +923,39 @@ export class EngineCore implements Engine {
     let timedOut = false;
 
     if (error === undefined) {
-      const currentPage = session.tab(tabId)?.page ?? page;
+      // The action may have closed its own tab: what is left to watch is the
+      // one the session fell back to.
+      const pageNow = (): Page => session.tab(tabId)?.page ?? session.activePage() ?? page;
       ({ timedOut } = await waitForQuiet({
         pending: () => this.recorder.pending(t0),
         lastActivity: () => this.recorder.lastActivity(),
         now: () => this.now(),
-        quietMs: this.config.quietMs,
+        quietMs: input.quick ? Math.min(QUICK_QUIET_MS, this.config.quietMs) : this.config.quietMs,
         maxWindowMs: this.config.maxWindowMs,
         poll: async () => {
-          await this.recorder.pollDomActivity(currentPage, moving && currentPage.url() === urlBefore).catch(() => {});
+          const watched = pageNow();
+          await this.recorder.pollDomActivity(watched, moving && watched.url() === urlBefore).catch(() => {});
           await new Promise((resolve) => setTimeout(resolve, 30));
         },
       }));
 
       t1 = this.now();
       urlAfter = session.tab(tabId)?.page.url() ?? urlBefore;
+      const currentPage = pageNow();
+      const sameTab = session.tab(tabId) !== undefined;
       try {
-        afterTree = (await currentPage.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
+        if (ctx.after) {
+          const said = await ctx.after().catch(() => undefined);
+          if (said !== undefined) ctx.note = ctx.note === undefined ? said : `${ctx.note} · ${said}`;
+        }
+        // Another tab's tree says nothing about what this action changed.
+        if (sameTab) afterTree = await this.takeTree(currentPage);
       } catch {
         afterTree = beforeTree;
       }
-      blocked = await detectBlocked(currentPage).catch(() => undefined);
+      blocked = await detectBlocked(currentPage, { headers: this.documentHeaders(currentPage) }).catch(() => undefined);
     }
+    session.dialogAnswer = undefined;
 
     const snapshotAfter = this.store.addSnapshot({ t: t1, tabId, url: urlAfter, title: await this.safeTitle(page).catch(() => ''), tree: this.maskData(afterTree) });
 
@@ -855,6 +987,12 @@ export class EngineCore implements Engine {
     const window: ActionWindow = { id, t0, t1, tabId, navigated: urlAfter !== urlBefore, openedTabIds };
 
     const inWindowRequests = this.store.requests({ since: t0, until: t1 });
+    for (const r of inWindowRequests) {
+      // The browser drops the navigation once it knows it is a download.
+      if (r.failed === undefined || !this.downloadUrls.has(r.url)) continue;
+      delete r.failed;
+      this.store.upsertRequest(r);
+    }
     // R16: recurrence detection only needs recent history, not the whole
     // session's request table; bound the lookback instead of loading
     // everything on every action.
@@ -867,7 +1005,8 @@ export class EngineCore implements Engine {
       this.store.setRequestAttribution(reqId, bucket === 'attributed' ? id : null, bucket);
     }
 
-    const inWindowEvents = this.store.events({ since: t0, until: t1 });
+    // What is attributed already is an earlier action's download that ended now.
+    const inWindowEvents = this.store.events({ since: t0, until: t1 }).filter((e) => e.actionId === null || e.actionId === id);
     const eventBuckets = new Map<number, EventBucket>();
     for (const ev of inWindowEvents) {
       // R7: a request/response/redirect/... event takes its request's own
@@ -901,6 +1040,12 @@ export class EngineCore implements Engine {
       .filter((e) => eventBuckets.get(e.id) === 'attributed')
       .map((e) => ({ ...e, actionId: id, bucket: 'attributed' as const }));
 
+    for (const e of attributedEvents) {
+      const key = e.data['key'] as number;
+      const download = e.type === 'download_start' ? this.downloads.get(key) : undefined;
+      if (download?.running) download.lateFor = id;
+    }
+
     const newElements = newInteractiveCount(beforeTree, afterTree);
 
     if (blocked) {
@@ -932,21 +1077,24 @@ export class EngineCore implements Engine {
     };
     if (ctx.target !== undefined) patch.target = ctx.target;
     if (ctx.targetName !== undefined) patch.targetName = ctx.targetName;
+    if (ctx.to !== undefined) patch.to = ctx.to;
+    // An alert asks nothing; the last question is the one that decided.
+    const asked = session.seenDialogs.slice(dialogsBefore).filter((d) => d.kind !== 'alert').at(-1);
+    if (asked !== undefined) patch.dialog = { action: asked.handled === 'accepted' ? 'accept' : 'dismiss', ...(asked.text === undefined ? {} : { text: this.secrets.mask(asked.text) }) };
     if (finalValue !== undefined) patch.value = finalSecret ? MASK : finalValue;
     if (error !== undefined) patch.error = this.secrets.mask(error);
     this.store.updateAction(id, patch);
     this.emitLifecycle('action_end', id, tabId, input.kind, input.source);
 
-    const recoveredFromCrash = session.consumeRecovered();
-    const recoveredFromRelaunch = this.consumeRelaunched();
-    const recoveredPrefix = recoveredFromRelaunch
+    const recovered = session.consumeRecovered();
+    const recoveredPrefix = this.consumeRelaunched()
       ? 'recovered: browser relaunched · '
-      : recoveredFromCrash
-        ? 'recovered: page crashed · '
-        : '';
+      : recovered === undefined
+        ? ''
+        : `${recovered} · `;
 
     if (error !== undefined) {
-      throw new RastroError(`${recoveredPrefix}${error}`, hint);
+      throw new RastroError(this.secrets.mask(`${recoveredPrefix}${error}`), hint);
     }
 
     // R6: `waitForQuiet` already tells us when it hit the ceiling instead of
@@ -955,18 +1103,20 @@ export class EngineCore implements Engine {
     const learned: string[] = [];
     const said = urlAfter === urlBefore ? newText(beforeTree, afterTree) : '';
     if (said) learned.push(said);
-    if ((input.kind === 'fill' || input.kind === 'type') && input.ref !== undefined && !finalSecret) {
-      const field = findRef(afterTree, input.ref);
-      if (field) {
-        const now = field.text ?? '';
-        const typed = String(finalValue ?? '');
-        learned.push(input.kind === 'fill' && now !== typed ? `field now holds «${now}», not «${typed}»` : `= «${now}»`);
-      }
-    }
     if (ctx.note !== undefined) learned.push(ctx.note);
+    if (asked?.handled === 'dismissed') learned.push(asked.kind === 'prompt' ? 'to answer: rastro dialog accept <text>, then repeat' : 'to say yes: rastro dialog accept, then repeat');
+    learned.push(...this.notices.splice(0));
     const line = withWindowCutNote(formatSummary(id, summary, { base: urlBefore }), timedOut, this.config.maxWindowMs);
     const text = this.secrets.mask(learned.length === 0 ? line : `${line.replace(' · no effects', '')} · ${learned.join(' · ')}`);
-    return { text: `${lateNote}${recoveredPrefix}${text}`, data: this.maskData({ action: id, summary }) };
+    const data: ActOutcome = { action: id, summary, ...(ctx.note === undefined ? {} : { note: ctx.note }) };
+    return { text: `${news}${lateNote}${recoveredPrefix}${text}`, data: this.maskData(data) };
+  }
+
+  /** Headers of the document `page` is showing. */
+  private documentHeaders(page: Page): Record<string, string> | undefined {
+    const url = page.url().split('#')[0];
+    const doc = this.store.requests({ since: Math.max(0, this.now() - 60_000) }).filter((r) => r.isNavigation && r.url.split('#')[0] === url).at(-1);
+    return doc?.responseHeaders && Object.fromEntries(Object.entries(doc.responseHeaders).map(([k, v]) => [k.toLowerCase(), v]));
   }
 
   /** Requests that started after the last action's window closed and before this action: one-shot ones are its late effects. */
@@ -996,69 +1146,116 @@ export class EngineCore implements Engine {
   }
 
   async act(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    const params = parse(ActParamsSchema, rawParams);
-    return this.runAction({
-      kind: params.kind,
+    return this.runAct(parse(ActParamsSchema, rawParams), false);
+  }
+
+  private async runAct(given: ActParams, quick: boolean): Promise<RpcResult> {
+    // `press - Enter`: the page itself, wherever the focus is.
+    const params: ActParams = given.ref === '-' ? { ...given, ref: undefined } : given;
+    checkActParams(params);
+    const label = params.ref ?? (params.text === undefined ? undefined : targetLabel(params));
+    const input: RunActionInput = {
+      // Emptying a field is filling it with nothing, for a flow as well.
+      kind: params.kind === 'clear' ? 'fill' : params.kind,
       source: 'agent',
       ref: params.ref,
-      value: params.value,
+      value: params.kind === 'clear' ? '' : params.value,
       secret: params.secret,
+      quick,
+      record: {
+        ...(params.values ? { values: params.secret ? params.values.map(() => MASK) : params.values } : {}),
+        ...(params.button ? { button: params.button } : {}),
+        ...(params.modifiers ? { modifiers: params.modifiers } : {}),
+        ...(params.until ? { until: params.until } : {}),
+      },
+      ...(label === undefined ? {} : { label }),
+      ...answerOf(params),
       perform: async (page, ctx) => {
-        const locator = await this.resolveRef(page, params.ref);
-        const node = findRef(ctx.beforeTree, params.ref);
-        ctx.targetName = node?.name ?? '';
-        try {
-          ctx.target = await captureBundle(locator, node ?? undefined);
-        } catch {
-          // best effort: an unresolvable bundle just means detail()/flows lose a fallback locator.
-        }
-        if (ctx.target?.inputType === 'password') ctx.secret = true;
-
-        const timeout = this.config.timeoutMs;
-        switch (params.kind) {
-          case 'click':
-            await locator.click({ timeout });
-            break;
-          case 'dblclick':
-            await locator.dblclick({ timeout });
-            break;
-          case 'fill':
-            await locator.fill(params.value ?? '', { timeout });
-            break;
-          case 'type':
-            await locator.pressSequentially(params.value ?? '', { timeout });
-            break;
-          case 'press':
-            await locator.press(params.value ?? '', { timeout });
-            break;
-          case 'select':
-            // Playwright waits the full timeout for an option that will never
-            // appear, then reports only that it timed out. For an agent that is
-            // 30 seconds and no idea what to try next, so check the options
-            // first and say what they are.
-            await selectOption(locator, params.value ?? '', timeout);
-            break;
-          case 'check':
-            await locator.check({ timeout });
-            break;
-          case 'uncheck':
-            await locator.uncheck({ timeout });
-            break;
-          case 'hover':
-            await locator.hover({ timeout });
-            break;
-          case 'scroll':
-            await locator.scrollIntoViewIfNeeded({ timeout });
-            break;
-          case 'upload': {
-            const filePath = params.value ?? '';
-            this.assertUploadAllowed(filePath);
-            await locator.setInputFiles(filePath, { timeout });
-            break;
+        let locator: Locator | undefined;
+        if (params.ref !== undefined) locator = await this.resolveRef(page, params.ref);
+        else if (params.text !== undefined) locator = await locateByText(page, params.text, params.kind);
+        if (locator !== undefined) {
+          const node = params.ref === undefined ? null : findRef(ctx.beforeTree, params.ref);
+          ctx.targetName = node ? nameOf(node) : (params.text ?? this.extraRefs.get(params.ref!)?.text ?? '');
+          try {
+            ctx.target = await captureBundle(locator, node ?? undefined);
+          } catch {
+            // best effort: an unresolvable bundle just means detail()/flows lose a fallback locator.
           }
+          if (ctx.target?.inputType === 'password') ctx.secret = true;
+          // Registered before it is typed: an error message can quote it.
+          if (ctx.secret && ctx.value) this.secrets.add(ctx.value);
         }
+        const done = await performAct({
+          page,
+          params,
+          locator,
+          resolve: (ref) => this.resolveRef(page, ref),
+          assertUploadAllowed: (path) => {
+            this.assertUploadAllowed(path);
+          },
+          secret: ctx.secret,
+          timeout: this.config.timeoutMs,
+        });
+        if (done.note !== undefined) ctx.note = done.note;
+        if (done.after) ctx.after = done.after;
+        if (done.to) ctx.to = done.to;
+      },
+    };
+    return this.runAction(input);
+  }
+
+  /** Several fields, and the button that sends them, in one call. */
+  async fillForm(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(FillFormSchema, rawParams);
+    const page = await this.ensureAlive();
+    await this.takeTree(page);
+    return fillForm(params, {
+      locate: async (ref) => this.resolveRef(await this.ensureAlive(), ref),
+      act: async (act, quick) => {
+        const { text, data } = await this.runAct(act, quick);
+        return { text, outcome: data as ActOutcome };
       },
     });
+  }
+
+  async steps(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    return runSteps(parse(StepsSchema, rawParams), (method, params) => this[method](params));
+  }
+
+  async wait(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(WaitParamsSchema, rawParams);
+    let page = await this.ensureAlive();
+    if (params.ref !== undefined) await this.takeTree(page);
+    const since = this.store.lastAction()?.t0 ?? 0;
+    const reached = await waitFor(params, {
+      page: () => (page = this.session?.activePage() ?? page),
+      resolve: (p, ref) => this.resolveRef(p, ref),
+      downloads: () => {
+        const all = [...this.downloads.values()];
+        return { running: all.filter((d) => d.running).length, ended: all.filter((d) => (d.endedAt ?? -1) >= since).length };
+      },
+      now: () => this.now(),
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    });
+    return { text: `${this.pendingNews()}${this.secrets.mask(reached)}`, data: { reached: this.secrets.mask(reached), url: this.maskData(page.url()) } };
+  }
+
+  /** Arms the answer to what the next action asks, or tells what was asked. */
+  async dialog(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(DialogSchema, rawParams);
+    const session = this.requireSession();
+    if (params.answer === undefined) {
+      if (params.text !== undefined) throw new RastroError('a text only goes with accept');
+      const seen = session.seenDialogs.slice(-5).map((d) => describeDialog({ ...d }));
+      const armed = this.armedDialog === undefined ? 'nothing armed' : `next action: ${this.armedDialog.action}`;
+      const text = `${armed} · otherwise questions are ${session.dialogs === 'accept' ? 'accepted' : 'dismissed'}${seen.length === 0 ? ' · no dialogs so far' : `\n${seen.join('\n')}`}`;
+      return { text: this.secrets.mask(text), data: this.maskData({ armed: this.armedDialog ?? null, policy: session.dialogs, seen: session.seenDialogs.slice(-5) }) };
+    }
+    if (params.answer === 'dismiss' && params.text !== undefined) throw new RastroError('a text only goes with accept');
+    this.armedDialog = { action: params.answer, ...(params.text === undefined ? {} : { text: params.text }) };
+    const what = params.answer === 'accept' ? `accepted${params.text === undefined ? '' : ` with ${quote(params.text)}`}` : 'dismissed';
+    return { text: this.secrets.mask(`what the next action asks will be ${what}: repeat it now`), data: this.maskData({ armed: this.armedDialog }) };
   }
 
   /** S7: a page (hostile or not) can point `upload` anywhere on disk it can
@@ -1132,7 +1329,10 @@ export class EngineCore implements Engine {
     const belongsToAction = <T extends { actionId: number | null; tabId: string }>(rec: T): boolean =>
       rec.actionId === action.id || (rec.actionId === null && rec.tabId === action.tabId);
     const requests = this.store.requests({ since, until }).filter(belongsToAction);
-    const events = this.store.events({ since, until }).filter(belongsToAction);
+    const inWindow = this.store.events({ since, until }).filter(belongsToAction);
+    // Its download may have ended long after its window closed.
+    const later = this.store.events({ actionId: action.id }).filter((e) => e.t > until);
+    const events = [...inWindow, ...later];
     const text = formatEffects(
       {
         action,
@@ -1164,7 +1364,6 @@ export class EngineCore implements Engine {
     if (params.action !== undefined) query.actionId = params.action;
     if (params.since !== undefined) query.since = params.since;
     if (params.type?.length) query.types = params.type as EventType[];
-    if (params.limit !== undefined) query.limit = params.limit;
 
     // R8: filtering with `buckets: ['attributed', 'unattributed']` drops a
     // row whose bucket is still SQL NULL (never fell inside any action's
@@ -1172,6 +1371,8 @@ export class EngineCore implements Engine {
     // post-filter instead so null/unattributed both show by default.
     let events = this.store.events(query);
     if (!params.bg) events = events.filter((e) => e.bucket !== 'background');
+    // The last ones, as in `history`: what just happened is what gets asked.
+    if (params.limit !== undefined) events = events.slice(-params.limit);
 
     const actions = this.store.actions();
     const requests = new Map(this.store.requests().map((r) => [r.id, r]));
@@ -1243,11 +1444,14 @@ export class EngineCore implements Engine {
   }
 
   async console(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    const params = parse(z.object({ errors: z.boolean().optional(), limit: z.number().optional() }), rawParams);
+    const params = parse(z.object({ errors: z.boolean().optional(), limit: z.number().optional(), all: z.boolean().optional() }), rawParams);
     let events = this.store.events({ types: ['console', 'exception'] });
     if (params.errors) events = events.filter((e) => e.type === 'exception' || e.data.level === 'error');
+    const last = this.store.lastAction();
+    if (!params.all && last) events = events.filter((e) => e.t >= last.t0);
     if (params.limit !== undefined) events = events.slice(-params.limit);
-    return { text: formatConsole(events, this.secrets), data: events };
+    const none = `nothing in the console${params.all || !last ? '' : ` since #${String(last.id)} (--all for the whole session)`}`;
+    return { text: events.length === 0 ? none : formatConsole(events, this.secrets), data: this.maskData(events) };
   }
 
   async cookies(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1288,6 +1492,7 @@ export class EngineCore implements Engine {
       if (!tab) throw new RastroError(`no tab ${params.close}`, 'run rastro tabs');
       if (session.allTabs().length === 1) throw new RastroError('cannot close the last tab', 'use rastro close');
       await tab.page.close();
+      this.notices.splice(0); // the list below says it
       if (session.activeTabId === tab.id) {
         const next = session.allTabs().find((t) => t.id !== tab.id);
         if (next) session.activeTabId = next.id;
@@ -1301,7 +1506,7 @@ export class EngineCore implements Engine {
         active: t.id === session.activeTabId,
       })),
     );
-    return { text: formatTabs(tabs), data: tabs };
+    return { text: this.secrets.mask(formatTabs(tabs)), data: this.maskData(tabs) };
   }
 
   async eval(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1312,7 +1517,10 @@ export class EngineCore implements Engine {
       const locator = await this.resolveRef(page, params.ref);
       result = await locator.evaluate(new Function('el', `return (${params.expr});`) as (el: Element) => unknown);
     } else {
-      result = await page.evaluate(params.expr);
+      result = await page.evaluate(params.expr).catch((err: unknown) => {
+        // The first line says what broke; the rest is a stack of the tool's own.
+        throw new RastroError(this.secrets.mask(quote((err instanceof Error ? err.message : String(err)).split('\n')[0]!.replace(/^page\.evaluate: /, ''), 300).slice(1, -1)));
+      });
     }
     // No truncation here: the CLI already spills anything over 4 KB to a 0600
     // file. Cutting at 1 KB in the engine silently ate the tail of any real

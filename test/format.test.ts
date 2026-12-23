@@ -150,7 +150,7 @@ describe('buildSummary + formatSummary — normative examples', () => {
       hiddenUnattributed: 0,
       newElements: 0,
     });
-    expect(formatSummary(1, summary)).toBe('#1 · opened tab t2');
+    expect(formatSummary(1, summary)).toBe('#1 · opened tab t2 (rastro tabs --select t2)');
   });
 
   test('blocked write summary: 1 write blocked (shop.test)', () => {
@@ -359,9 +359,9 @@ describe('formatEffects', () => {
       event({ type: 'cookie_diff', data: { added: ['session'], changed: ['csrf'], removed: ['old'] } }),
       event({ type: 'storage_diff', data: { area: 'local', added: ['key'], changed: [], removed: [] } }),
       event({ type: 'console', data: { level: 'error', text: 'Cannot read cart', url: 'https://x/panel.js', line: 88 } }),
-      event({ type: 'dialog', data: { message: '¿Seguro?', handled: 'accepted' } }),
+      event({ type: 'dialog', data: { kind: 'confirm', message: '¿Seguro?', handled: 'accepted' } }),
       event({ type: 'tab_open', data: { tabId: 't2', url: 'https://example.test/help' } }),
-      event({ type: 'download', data: { filename: 'factura.pdf', path: '/tmp/factura.pdf' } }),
+      event({ type: 'download', data: { filename: 'factura.pdf', path: '/tmp/factura.pdf', size: 2048 } }),
       event({ type: 'blocked_write', data: { method: 'POST', url: 'https://shop.test/api/buy', host: 'shop.test' } }),
       event({ type: 'dom_delta', data: { added: 12, removed: 3, attributes: 0 } }),
     ];
@@ -374,9 +374,9 @@ describe('formatEffects', () => {
         'cook +session ~csrf -old',
         'stor local +key',
         'cons error «Cannot read cart» panel.js:88',
-        'dlg  «¿Seguro?» accepted',
+        'dlg  confirm «¿Seguro?» accepted',
         'tab  t2 → /help',
-        'dl   «factura.pdf»',
+        'dl   «/tmp/factura.pdf» 2.0 KB',
         'blk  POST shop.test/api/buy',
         'dom  +12 -3 nodes',
       ].join('\n'),
@@ -554,14 +554,14 @@ describe('toCurl', () => {
 });
 
 describe('formatConsole', () => {
-  test('one error per line: «text» file:line', () => {
+  test('one message per line: level «text» file:line', () => {
     const events: TraceEvent[] = [
       event({ type: 'console', data: { level: 'error', text: 'Cannot read cart', url: 'https://x/panel.js', line: 88 } }),
-      event({ type: 'console', data: { level: 'log', text: 'ignored' } }),
+      event({ type: 'console', data: { level: 'log', text: 'ready' } }),
       event({ type: 'exception', data: { text: 'boom', url: 'https://x/app.js', line: 1 } }),
     ];
     const text = formatConsole(events, new SecretRegistry());
-    expect(text).toBe(['error «Cannot read cart» panel.js:88', 'error «boom» app.js:1'].join('\n'));
+    expect(text).toBe(['error «Cannot read cart» panel.js:88', 'log «ready»', 'error «boom» app.js:1'].join('\n'));
   });
 });
 
