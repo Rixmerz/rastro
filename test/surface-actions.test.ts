@@ -86,6 +86,9 @@ const ACTIONS: Record<ActKind, () => Promise<void>> = {
     await at('/form');
     const res = await e.act({ kind: 'type', ref: await ref('textbox', 'Name'), value: 'abc' });
     expect(res.text).toContain('= «abc»');
+    // After what is there, also when the field had lost the focus.
+    await e.eval({ expr: 'document.activeElement.blur()' });
+    expect((await e.act({ kind: 'type', ref: await ref('textbox', 'Name'), value: 'def' })).text).toContain('= «abcdef»');
   },
   press: async () => {
     await at('/keys');

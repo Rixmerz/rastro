@@ -418,6 +418,18 @@ export async function performAct(input: PerformInput): Promise<Performed> {
       return { after: () => echo(locator, value, input.secret) };
     }
     case 'type':
+      // A field focused by code has its caret at the start: typing goes on
+      // after what it holds, unless somebody is already writing in it.
+      await locator.evaluate((el) => {
+        if (el === el.ownerDocument.activeElement || !('value' in el)) return;
+        const field = el as HTMLInputElement;
+        field.focus();
+        try {
+          field.setSelectionRange(field.value.length, field.value.length);
+        } catch {
+          // Number, email and date fields have no caret to move.
+        }
+      }, undefined, { timeout });
       await insist((t) => locator.pressSequentially(first, { timeout: t }), timeout);
       return { after: () => echo(locator, undefined, input.secret, first) };
     case 'press':

@@ -7,7 +7,7 @@ import { basename, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { EngineCore } from '../src/engine/engine.ts';
 import { detectBlocked } from '../src/engine/blocked.ts';
-import { startSurfaceServer, WALLS, type SurfaceServer } from './fixtures/surface-pages.ts';
+import { NAMES, startSurfaceServer, WALLS, type SurfaceServer } from './fixtures/surface-pages.ts';
 
 let home: string;
 let server: SurfaceServer;
@@ -139,6 +139,21 @@ describe('view', () => {
     const id = /\[(\S+)\] button/.exec(await view())![1]!;
     expect((await e.detail({ ref: id })).text).toContain(`«${long}»`);
   });
+});
+
+describe('names that are in the children', () => {
+  test.each(NAMES.map(([html, shown], n) => ({ n, html, shown })))('$html', async ({ n, shown }) => {
+    await at(`/names?n=${String(n)}`);
+    expect(await view()).toContain(shown);
+  });
+});
+
+test('a PDF is not an empty page: read says where the file is', async () => {
+  await at('/doc.pdf');
+  const { text } = await e.read({});
+  expect(text).toMatch(/PDF/);
+  const path = /(\/\S+\.pdf)(?=[\s»]|$)/m.exec(text.replaceAll(server.origin, ''))?.[1];
+  expect(readFileSync(path!, 'utf8').startsWith('%PDF-1.4'), text).toBe(true);
 });
 
 test('read keeps empty cells, images, frames and shadow roots, and says what it cannot read', async () => {
