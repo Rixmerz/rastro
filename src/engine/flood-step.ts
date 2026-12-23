@@ -109,15 +109,33 @@ async function pageFacts(page: Page): Promise<PageFacts> {
         anchors,
         heading: (h?.textContent ?? '').trim().slice(0, 120),
         scrolls: (document.scrollingElement?.scrollHeight ?? 0) > innerHeight * 1.3,
-        login: Array.from(document.querySelectorAll('input[type=password]')).some(visible),
+        // One password and hardly anything else is a login; two are a sign-up,
+        // and a page full of forms is itself.
+        login:
+          Array.from(document.querySelectorAll('input[type=password]')).filter(visible).length === 1 &&
+          Array.from(document.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button]), select, textarea')).filter(visible).length <= 3,
       };
     })
     .catch(() => ({ anchors: [], heading: '', scrolls: false, hidden: [], concealed: [], login: false }));
 }
 
+/** `href` as written → where it goes, for the links inside iframes: the page's
+ * own address is not what they are relative to. */
+async function frameLinks(page: Page, tree: AriaNode[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (page.frames().length < 2 || !interactiveItems(tree).some((e) => /^f\d+e/.test(e.ref))) return out;
+  for (const frame of page.frames().slice(1, 20)) {
+    const links = await frame
+      .evaluate(() => Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'), (a) => [a.getAttribute('href') ?? '', a.href] as const).slice(0, 500))
+      .catch(() => []);
+    for (const [written, href] of links) if (!out.has(written)) out.set(written, href);
+  }
+  return out;
+}
+
 const SCROLL_KEY = 'scroll|page bottom|page|0';
 
-function describeTree(rawUrl: string, title: string, tree: AriaNode[], facts: PageFacts): Described {
+function describeTree(rawUrl: string, title: string, tree: AriaNode[], facts: PageFacts, framed: Map<string, string> = new Map()): Described {
   const withRefs = elementKeys(interactiveItems(tree, { clickables: true }));
   let url = rawUrl;
   try {
@@ -132,7 +150,7 @@ function describeTree(rawUrl: string, title: string, tree: AriaNode[], facts: Pa
   for (const el of withRefs) {
     if (el.url === undefined || el.url === '#' || /^javascript:/i.test(el.url)) continue;
     try {
-      el.url = new URL(el.url, url).href;
+      el.url = (/^f\d+e/.test(el.ref) ? framed.get(el.url) : undefined) ?? new URL(el.url, url).href;
     } catch {
       // not a URL; left as written
     }
@@ -517,9 +535,10 @@ async function takeStep(core: EngineCore, params: z.infer<typeof StepParamsSchem
 
   const describe = async (): Promise<Described> => {
     const { url, title, tree } = await core.snapshotNow();
-    const view = describeTree(url, title, tree, await pageFacts(core.session!.activePage()));
-    const page = url.split('#')[0];
-    const loaded = requests.findLast((r) => r.resourceType === 'document' && r.status !== undefined && r.url.split('#')[0] === page);
+    const page = core.session!.activePage();
+    const view = describeTree(url, title, tree, await pageFacts(page), await frameLinks(page, tree));
+    const address = url.split('#')[0];
+    const loaded = requests.findLast((r) => r.resourceType === 'document' && r.status !== undefined && r.url.split('#')[0] === address);
     if (loaded) view.status = loaded.status!;
     return view;
   };

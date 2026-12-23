@@ -120,6 +120,9 @@ export function dangerInUrl(url: string): string | undefined {
     const found = dangerousToken(tokens(part));
     if (found !== undefined) return found;
   }
+  // `/cart/add/7`: the verb and its object in two segments.
+  const split = segments.findIndex((seg, i) => DANGER_PAIR.test(`${seg} ${segments[i + 1] ?? ''}`.toLowerCase()));
+  if (split >= 0) return `${segments[split]!}/${segments[split + 1]!}`;
   const acts = (word: string): boolean => DANGER_ON_AN_OBJECT.test(word);
   const at = segments.findIndex(acts);
   if (at > 0 && /\d/.test(segments[at - 1]!)) return segments[at];

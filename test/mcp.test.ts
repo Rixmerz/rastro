@@ -372,7 +372,7 @@ steps:
 
 describe('flood tools', () => {
   test('rastro_flood_map reads the overview and one endpoint; status says it is finished', async () => {
-    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true }, ['flood-shop-w1']);
+    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true, hosts: [] }, ['flood-shop-w1']);
     map.status = 'done';
     addEndpoint(
       map,
