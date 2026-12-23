@@ -41,11 +41,7 @@ export interface RoutineResult {
   verified: boolean;
 }
 
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-
-export function isWriteMethod(method: string): boolean {
-  return !READ_METHODS.has(method.toUpperCase());
-}
+export { isWriteMethod } from '../security/rules.ts';
 
 export function pathOf(url: string): string {
   try {

@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, test } from 'vitest';
-import { allowlistHost, hostAllowed, toNavigableUrl } from '../src/core/target.ts';
+import { hostAllowed, toNavigableUrl } from '../src/core/target.ts';
 import { RastroError } from '../src/core/types.ts';
 import { parseViewport } from '../src/engine/viewport.ts';
 
@@ -56,14 +56,6 @@ describe('toNavigableUrl', () => {
 });
 
 describe('allowlist entries', () => {
-  test('a scheme, port or path is dropped down to the host', () => {
-    expect(allowlistHost('localhost:3000')).toBe('localhost');
-    expect(allowlistHost('http://localhost:3000/app')).toBe('localhost');
-    expect(allowlistHost('Example.COM./x')).toBe('example.com');
-    expect(allowlistHost('[::1]:8080')).toBe('[::1]');
-    expect(allowlistHost('*')).toBe('*');
-  });
-
   test('a write to localhost passes an allowlist written with the port', () => {
     expect(hostAllowed('localhost', ['localhost:3000'])).toBe(true);
     expect(hostAllowed('127.0.0.1', ['http://127.0.0.1:5173'])).toBe(true);

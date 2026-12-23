@@ -13,6 +13,7 @@ import { compileRecipe, NotLinkable } from '../link/compile.ts';
 import { recipeHosts, recipePathFor, stringifyRecipe, type RecipeOutput } from '../link/recipe.ts';
 import { resolveRunValues } from '../routines/params.ts';
 import { contentHash } from '../routines/state.ts';
+import { isWriteMethod } from '../security/rules.ts';
 import type { EngineCore } from './engine.ts';
 import { keepPrevious } from './flows.ts';
 import { runRoutineInBrowser } from './routine-run.ts';
@@ -154,8 +155,8 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   writeFileSync(out, stringifyRecipe(recipe), { mode: 0o600 });
   await core.exportCookieJar(recipeHosts(recipe));
 
-  if (flow.tool && flow.tool.effect !== 'read' && !recipe.requests.some((r) => !['GET', 'HEAD', 'OPTIONS'].includes(r.method))) { rmSync(out, { force: true }); throw new RastroError('not linkable: the routine writes but its recipe would send no write', 'the flow keeps running in the browser'); }
-  const writes = recipe.requests.filter((r) => !['GET', 'HEAD', 'OPTIONS'].includes(r.method)).length;
+  if (flow.tool && flow.tool.effect !== 'read' && !recipe.requests.some((r) => isWriteMethod(r.method))) { rmSync(out, { force: true }); throw new RastroError('not linkable: the routine writes but its recipe would send no write', 'the flow keeps running in the browser'); }
+  const writes = recipe.requests.filter((r) => isWriteMethod(r.method)).length;
   const extracted = recipe.requests.flatMap((r) => Object.keys(r.extract ?? {}));
   const lines = [
     `linked ${recipe.requests.length} requests (${writes} writes) from actions #${first}-#${last}`,

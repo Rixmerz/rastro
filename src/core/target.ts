@@ -1,10 +1,8 @@
 // What a person types as a place to open, turned into a URL the browser takes.
 //
 // `page.goto` only accepts absolute URLs: `example.com`, `./index.html` and
-// `/home/me/site/index.html` all fail with "Cannot navigate to invalid URL",
-// and `--allow-write localhost:3000` never matched the `localhost` a request
-// reports as its host. Both are normalised here, in one place for the CLI,
-// the MCP server and the engine.
+// `/home/me/site/index.html` all fail with "Cannot navigate to invalid URL".
+// Normalised here, in one place for the CLI, the MCP server and the engine.
 
 import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -68,41 +66,4 @@ export function toNavigableUrl(raw: string, cwd?: string): string {
   return `${isLocalHost(host) ? 'http' : 'https'}://${input}`;
 }
 
-/**
- * The bare host of an allowlist entry, the way `URL.hostname` reports a
- * request's: `http://localhost:3000/app`, `localhost:3000` and `LOCALHOST.`
- * are all `localhost`. `*` is kept as is.
- */
-export function allowlistHost(raw: string): string {
-  let entry = raw.trim().toLowerCase();
-  if (entry === '*') return entry;
-  if (entry.includes('://')) {
-    try {
-      entry = new URL(entry).hostname;
-    } catch {
-      return '';
-    }
-  } else {
-    entry = entry.split(/[/?#]/, 1)[0] ?? '';
-    entry = entry.startsWith('[') ? entry.slice(0, entry.indexOf(']') + 1) : (entry.split(':')[0] ?? '');
-  }
-  return entry.endsWith('.') ? entry.slice(0, -1) : entry;
-}
-
-/**
- * `host` matches the allowlist exactly or as a subdomain; `*` allows any
- * host. An empty host or an empty/blank allowlist entry never matches
- * anything (S10) — otherwise `host.endsWith('.' + '')` is true for every
- * host, silently turning `['']` into an allow-all.
- */
-export function hostAllowed(host: string, allowlist: string[]): boolean {
-  if (allowlist.includes('*')) return true;
-  const normalizedHost = allowlistHost(host);
-  if (!normalizedHost) return false;
-  return allowlist.some((raw) => {
-    if (!raw) return false;
-    const allowed = allowlistHost(raw);
-    if (!allowed || allowed === '*') return false;
-    return normalizedHost === allowed || normalizedHost.endsWith(`.${allowed}`);
-  });
-}
+export { hostAllowed } from '../security/rules.ts';
