@@ -9,6 +9,9 @@ import type { ActionKind, ActionRecord, LocatorBundle, RequestRecord } from '../
 import { toNavigableUrl } from '../core/target.ts';
 import { isSensitiveFieldName } from '../security/redact.ts';
 import { isCredentialField, plainWords } from './credentials.ts';
+import { parseRequestPattern, pathnameOf } from './request-pattern.ts';
+
+export { matchesRequestPattern, parseRequestPattern, type RequestPattern } from './request-pattern.ts';
 
 export type Target = LocatorBundle;
 
@@ -44,6 +47,8 @@ export interface CaptureSpec {
   request: string;
   json?: string;
   fields?: Record<string, string>;
+  /** Follow the list to its next pages, up to this many in all. */
+  pages?: number;
 }
 
 /** How the question a step opens (confirm, prompt, leave page) is answered; `accept` with a text fills a prompt. */
@@ -394,7 +399,7 @@ function parseRead(raw: unknown, path: string): ReadSpec {
 
 function parseCapture(raw: unknown, path: string): CaptureSpec {
   const obj = requireObject(raw, path);
-  const extra = Object.keys(obj).find((k) => !['request', 'json', 'fields'].includes(k));
+  const extra = Object.keys(obj).find((k) => !['request', 'json', 'fields', 'pages'].includes(k));
   if (extra) throw new Error(`${path}: unknown field ${extra}`);
   const request = parseStringValue(obj['request'], `${path}.request`);
   try {
@@ -403,6 +408,10 @@ function parseCapture(raw: unknown, path: string): CaptureSpec {
     throw new Error(`${path}.request: ${(err as Error).message}`, { cause: err });
   }
   const spec: CaptureSpec = { request };
+  if (obj['pages'] !== undefined) {
+    if (typeof obj['pages'] !== 'number' || !Number.isInteger(obj['pages']) || obj['pages'] < 1 || obj['pages'] > 200) throw new Error(`${path}.pages: expected a whole number from 1 to 200`);
+    spec.pages = obj['pages'];
+  }
   if (obj['json'] !== undefined) spec.json = parseStringValue(obj['json'], `${path}.json`);
   if (obj['fields'] !== undefined) {
     const fields = requireObject(obj['fields'], `${path}.fields`);
@@ -669,71 +678,6 @@ export function visitStepTexts(step: FlowStep, visit: (text: string) => void): v
   const { then, else: otherwise } = step as { then?: FlowStep[]; else?: FlowStep[] };
   walk(Object.entries(step).filter(([key]) => !['id', 'note', 'then', 'else'].includes(key)).map(([, v]) => v as unknown));
   for (const inner of [...(then ?? []), ...(otherwise ?? [])]) visitStepTexts(inner, visit);
-}
-
-// ---------------------------------------------------------------------------
-// Request patterns: "METHOD /path STATUS" where STATUS is a 3-digit code or
-// a status class ("2xx"). Path may contain "*" as a glob wildcard.
-// ---------------------------------------------------------------------------
-
-export interface RequestPattern {
-  method: string;
-  path: string;
-  status: { exact?: number; klass?: 1 | 2 | 3 | 4 | 5 };
-}
-
-export function parseRequestPattern(pattern: string): RequestPattern {
-  const parts = pattern.trim().split(/\s+/);
-  if (parts.length !== 3) throw new Error(`invalid request pattern: ${pattern}`);
-  const [method, path, statusToken] = parts as [string, string, string];
-
-  const klassMatch = /^([1-5])xx$/.exec(statusToken);
-  if (klassMatch) {
-    return { method: method.toUpperCase(), path, status: { klass: Number(klassMatch[1]) as 1 | 2 | 3 | 4 | 5 } };
-  }
-  if (/^\d{3}$/.test(statusToken)) {
-    return { method: method.toUpperCase(), path, status: { exact: Number(statusToken) } };
-  }
-  throw new Error(`invalid request pattern status: ${pattern}`);
-}
-
-function globToRegExp(glob: string): RegExp {
-  const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`);
-}
-
-function pathnameOf(url: string): string {
-  try {
-    return new URL(url).pathname;
-  } catch {
-    return url;
-  }
-}
-
-export function matchesRequestPattern(
-  pattern: string,
-  request: { method: string; url: string; status?: number },
-): boolean {
-  const parsed = parseRequestPattern(pattern);
-  if (parsed.method !== request.method.toUpperCase()) return false;
-
-  // A pattern with a query is matched against path and query: many APIs put
-  // the operation there (`service.svc?action=GetItem`).
-  let pathname = pathnameOf(request.url);
-  if (parsed.path.includes('?')) {
-    try {
-      const u = new URL(request.url);
-      pathname = u.pathname + u.search;
-    } catch {
-      // keep the bare path
-    }
-  }
-  const pathMatches = parsed.path.includes('*') ? globToRegExp(parsed.path).test(pathname) : pathname === parsed.path;
-  if (!pathMatches) return false;
-
-  if (request.status === undefined) return false;
-  if (parsed.status.exact !== undefined) return request.status === parsed.status.exact;
-  return Math.floor(request.status / 100) === parsed.status.klass;
 }
 
 // ---------------------------------------------------------------------------

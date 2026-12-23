@@ -118,7 +118,10 @@ describe('daemon lifecycle', () => {
     await call(session, 'view', {}, { spawn: false });
     expect((await call(session, 'view', {}, { spawn: false })).text).toContain('view');
     expect(child.exitCode).toBeNull();
-    child.unref();
+    // And once closed, its process ends: nothing may keep it around.
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    await call(session, 'close', {}, { spawn: false });
+    expect(await exited).toBe(0);
   });
 
   test('socket file is created with mode 0600', async () => {

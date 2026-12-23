@@ -413,6 +413,7 @@ export function exportNotes(flow: Flow): string[] {
   const notes: string[] = [];
   for (const step of allSteps(flow.steps)) {
     const kind: StepKind = stepKind(step);
+    if (kind === 'capture' && ((step as unknown as { capture: CaptureSpec }).capture.pages ?? 1) > 1) notes.push(`capture ${step.as!}: the spec reads the first page only`);
     if (kind !== 'read') continue;
     const { find, max, region } = (step as unknown as { read: ReadSpec }).read;
     if (find !== undefined || max !== undefined || (region !== undefined && region !== 'main')) notes.push(`read ${step.as!}: the spec reads the whole text, without region, find or max`);

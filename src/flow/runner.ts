@@ -18,6 +18,7 @@ import { pageShows } from '../engine/wait.ts';
 import { resolveBundle } from '../perception/locators.ts';
 import { readText } from '../perception/read.ts';
 import { project, selectJson } from './json-path.ts';
+import { captureMorePages } from './pages.ts';
 import { quote } from '../format/text.ts';
 import type { Session } from '../engine/session.ts';
 import type { SecretRegistry } from '../security/redact.ts';
@@ -353,6 +354,15 @@ async function runCapture(ctx: RunCtx, step: FlowStep, label: string): Promise<S
         json = JSON.parse(body?.toString('utf8') ?? '');
       } catch {
         return { ok: false, message: `capture ${step.as!}: ${match.id} did not answer JSON` };
+      }
+      if (spec.pages !== undefined && spec.pages > 1) {
+        try {
+          const more = await captureMorePages(requirePage(ctx.core), match, json, spec.pages, ctx.core.timeoutMs);
+          json = more.json;
+          if (more.note) ctx.lines.push(`[${label}] capture ${step.as!}: ${more.note}`);
+        } catch (err) {
+          return { ok: false, message: `capture ${step.as!}: ${err instanceof Error ? err.message : String(err)}` };
+        }
       }
       let value = spec.json === undefined ? json : selectJson(json, spec.json);
       if (value === undefined) return { ok: false, message: `capture ${step.as!}: ${spec.json!} selected nothing in ${match.id}` };

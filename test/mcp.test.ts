@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpServer, routineToolsOf } from '../src/mcp/server.ts';
+import { recordLinkRun } from '../src/routines/link-state.ts';
 import { contentHash, markVerified } from '../src/routines/state.ts';
 import { stringifyRecipe } from '../src/link/recipe.ts';
 import { createServer } from 'node:http';
@@ -353,7 +354,8 @@ steps:
         requests: [{ id: 'q1', method: 'GET', url: `http://127.0.0.1:${port}/new`, query: [{ name: 't', value: '{{title}}' }], expect: '2xx' }],
       });
       writeFileSync(join(flowsDir(), 'add-note.link.yaml'), recipeText);
-      markVerified(contentHash(recipeText), join(flowsDir(), 'add-note.link.yaml'), 'verified-links');
+      recordLinkRun(contentHash(recipeText), { title: 'a', count: '1' });
+      recordLinkRun(contentHash(recipeText), { title: 'b', count: '2' });
 
       const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hola' } });
       expect(result.isError).toBeFalsy();
@@ -384,7 +386,7 @@ steps:
 
 describe('flood tools', () => {
   test('rastro_flood_map reads the overview and one endpoint; status says it is finished', async () => {
-    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true }, ['flood-shop-w1']);
+    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true, hosts: [] }, ['flood-shop-w1']);
     map.status = 'done';
     addEndpoint(
       map,

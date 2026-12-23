@@ -16,7 +16,7 @@ import { ensurePrivateDir } from '../core/paths.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import { buildSummary } from '../format/summary.ts';
 import { quote } from '../format/text.ts';
-import { denyUrl } from '../flood/policy.ts';
+import { dangerInUrl } from '../flood/danger.ts';
 import { actionsToFlow, navigationHosts, parseFlow, stepKind, stringifyFlow, type Flow, type FlowStep } from '../flow/format.ts';
 import { CheckWalk, formatCheck, standInFor, type FlowCheck } from '../flow/check.ts';
 import { exportNotes, flowToPlaywright } from '../flow/export-playwright.ts';
@@ -24,13 +24,14 @@ import { mergeGestures, type GestureNote } from '../flow/gestures.ts';
 import { importChromeRecording } from '../flow/import-chrome.ts';
 import type { CapturedEvent } from '../flow/capture-script.ts';
 import { evaluateCondition, runFlow, type FlowRunnerCore } from '../flow/runner.ts';
-import { isCallerParam, isRequired, paramsOfFlow, validateFlowParams } from '../routines/params.ts';
+import { isCallerParam, isRequired, paramsOfFlow, resolveRunValues, validateFlowParams } from '../routines/params.ts';
 import { contentHash, markVerified } from '../routines/state.ts';
 import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
 import { formatOutputs, formatWrites } from '../routines/result.ts';
 import { GestureCapture } from './capture.ts';
 import { waitForPendingSave, withTimeLimit, writesSince } from './run-writes.ts';
 import type { EngineCore } from './engine.ts';
+import { checkRecipe } from './link-run.ts';
 
 const ParamsSchema = z.record(z.string(), z.string()).optional();
 const RecordStartSchema = z.object({
@@ -446,6 +447,7 @@ export class FlowController {
         ? withLists(core, { allowWrite: tool.allowWrite ?? navigationHosts(flow.steps, values), allowUpload: uploadDirsOf(tool.allowUpload) }, run)
         : run(),
     );
+    const finished = core.now();
     if (!result.ok) result.lines.push(formatWrites(writesSince(core, start)));
     if (result.blocked !== undefined) result.lines.push(`hint: ${blockedHint(result.failedStep)}`);
     // A whole run of these exact bytes is what a routine's probation waits
@@ -453,7 +455,12 @@ export class FlowController {
     if (result.ok && params.from === undefined) {
       markVerified(contentHash(text), params.file);
       const recipeFile = recipePathFor(params.file);
-      if (existsSync(recipeFile)) await core.exportCookieJar(recipeFileHosts(recipeFile));
+      if (existsSync(recipeFile)) {
+        await core.exportCookieJar(recipeFileHosts(recipeFile));
+        const last = core.store.lastAction()?.id ?? 0;
+        const checked = last >= firstAction ? await checkRecipe(core, params.file, text, flow, resolveRunValues(flow, params.params ?? {}).values, { first: firstAction, last, finished }) : undefined;
+        if (checked) result.lines.push(`recipe: ${checked}`);
+      }
     }
     return { text: [...result.lines, ...formatOutputs(result.outputs)].join('\n'), data: result };
   }
@@ -478,7 +485,7 @@ export class FlowController {
     await core.ensureAlive();
     const session = core.session!;
     const previousTab = session.activeTabId;
-    const previousDeny = session.denyGet;
+    const previousRefuse = session.refuse;
     const page = await session.context.newPage();
     const start = core.now();
     const walk = new CheckWalk(() => core.store.events({ since: start, types: ['blocked_write'] }));
@@ -486,7 +493,7 @@ export class FlowController {
     try {
       session.activeTabId = session.tabIdForPage(page)!;
       await core.ensureAlive();
-      session.denyGet = denyUrl;
+      session.refuse = ({ url, resourceType }) => (/^(?:script|stylesheet|font)$/i.test(resourceType) || dangerInUrl(url) === undefined ? undefined : 'blocked');
       check = await withTimeLimit(core, params.limitMs, () => withLists(core, { allowWrite: [], allowUpload: [...session.uploadDirs.slice(1), ...uploadDirsOf(flow.tool?.allowUpload)] }, async () => {
         const run = await runFlow({ core }, { ...flow, steps }, { params: values, onStep: walk.onStep });
         const done: FlowCheck = { ok: run.ok, checked: walk.checked, total: flow.steps.length, wouldSend: walk.wouldSend };
@@ -507,7 +514,7 @@ export class FlowController {
       }));
     } finally {
       await page.close().catch(() => undefined);
-      session.denyGet = previousDeny;
+      session.refuse = previousRefuse;
       if (session.tab(previousTab)) session.activeTabId = previousTab;
     }
     return { text: formatCheck(flow.name, check, walk.lines), data: check };

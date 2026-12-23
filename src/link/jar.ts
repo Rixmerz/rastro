@@ -19,6 +19,8 @@ export interface JarCookie {
   sameSite?: 'Strict' | 'Lax' | 'None';
   /** Set by an HTTP run and not in the browser yet. */
   fresh?: true;
+  /** Given for one run only: never written to a cookie file. */
+  transient?: true;
 }
 
 /** The shape Playwright's `context.cookies()` returns. */
@@ -42,6 +44,12 @@ function pathMatches(path: string, cookiePath: string): boolean {
   return cookiePath.endsWith('/') || path[cookiePath.length] === '/';
 }
 
+/** `com`, `co.uk`: a cookie for one of these would go to every site under it.
+ * The real list has thousands of entries; this covers the shape of most. */
+function isPublicSuffix(domain: string): boolean {
+  return !domain.includes('.') || /^(ac|co|com|edu|gob|gov|gub|mil|net|nom|org)\.[a-z]{2}$/.test(domain);
+}
+
 function defaultPath(url: URL): string {
   const path = url.pathname;
   if (!path.startsWith('/') || path === '/') return '/';
@@ -51,6 +59,8 @@ function defaultPath(url: URL): string {
 
 export class CookieJar {
   cookies: JarCookie[];
+  /** A server set or cleared a cookie since the jar was made. */
+  changed = false;
 
   constructor(cookies: JarCookie[] = []) {
     this.cookies = cookies;
@@ -86,7 +96,7 @@ export class CookieJar {
 
   save(file: string): void {
     const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.cookies), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify(this.cookies.filter((c) => !c.transient)), { mode: 0o600 });
     chmodSync(tmp, 0o600);
     renameSync(tmp, file);
   }
@@ -132,16 +142,22 @@ export class CookieJar {
         fresh: true,
       };
       let maxAge: number | undefined;
+      let refused = false;
       for (const attr of attrs) {
         const [rawKey, ...rest] = attr.split('=');
         const key = rawKey?.trim().toLowerCase();
         const value = rest.join('=').trim();
         if (key === 'domain' && value) {
           const domain = value.replace(/^\./, '').toLowerCase();
-          // A server may only set cookies for itself or a parent domain.
-          if (u.hostname !== domain && !u.hostname.endsWith(`.${domain}`)) continue;
-          cookie.domain = domain;
-          cookie.hostOnly = false;
+          if (domain === u.hostname) {
+            cookie.hostOnly = isPublicSuffix(domain);
+          } else if (u.hostname.endsWith(`.${domain}`) && !isPublicSuffix(domain)) {
+            cookie.domain = domain;
+            cookie.hostOnly = false;
+          } else {
+            // For another site, or for a whole top-level domain: browsers drop the cookie.
+            refused = true;
+          }
         } else if (key === 'path' && value.startsWith('/')) {
           cookie.path = value;
         } else if (key === 'secure') {
@@ -157,6 +173,8 @@ export class CookieJar {
           if (!Number.isNaN(t)) cookie.expires = Math.floor(t / 1000);
         }
       }
+      if (refused) continue;
+      this.changed = true;
       if (maxAge !== undefined) cookie.expires = maxAge <= 0 ? 0 : Math.floor(now / 1000) + maxAge;
 
       this.cookies = this.cookies.filter(

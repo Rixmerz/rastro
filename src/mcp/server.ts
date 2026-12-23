@@ -19,7 +19,7 @@ import type { FlowParam, ToolManifest } from '../flow/format.ts';
 import { describeLink, loadRoutines, type Routine, type RoutineCatalog } from '../routines/registry.ts';
 import { dispatchRoutine, type EngineChoice } from '../routines/dispatch.ts';
 import { isCallerParam, isRequired, validateRoutineParams } from '../routines/params.ts';
-import { defaultFloodName, detachFlood, floodStatus, listFloods, showFlood, stopFlood } from '../flood/commands.ts';
+import { claimFloodName, defaultFloodName, detachFlood, floodStatus, listFloods, showFlood, stopFlood } from '../flood/commands.ts';
 import { readMap } from '../flood/coordinator.ts';
 import { floodDir } from '../core/paths.ts';
 
@@ -343,6 +343,7 @@ function floodArgs(a: Record<string, unknown>): string[] {
   if (typeof a.time === 'string') out.push('--time', a.time);
   if (Array.isArray(a.skip) && a.skip.length > 0) out.push('--skip', a.skip.join(','));
   if (Array.isArray(a.include) && a.include.length > 0) out.push('--include', a.include.join(','));
+  if (Array.isArray(a.hosts) && a.hosts.length > 0) out.push('--hosts', a.hosts.join(','));
   return out;
 }
 
@@ -354,6 +355,7 @@ function registerFloodTools(server: McpServer, defaultSession: string): void {
     rate: z.number().positive().optional().describe('actions per second per host, all workers together (default 2)'),
     skip: z.array(z.string()).optional().describe('element names never to activate, besides the built-in logout/delete/pay denylist'),
     include: z.array(z.string()).optional().describe('denylisted names to activate anyway'),
+    hosts: z.array(z.string()).optional().describe('other servers of the same site to enter too, with the session\'s cookies (default: only the start page\'s)'),
   };
 
   server.registerTool(
@@ -363,7 +365,8 @@ function registerFloodTools(server: McpServer, defaultSession: string): void {
         'Maps a whole site by script, in the background: every element of every screen and the calls it makes. Writes stay blocked. Then read rastro_flood_map.',
       inputSchema: {
         url: z.string(),
-        name: z.string().optional().describe('flood name (default: from the host)'),
+        name: z.string().optional().describe('flood name (default: from the host and first path segment)'),
+        force: z.boolean().optional().describe('replace a map of the same name instead of refusing'),
         session: z
           .string()
           .optional()
@@ -375,7 +378,7 @@ function registerFloodTools(server: McpServer, defaultSession: string): void {
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    (args) => {
+    async (args) => {
       const a = args as Record<string, unknown>;
       try {
         const url = String(a.url);
@@ -383,6 +386,7 @@ function registerFloodTools(server: McpServer, defaultSession: string): void {
         const session = resolveSession(a as { session?: string }, defaultSession);
         const argv = ['-s', session, 'flood', url, '--name', name, ...floodArgs(a)];
         if (typeof a.depth === 'number') argv.push('--depth', String(a.depth));
+        await claimFloodName(name, a.force === true);
         const { pid } = detachFlood(name, argv);
         return textResult(`flood ${name} started (pid ${String(pid)}). Check rastro_flood_status, then read rastro_flood_map name=${name}.`);
       } catch (err) {
@@ -426,7 +430,7 @@ function registerFloodTools(server: McpServer, defaultSession: string): void {
       try {
         if (a.name !== undefined) return textResult(floodStatus(a.name).text);
         const all = listFloods();
-        return textResult(all.length === 0 ? 'no floods yet' : all.map((f) => floodStatus(f.name).text).join('\n'));
+        return textResult(all.length === 0 ? 'no floods yet' : all.map((f) => f.text).join('\n'));
       } catch (err) {
         return errorResult(err);
       }

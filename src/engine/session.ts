@@ -209,12 +209,13 @@ export class Session {
    * lengths to know whether it caused one. */
   readonly seenDialogs: SeenDialog[] = [];
   downloadsStarted = 0;
-  /** Set by a flood: why a GET must not be sent, or undefined. */
-  denyGet?: (url: string) => string | undefined;
   /** A person is at the window (`record start`): they answer the dialogs. */
   personAnswers = false;
   private geolocation: { latitude: number; longitude: number } | undefined;
   private httpAuth: { username: string; password: string; origin: string } | undefined;
+  /** Set by a flood or a `flow check`, asked before any request that is not a write goes out:
+   * `blocked` holds it as a write would be, `silent` holds it unrecorded. */
+  refuse?: (request: { url: string; method: string; resourceType: string; mainFrame: boolean }) => 'blocked' | 'silent' | undefined;
   /** Screen-size emulation every tab gets, new ones and relaunches included. */
   emulation: Emulation | null = null;
 
@@ -702,8 +703,10 @@ export class Session {
         void this.watchAnswer(page, id, { kind, message: dialog.message(), handled: 'dismissed', ...(kind === 'prompt' ? { defaultText: dialog.defaultValue() } : {}) });
         return;
       }
-      // An alert asks nothing: closing it is all there is to do.
-      const answer: DialogAnswer = kind === 'alert' ? { action: 'accept' } : (this.dialogAnswer ?? { action: this.dialogs });
+      // An alert asks nothing: closing it is all there is to do. In a flood,
+      // dismissing «leave this page?» would undo a navigation it asked for.
+      const nothingToAsk = kind === 'alert' || (kind === 'beforeunload' && this.refuse !== undefined);
+      const answer: DialogAnswer = nothingToAsk ? { action: 'accept' } : (this.dialogAnswer ?? { action: this.dialogs });
       const accept = answer.action === 'accept';
       const seen: SeenDialog = { kind, message: dialog.message(), handled: accept ? 'accepted' : 'dismissed' };
       if (kind === 'prompt') {
@@ -829,11 +832,10 @@ export class Session {
 
     const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
     if (IDEMPOTENT_METHODS.has(request.method.toUpperCase())) {
-      // A flood presses things nobody chose: a GET whose URL says it logs
-      // out, deletes or buys is held like a write would be.
-      const denied = !/^(?:script|stylesheet|image|font|media)$/.test(resourceType) && this.denyGet?.(request.url) !== undefined;
-      if (denied) {
-        this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host));
+      const mainFrame = event.frameId !== undefined && this.tabByTarget.has(event.frameId);
+      const refused = this.refuse?.({ url: request.url, method: request.method, resourceType, mainFrame });
+      if (refused !== undefined) {
+        if (refused === 'blocked') this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host));
         await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
         return;
       }

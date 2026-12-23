@@ -190,6 +190,8 @@ export async function runDaemon(
 
     function resetIdle(): void {
       clearTimeout(idleTimer);
+      // A timer set after `close` would keep the process alive for the whole wait.
+      if (shuttingDown) return;
       idleTimer = setTimeout(() => {
         void onIdle();
       }, idleMs);

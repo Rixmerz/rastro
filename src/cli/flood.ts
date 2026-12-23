@@ -8,13 +8,17 @@ import { floodDir } from '../core/paths.ts';
 import { call } from '../daemon/client.ts';
 import { mapPaths, readMap, type FloodOptions } from '../flood/coordinator.ts';
 import { summaryLine } from '../flood/map.ts';
+import { parseHostRule } from '../flood/hosts.ts';
 import {
+  claimFloodName,
   defaultFloodName,
   detachFlood,
   FLOOD_DEFAULTS,
   floodStatus,
   listFloods,
+  MAX_WORKERS,
   parseDuration,
+  removeFlood,
   resumeDepth,
   runFloodHere,
   showFlood,
@@ -33,6 +37,7 @@ const LIMIT_OPTIONS: ParseArgsConfig['options'] = {
   concurrency: { type: 'string' },
   skip: { type: 'string' },
   include: { type: 'string' },
+  hosts: { type: 'string' },
   'ignore-robots': { type: 'boolean' },
   'no-fill': { type: 'boolean' },
   'md-budget': { type: 'string' },
@@ -68,7 +73,9 @@ function printJson(data: unknown): void {
 function limitsFrom(values: Values, base: typeof FLOOD_DEFAULTS): typeof FLOOD_DEFAULTS {
   const time = str(values.time);
   const workers = positive(values.workers, '--workers');
-  if (workers !== undefined && (!Number.isInteger(workers) || workers > 16)) throw new UsageError('--workers must be an integer from 1 to 16');
+  if (workers !== undefined && (!Number.isInteger(workers) || workers > MAX_WORKERS)) throw new UsageError(`--workers must be an integer from 1 to ${String(MAX_WORKERS)}`);
+  const hosts = splitList(str(values.hosts));
+  for (const h of hosts ?? []) if (!parseHostRule(h)) throw new UsageError(`--hosts: not a host: ${h} (use api.example.com, localhost:3000 or *.example.com)`);
   return {
     ...base,
     depth: toNumber(str(values.depth), '--depth') ?? base.depth,
@@ -79,6 +86,7 @@ function limitsFrom(values: Values, base: typeof FLOOD_DEFAULTS): typeof FLOOD_D
     concurrency: positive(values.concurrency, '--concurrency') ?? base.concurrency,
     skip: splitList(str(values.skip)) ?? base.skip,
     include: splitList(str(values.include)) ?? base.include,
+    hosts: hosts ?? base.hosts,
     ignoreRobots: values['ignore-robots'] === true ? true : base.ignoreRobots,
     fill: values['no-fill'] === true ? false : base.fill,
     mdBudget: positive(values['md-budget'], '--md-budget') ?? base.mdBudget,
@@ -116,7 +124,7 @@ export async function runFloodCommand(session: string, args: string[], json: boo
     case 'list': {
       sub(rest, {});
       const floods = listFloods();
-      if (json) printJson(floods);
+      if (json) printJson(floods.map(({ name, status, running }) => ({ name, status, running })));
       else console.log(floods.length === 0 ? 'no floods yet' : floods.map((f) => `${f.name}: ${f.status}`).join('\n'));
       return;
     }
@@ -129,7 +137,7 @@ export async function runFloodCommand(session: string, args: string[], json: boo
         return;
       }
       const rows = names.map((n) => floodStatus(n));
-      if (json) printJson(rows.map((r) => ({ name: r.map.name, running: r.running, status: r.map.status, summary: summaryLine(r.map), stats: r.map.stats })));
+      if (json) printJson(rows.map((r) => ({ name: r.name, running: r.running, status: r.status, ...(r.map ? { summary: summaryLine(r.map), stats: r.map.stats } : {}) })));
       else console.log(rows.map((r) => r.text).join('\n'));
       return;
     }
@@ -147,6 +155,15 @@ export async function runFloodCommand(session: string, args: string[], json: boo
       const name = positionals[0];
       if (name === undefined) throw new UsageError(`missing name\nusage: ${USAGE['flood stop'] ?? ''}`);
       const message = stopFlood(name);
+      if (json) printJson({ name, message });
+      else console.log(message);
+      return;
+    }
+    case 'rm': {
+      const { positionals } = sub(rest, {});
+      const name = positionals[0];
+      if (name === undefined) throw new UsageError(`missing name\nusage: ${USAGE['flood rm'] ?? ''}`);
+      const message = await removeFlood(name);
       if (json) printJson({ name, message });
       else console.log(message);
       return;
@@ -175,7 +192,7 @@ export async function runFloodCommand(session: string, args: string[], json: boo
       return;
     }
     default: {
-      const { values, positionals } = sub(args, { ...LIMIT_OPTIONS, name: { type: 'string' } });
+      const { values, positionals } = sub(args, { ...LIMIT_OPTIONS, name: { type: 'string' }, force: { type: 'boolean' } });
       const url = positionals[0];
       if (url === undefined || positionals.length > 1) throw new UsageError(`usage: ${USAGE.flood ?? ''}`);
       try {
@@ -187,6 +204,7 @@ export async function runFloodCommand(session: string, args: string[], json: boo
       const name = str(values.name) ?? defaultFloodName(url);
       const dir = floodDir(name);
       const limits = limitsFrom(values, FLOOD_DEFAULTS);
+      await claimFloodName(name, values.force === true);
       if (values.detach === true) {
         detached(name, rawArgv, json);
         return;
