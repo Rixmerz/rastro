@@ -4,8 +4,14 @@
 // filterable fields are duplicated into plain columns and indexed for the
 // queries below. `JSON.stringify` drops keys whose value is `undefined`, so
 // an absent optional field round-trips as absent, never as `null`.
+//
+// Attribution changes after a row is written, so for events and requests the
+// `action_id` and `bucket` columns are the truth and are laid over the blob on
+// every read: reclassifying a row is one UPDATE, not a parse and a rewrite.
 
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
@@ -145,8 +151,31 @@ function parseData<T>(row: Record<string, unknown> | undefined): T | null {
   return row ? (JSON.parse(row.data as string) as T) : null;
 }
 
+/** Writes are grouped into one transaction that stays open this long: a page
+ * load is hundreds of them, and committing each one is what used to block the
+ * daemon. A killed daemon loses at most this much of the trace. */
+const COMMIT_MS = 50;
+
+type Row = Record<string, unknown>;
+
+function parseAttributed<T extends { actionId: number | null; bucket: EventBucket | null }>(row: Row): T {
+  const rec = JSON.parse(row['data'] as string) as T;
+  rec.actionId = row['action_id'] as number | null;
+  rec.bucket = row['bucket'] as EventBucket | null;
+  return rec;
+}
+
+function parseEvent(row: Row): TraceEvent {
+  return { ...parseAttributed<TraceEvent>(row), id: Number(row['id']) };
+}
+
 export class TraceStore {
   private readonly db: DatabaseSync;
+  private readonly statements = new Map<string, StatementSync>();
+  private commitTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The last snapshot stored, by content: an action's "before" is nearly
+   * always the previous one's "after". */
+  private lastSnapshot: { key: string; id: number } | undefined;
 
   private constructor(db: DatabaseSync) {
     this.db = db;
@@ -156,6 +185,8 @@ export class TraceStore {
     mkdirSync(dirname(dbPath), { recursive: true });
     const db = new DatabaseSync(dbPath);
     db.exec('PRAGMA journal_mode = WAL');
+    // Safe with WAL: only a power cut can lose the last commits, never the file.
+    db.exec('PRAGMA synchronous = NORMAL');
     db.exec(SCHEMA);
     chmodSync(dbPath, 0o600);
     for (const suffix of ['-wal', '-shm']) {
@@ -166,52 +197,73 @@ export class TraceStore {
   }
 
   close(): void {
+    this.flush();
     this.db.close();
   }
 
+  /** Commits what is pending, for whoever reads the file from outside. */
+  flush(): void {
+    if (this.commitTimer === undefined) return;
+    clearTimeout(this.commitTimer);
+    this.commitTimer = undefined;
+    this.db.exec('COMMIT');
+  }
+
+  private sql(text: string): StatementSync {
+    let statement = this.statements.get(text);
+    if (!statement) {
+      statement = this.db.prepare(text);
+      this.statements.set(text, statement);
+    }
+    return statement;
+  }
+
+  /** Same, for a statement that writes: opens the group commit if there is none. */
+  private write(text: string): StatementSync {
+    if (this.commitTimer === undefined) {
+      this.db.exec('BEGIN');
+      this.commitTimer = setTimeout(() => this.flush(), COMMIT_MS);
+    }
+    return this.sql(text);
+  }
+
   setSession(rec: SessionRecord): void {
-    this.db
-      .prepare(
-        'INSERT INTO session (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data',
+    this.write('INSERT INTO session (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data',
       )
       .run(JSON.stringify(rec));
   }
 
   getSession(): SessionRecord | null {
-    const row = this.db.prepare('SELECT data FROM session WHERE id = 1').get();
+    const row = this.sql('SELECT data FROM session WHERE id = 1').get();
     return parseData<SessionRecord>(row);
   }
 
   addEvent(e: NewTraceEvent): number {
-    const { lastInsertRowid } = this.db
-      .prepare(
-        'INSERT INTO events (t, type, action_id, bucket, tab_id, request_id, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(e.t, e.type, e.actionId, e.bucket, e.tabId, e.requestId, '');
-    const id = Number(lastInsertRowid);
-    const full: TraceEvent = { id, ...e };
-    this.db.prepare('UPDATE events SET data = ? WHERE id = ?').run(JSON.stringify(full), id);
-    return id;
+    const { lastInsertRowid } = this.write(
+      'INSERT INTO events (t, type, action_id, bucket, tab_id, request_id, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(e.t, e.type, e.actionId, e.bucket, e.tabId, e.requestId, JSON.stringify(e));
+    return Number(lastInsertRowid);
   }
 
   setEventAttribution(ids: number[], actionId: number | null, bucket: EventBucket): void {
-    const getStmt = this.db.prepare('SELECT data FROM events WHERE id = ?');
-    const updStmt = this.db.prepare(
-      'UPDATE events SET action_id = ?, bucket = ?, data = ? WHERE id = ?',
-    );
-    for (const id of ids) {
-      const rec = parseData<TraceEvent>(getStmt.get(id));
-      if (!rec) continue;
-      rec.actionId = actionId;
-      rec.bucket = bucket;
-      updStmt.run(actionId, bucket, JSON.stringify(rec), id);
-    }
+    const statement = this.write('UPDATE events SET action_id = ?, bucket = ? WHERE id = ?');
+    for (const id of ids) statement.run(actionId, bucket, id);
+  }
+
+  /** Gives the given event types the verdict their request already has: a
+   * response that lands after its action's window closed. */
+  inheritAttribution(types: EventType[]): void {
+    this.write(
+      `UPDATE events SET action_id = r.action_id, bucket = r.bucket FROM requests AS r
+       WHERE events.request_id = r.id AND events.bucket IS NULL AND r.bucket IS NOT NULL
+         AND events.type IN (${types.map(() => '?').join(', ')})`,
+    ).run(...types);
   }
 
   events(q: EventQuery = {}): TraceEvent[] {
     const { sql: where, params } = buildWhere(q);
     const args: (number | string)[] = [...params];
-    let sql = `SELECT data FROM events ${where} ORDER BY t ASC, id ASC`;
+    let sql = `SELECT id, action_id, bucket, data FROM events ${where} ORDER BY t ASC, id ASC`;
     if (q.limit !== undefined) {
       sql += ' LIMIT ?';
       args.push(q.limit);
@@ -223,15 +275,14 @@ export class TraceStore {
       sql += ' LIMIT -1 OFFSET ?';
       args.push(q.offset);
     }
-    return this.db
-      .prepare(sql)
+    return this.sql(sql)
       .all(...args)
-      .map((row) => JSON.parse(row.data as string) as TraceEvent);
+      .map((row) => parseEvent(row));
   }
 
   countEvents(q: EventQuery = {}): number {
     const { sql: where, params } = buildWhere(q);
-    const row = this.db.prepare(`SELECT COUNT(*) as c FROM events ${where}`).get(...params);
+    const row = this.sql(`SELECT COUNT(*) as c FROM events ${where}`).get(...params);
     return Number(row?.c ?? 0);
   }
 
@@ -240,9 +291,7 @@ export class TraceStore {
   }
 
   upsertRequest(r: RequestRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO requests (id, cdp_id, t, tab_id, action_id, bucket, data)
+    this.write(`INSERT INTO requests (id, cdp_id, t, tab_id, action_id, bucket, data)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            cdp_id = excluded.cdp_id, t = excluded.t, tab_id = excluded.tab_id,
@@ -252,41 +301,32 @@ export class TraceStore {
   }
 
   getRequest(id: string): RequestRecord | null {
-    const row = this.db.prepare('SELECT data FROM requests WHERE id = ?').get(id);
-    return parseData<RequestRecord>(row);
+    const row = this.sql('SELECT action_id, bucket, data FROM requests WHERE id = ?').get(id);
+    return row ? parseAttributed<RequestRecord>(row) : null;
   }
 
   /** Redirects reuse the CDP request id; the most recently inserted record wins. */
   getRequestByCdpId(cdpId: string): RequestRecord | null {
-    const row = this.db
-      .prepare('SELECT data FROM requests WHERE cdp_id = ? ORDER BY t DESC, rowid DESC LIMIT 1')
+    const row = this.sql('SELECT action_id, bucket, data FROM requests WHERE cdp_id = ? ORDER BY t DESC, rowid DESC LIMIT 1')
       .get(cdpId);
-    return parseData<RequestRecord>(row);
+    return row ? parseAttributed<RequestRecord>(row) : null;
   }
 
   requests(q: RequestQuery = {}): RequestRecord[] {
     const { sql: where, params } = buildWhere(q);
     const args: (number | string)[] = [...params];
-    let sql = `SELECT data FROM requests ${where} ORDER BY t ASC, rowid ASC`;
+    let sql = `SELECT action_id, bucket, data FROM requests ${where} ORDER BY t ASC, rowid ASC`;
     if (q.limit !== undefined) {
       sql += ' LIMIT ?';
       args.push(q.limit);
     }
-    return this.db
-      .prepare(sql)
+    return this.sql(sql)
       .all(...args)
-      .map((row) => JSON.parse(row.data as string) as RequestRecord);
+      .map((row) => parseAttributed<RequestRecord>(row));
   }
 
   setRequestAttribution(id: string, actionId: number | null, bucket: EventBucket): void {
-    const row = this.db.prepare('SELECT data FROM requests WHERE id = ?').get(id);
-    const rec = parseData<RequestRecord>(row);
-    if (!rec) return;
-    rec.actionId = actionId;
-    rec.bucket = bucket;
-    this.db
-      .prepare('UPDATE requests SET action_id = ?, bucket = ?, data = ? WHERE id = ?')
-      .run(actionId, bucket, JSON.stringify(rec), id);
+    this.write('UPDATE requests SET action_id = ?, bucket = ? WHERE id = ?').run(actionId, bucket, id);
   }
 
   nextActionId(): number {
@@ -294,21 +334,21 @@ export class TraceStore {
   }
 
   addAction(a: ActionRecord): void {
-    this.db.prepare('INSERT INTO actions (id, data) VALUES (?, ?)').run(a.id, JSON.stringify(a));
+    this.write('INSERT INTO actions (id, data) VALUES (?, ?)').run(a.id, JSON.stringify(a));
   }
 
   updateAction(id: number, patch: Partial<Omit<ActionRecord, 'id'>>): void {
-    const row = this.db.prepare('SELECT data FROM actions WHERE id = ?').get(id);
+    const row = this.sql('SELECT data FROM actions WHERE id = ?').get(id);
     const existing = parseData<ActionRecord>(row);
     if (!existing) {
       throw new Error(`no action with id ${id}`);
     }
     const merged: ActionRecord = { ...existing, ...patch, id };
-    this.db.prepare('UPDATE actions SET data = ? WHERE id = ?').run(JSON.stringify(merged), id);
+    this.write('UPDATE actions SET data = ? WHERE id = ?').run(JSON.stringify(merged), id);
   }
 
   getAction(id: number): ActionRecord | null {
-    const row = this.db.prepare('SELECT data FROM actions WHERE id = ?').get(id);
+    const row = this.sql('SELECT data FROM actions WHERE id = ?').get(id);
     return parseData<ActionRecord>(row);
   }
 
@@ -319,8 +359,7 @@ export class TraceStore {
    */
   actions(q: ActionQuery = {}): ActionRecord[] {
     if (q.limit !== undefined && q.from === undefined && q.to === undefined) {
-      const rows = this.db
-        .prepare('SELECT data FROM actions ORDER BY id DESC LIMIT ?')
+      const rows = this.sql('SELECT data FROM actions ORDER BY id DESC LIMIT ?')
         .all(q.limit);
       return rows.reverse().map((row) => JSON.parse(row.data as string) as ActionRecord);
     }
@@ -341,37 +380,75 @@ export class TraceStore {
       sql += ' LIMIT ?';
       args.push(q.limit);
     }
-    return this.db
-      .prepare(sql)
+    return this.sql(sql)
       .all(...args)
       .map((row) => JSON.parse(row.data as string) as ActionRecord);
   }
 
   lastAction(): ActionRecord | null {
-    const row = this.db.prepare('SELECT data FROM actions ORDER BY id DESC LIMIT 1').get();
+    const row = this.sql('SELECT data FROM actions ORDER BY id DESC LIMIT 1').get();
     return parseData<ActionRecord>(row);
   }
 
+  /** Compressed, and not stored twice in a row: the same page seen again
+   * returns the id it already has. */
   addSnapshot(s: Omit<SnapshotRecord, 'id'>): number {
-    const { lastInsertRowid } = this.db.prepare('INSERT INTO snapshots (data) VALUES (?)').run('');
+    const content = JSON.stringify([s.tabId, s.url, s.title, s.tree]);
+    const key = createHash('sha1').update(content).digest('base64');
+    if (this.lastSnapshot?.key === key) return this.lastSnapshot.id;
+    const { lastInsertRowid } = this.write('INSERT INTO snapshots (data) VALUES (?)').run(gzipSync(JSON.stringify(s), { level: 1 }));
     const id = Number(lastInsertRowid);
-    const full: SnapshotRecord = { id, ...s };
-    this.db.prepare('UPDATE snapshots SET data = ? WHERE id = ?').run(JSON.stringify(full), id);
+    this.lastSnapshot = { key, id };
     return id;
   }
 
   getSnapshot(id: number): SnapshotRecord | null {
-    const row = this.db.prepare('SELECT data FROM snapshots WHERE id = ?').get(id);
-    return parseData<SnapshotRecord>(row);
+    const data = this.sql('SELECT data FROM snapshots WHERE id = ?').get(id)?.['data'];
+    if (data === undefined) return null;
+    // Traces written before snapshots were compressed hold plain text.
+    const text = typeof data === 'string' ? data : gunzipSync(data as Uint8Array).toString('utf8');
+    return { ...(JSON.parse(text) as SnapshotRecord), id };
+  }
+
+  /** Bytes the trace really uses; pages freed by a prune are reused, not returned to the disk. */
+  usedBytes(): number {
+    const pragma = (name: string): number => Number(Object.values(this.sql(`PRAGMA ${name}`).get() ?? {})[0] ?? 0);
+    return (pragma('page_count') - pragma('freelist_count')) * pragma('page_size');
+  }
+
+  /** The first action whose details are still stored, when older ones were pruned. */
+  prunedBefore(): number | undefined {
+    const row = this.sql('SELECT value FROM meta WHERE key = ?').get('pruned_before');
+    return row ? Number(row['value']) : undefined;
+  }
+
+  /** Drops the traffic, events and snapshots older than an action. The
+   * actions themselves stay: they are small, and they are the history. */
+  pruneBefore(action: ActionRecord): void {
+    this.write('DELETE FROM events WHERE t < ?').run(action.t0);
+    this.write('DELETE FROM requests WHERE t < ?').run(action.t0);
+    if (action.snapshotBefore !== undefined) this.write('DELETE FROM snapshots WHERE id < ?').run(action.snapshotBefore);
+    this.write('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run('pruned_before', action.id);
+    this.flush();
+  }
+
+  /** Hashes of every response body the trace still refers to. */
+  bodyHashes(): Set<string> {
+    const rows = this.sql("SELECT DISTINCT json_extract(data, '$.bodyHash') AS hash FROM requests").all();
+    return new Set(rows.map((r) => r['hash']).filter((h): h is string => typeof h === 'string'));
+  }
+
+  /** Gives the space freed by a prune back to the disk. Rewrites the file. */
+  vacuum(): void {
+    this.flush();
+    this.db.exec('VACUUM');
   }
 
   private nextSeq(key: string): number {
-    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key);
+    const row = this.sql('SELECT value FROM meta WHERE key = ?').get(key);
     const current = row ? Number(row.value) : 0;
     const next = current + 1;
-    this.db
-      .prepare(
-        'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    this.write('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       )
       .run(key, next);
     return next;

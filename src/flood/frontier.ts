@@ -9,12 +9,14 @@ export interface FloodItem {
   depth: number;
   /** A page to visit as such (one a click opened in another tab). */
   visit?: string;
+  /** Press it with the network cut: a dangerous control, for what it would send. */
+  dry?: boolean;
   /** Times this item was requeued after its worker died. */
   retries: number;
 }
 
-export function itemId(item: Pick<FloodItem, 'state' | 'key' | 'visit'>): string {
-  return `${item.state}::${item.key ?? ''}::${item.visit ?? ''}`;
+export function itemId(item: Pick<FloodItem, 'state' | 'key' | 'visit' | 'dry'>): string {
+  return `${item.state}::${item.key ?? ''}::${item.visit ?? ''}${item.dry === true ? '::dry' : ''}`;
 }
 
 export class Frontier {

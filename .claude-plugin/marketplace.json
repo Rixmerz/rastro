@@ -1,0 +1,12 @@
+{
+  "name": "rastro",
+  "owner": { "name": "Juan Pablo Diaz", "url": "https://github.com/Rixmerz" },
+  "description": "Rastro: a browser for AI agents that says what each action caused.",
+  "plugins": [
+    {
+      "name": "rastro",
+      "source": "./plugin",
+      "description": "Browser CLI and MCP server for AI agents: minimal view, effect summaries, causal event trace, write guard, saved routines and site maps."
+    }
+  ]
+}

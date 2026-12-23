@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -173,6 +174,17 @@ test('truncates large text to a file and links it', async () => {
 // ---------------------------------------------------------------------------
 // Routine tools.
 // ---------------------------------------------------------------------------
+
+test('the server process ends when its client goes away (MC9)', async () => {
+  const child = spawn(process.execPath, [new URL('../bin/rastro.js', import.meta.url).pathname, 'mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env });
+  const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c', version: '0' } } })}\n`);
+  await new Promise((resolve) => child.stdout.once('data', resolve));
+  child.stdin.end();
+  const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+  expect(await exited).toBe(0);
+  clearTimeout(timer);
+});
 
 describe('routine tools', () => {
   const ROUTINE = `name: add-note
@@ -374,7 +386,7 @@ steps:
 
 describe('flood tools', () => {
   test('rastro_flood_map reads the overview and one endpoint; status says it is finished', async () => {
-    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true }, ['flood-shop-w1']);
+    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true, hosts: [] }, ['flood-shop-w1']);
     map.status = 'done';
     addEndpoint(
       map,
