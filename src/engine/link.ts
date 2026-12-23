@@ -29,12 +29,18 @@ export interface FlowLinkInput {
   to?: number | undefined;
 }
 
+/** The parameters an upload step takes its files from. */
+function fileParams(step: FlowStep): string[] {
+  if (stepKind(step) !== 'upload') return [];
+  const { value, values } = step as unknown as { value?: string; values?: string[] };
+  return (values ?? [value ?? '']).map((v) => /^\{\{\s*([A-Za-z0-9_]+)\s*\}\}$/.exec(v)?.[1]).filter((p): p is string => p !== undefined);
+}
+
 /** Upload parameter by the name of the file it attached. */
 function uploadParams(steps: FlowStep[], values: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const step of steps) {
-    const param = stepKind(step) === 'upload' ? /^\{\{\s*([A-Za-z0-9_]+)\s*\}\}$/.exec((step as unknown as { value: string }).value)?.[1] : undefined;
-    if (param && values[param]) out[basename(values[param])] = param;
+    for (const param of fileParams(step)) if (values[param]) out[basename(values[param])] = param;
   }
   return out;
 }
@@ -51,7 +57,7 @@ function notLinkableByDesign(steps: FlowStep[], values: Record<string, string>):
   const all = allSteps(steps);
   if (all.some((s) => stepKind(s) === 'if')) return 'the flow has an if, and a replay would always take the branch of the recording';
   if (all.some((s) => stepKind(s) === 'read')) return 'the flow reads page text (a read step), which needs a page';
-  const files = all.filter((s) => stepKind(s) === 'upload').map((s) => /^\{\{\s*([A-Za-z0-9_]+)\s*\}\}$/.exec((s as unknown as { value: string }).value)?.[1]).filter((p): p is string => p !== undefined);
+  const files = all.flatMap(fileParams);
   if (new Set(files.map((p) => basename(values[p] ?? p))).size < new Set(files).size) return 'two uploads use files with the same name, which the browser reports alike';
   return undefined;
 }
@@ -68,8 +74,8 @@ function writtenTexts(steps: FlowStep[]): string[] {
       const url = raw[kind] as string;
       return url.includes('{{') ? url.split(/[/?&=#]/) : [url];
     }
-    const target = (kind === 'press' ? raw['target'] : raw[kind]) as Record<string, unknown> | undefined;
-    return [raw['value'], ...(target !== null && typeof target === 'object' ? TARGET_TEXTS.map((k) => target[k]) : [])];
+    const target = (kind === 'press' || kind === 'scroll' ? raw['target'] : raw[kind]) as Record<string, unknown> | undefined;
+    return [raw['value'], ...((raw['values'] as string[] | undefined) ?? []), ...(target !== null && typeof target === 'object' ? TARGET_TEXTS.map((k) => target[k]) : [])];
   }).filter((t): t is string => typeof t === 'string' && t !== '' && !t.includes('{{'));
 }
 

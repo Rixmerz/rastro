@@ -236,7 +236,9 @@ export class Session {
   readonly held = new HeldWrites();
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
-  /** Set by a flood, asked before any request that is not a write goes out:
+  /** No write leaves, whatever the allowlist says: the caller of the run in progress is gone. */
+  writesHeld = false;
+  /** Set by a flood or a `flow check`, asked before any request that is not a write goes out:
    * `blocked` holds it as a write would be, `silent` holds it unrecorded. */
   refuse?: (request: { url: string; method: string; resourceType: string; mainFrame: boolean }) => 'blocked' | 'silent' | undefined;
   /** Overrides `dialogs` for the action in progress. */
@@ -526,7 +528,7 @@ export class Session {
 
   /** Whether a write may leave: the session's list says so and the policy does not object. */
   mayWrite(method: string, url: string): boolean {
-    return requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
+    return !this.writesHeld && requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
   }
 
   /** Whether a page may talk to `url` at all. */
@@ -1017,7 +1019,7 @@ export class Session {
       // Approving one write is a way past the session's list, never past the
       // policy's: a write beyond that one is blocked like any other.
       const navigation = resourceType === 'document' ? this.replayable(event) : undefined;
-      if (this.approveWrites && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
+      if (this.approveWrites && !this.writesHeld && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
         const write = this.held.add(
           { tabId, method: request.method, url: request.url, host, body, contentType, ...(navigation === undefined && event.networkId !== undefined ? { networkId: event.networkId } : {}) },
           async (go) => {

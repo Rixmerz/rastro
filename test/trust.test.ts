@@ -144,8 +144,26 @@ describe('what a routine may write', () => {
       await engine.routineRun({ file });
       expect(site.writes()).toEqual(['POST /pay']);
       expect(engine.session!.permissions().allowWrite).toEqual(['a.example']);
-      expect(engine.store.events({ types: ['permissions'] }).map((e) => String(e.data['by']))).toEqual(['open', 'routine pay', 'end of pay']);
+      expect(engine.store.events({ types: ['permissions'] }).map((e) => String(e.data['by']))).toEqual(['open', 'routine pay', 'end of routine pay']);
     });
+  }, 60_000);
+
+  test('running its file as a flow is no way around its trust, nor around the policy', async () => {
+    const file = routine(own, 'pay', 'write', 'Pay', `  allowWrite: [${site.host}]\n`);
+    await withEngine((engine) => expect(engine.flowRun({ file })).rejects.toThrow(/not trusted/), 'routines: trusted\n');
+    await withEngine((engine) => expect(engine.flowRun({ file })).rejects.toThrow(/not allowed by the policy/), 'allowWrite: [bank.test]\n');
+    expect(site.hits).toEqual([]);
+  }, 60_000);
+
+  test('flow check holds nothing for approval: its writes are gone, not waiting', async () => {
+    const file = routine(own, 'pay', 'write', 'Pay');
+    await withEngine(async (engine) => {
+      await engine.open({ url: `${site.origin}/`, approveWrites: true });
+      expect((await engine.flowCheck({ file })).text).toContain('would send POST /pay');
+      expect((await engine.approve({})).text).toBe('no writes waiting');
+      expect(engine.session!.permissions().approveWrites).toBe(true);
+    });
+    expect(site.writes()).toEqual([]);
   }, 60_000);
 
   test('it cannot declare more than the policy', async () => {

@@ -91,7 +91,8 @@ rastro flow run add-note --from 4 --param title=Milk
 
 It stops at the first step that fails and says which one and what was already
 written. It also stops at a CAPTCHA, a one-time code or a bot wall, and exits with
-3. Answer it in a visible browser and go on with `--from`. After a stop, a time
+3. Answer it in a visible browser and go on with `--from`. A flow that deals with
+such a page itself says `onBlocked: continue`. After a stop, a time
 limit or Ctrl-C, no more writes leave.
 
 Exit codes: 0 done, 1 a step failed, 2 wrong usage, 3 a person is needed.

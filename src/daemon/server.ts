@@ -185,7 +185,7 @@ export async function runDaemon(
           hooks.setCall?.(undefined);
           resetIdle();
         }
-        socket.write(`${JSON.stringify(response)}\n`);
+        if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
       });
     }
 

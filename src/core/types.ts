@@ -117,6 +117,8 @@ export interface LocatorBundle {
   css?: string;
   tag?: string;
   inputType?: string;
+  /** Text of the list item or table row around it, when several elements go by the same name. */
+  row?: string;
   /** Frame URL when the element lives in a child frame. */
   frame?: string;
 }
@@ -387,6 +389,7 @@ export type RpcMethod =
   | 'recordStop'
   | 'flowSave'
   | 'flowRun'
+  | 'flowCheck'
   | 'routineRun'
   | 'flowLink'
   | 'read'

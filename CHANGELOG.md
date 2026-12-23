@@ -41,7 +41,9 @@ Actions and output:
   `--- end <mark>`. Programs should use `--json`.
 - `--json` answers over the limit are cut and carry `truncated`.
 - A flow that stops at a CAPTCHA, a one-time code or a login exits with 3.
-- An unknown field in a flow is an error.
+- A failed `flow run` exits with 1; it was 0.
+- An unknown field or parameter of a flow is an error.
+- An old flow that needs a dialog accepted has to say `dialog: accept` in that step.
 
 MCP:
 

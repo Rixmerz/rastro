@@ -155,6 +155,7 @@ const ExportParamsSchema = z.object({
 const ActionIdSchema = z.object({ action: z.union([z.number(), z.string()]).transform((v) => Number(v)) });
 const RoutineRunParamsSchema = z.object({
   file: z.string(),
+  limitMs: z.number().positive().optional(),
   trustedOnly: z.boolean().optional(),
   params: z.record(z.string(), z.unknown()).optional(),
 });
@@ -163,6 +164,7 @@ const FlowLinkParamsSchema = z.object({
   params: z.record(z.string(), z.unknown()).optional(),
   from: z.number().optional(),
   to: z.number().optional(),
+  limitMs: z.number().positive().optional(),
 });
 const ReadParamsSchema = z.object({
   region: z.string().optional(),
@@ -323,6 +325,10 @@ export interface RunActionInput {
   value?: string;
   secret?: boolean;
   targetName?: string;
+  /** Session time the gesture was made, when that is before this call: a recorded one waits its turn. */
+  startedAt?: number;
+  /** Ends the wait for quiet: the next gesture is already here. */
+  cut?: () => boolean;
   /** How to answer the questions it opens; the session's policy otherwise. */
   dialog?: DialogAnswer;
   /** Kept with the action so that a flow can repeat it. */
@@ -473,6 +479,12 @@ export class EngineCore implements Engine {
   /** The daemon announces each call before making it, and `undefined` after. */
   setCall(call: CallContext | undefined): void {
     this.call = call;
+    if (call === undefined) return;
+    this.resumeRuns();
+    // Nothing more may be written in the name of a caller that gave up on the answer.
+    call.signal.addEventListener('abort', () => {
+      if (this.call === call) this.stopRun('the caller stopped waiting');
+    }, { once: true });
   }
 
   /** Reads and clears what the next answer must say first. */
@@ -574,9 +586,15 @@ export class EngineCore implements Engine {
     this.notices.push(`recovered: ${what}${where}`);
   }
 
+  /** The browser was opened by `flow check`, which allows no write: nobody chose that for what comes next. */
+  openedToCheck = false;
+
   async open(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(OpenParamsSchema, rawParams);
     const launching = !this.session;
+    // Nobody chose what a browser that `flow check` started allows: this is its real opening.
+    const unchosen = this.openedToCheck;
+    this.openedToCheck = false;
 
     if (params.profile !== undefined) {
       const wanted = params.profile.trim().toLowerCase() === OWN_PROFILE ? null : resolveProfileRef(params.profile);
@@ -724,7 +742,8 @@ export class EngineCore implements Engine {
         actionTimeoutMs: params.timeoutMs ?? this.config.actionTimeoutMs,
         pwTrace: this.config.pwTrace,
       };
-      setPermissions(this, narrowPermissions(this.session, params), 'open');
+      const next = unchosen ? initialPermissions(this.policy, params, loadBinding(this.paths)?.allowWrite) : narrowPermissions(this.session, params);
+      setPermissions(this, next, 'open');
       if (params.dialogs !== undefined) this.session.applyOptions({ dialogs: params.dialogs });
       if (params.pwTrace && !this.config.pwTrace) {
         await this.startTracing();
@@ -1024,9 +1043,9 @@ export class EngineCore implements Engine {
 
     // What the previous action caused after its own window closed is claimed
     // for it before this one starts its own classification (R8).
-    this.adoptLate();
+    this.adoptLate(input.startedAt);
 
-    const t0 = this.now();
+    const t0 = input.startedAt ?? this.now();
     const urlBefore = page.url();
     // Counted before the snapshot, which waits while a person has one open.
     const dialogsBefore = session.seenDialogs.length;
@@ -1076,7 +1095,7 @@ export class EngineCore implements Engine {
     let error: string | undefined;
     let hint: string | undefined;
     try {
-      this.performStarts.set(id, this.now());
+      this.performStarts.set(id, input.startedAt ?? this.now());
       await input.perform(page, ctx);
     } catch (err) {
       // The last click of a login window closes it, sometimes before the click
@@ -1108,8 +1127,8 @@ export class EngineCore implements Engine {
     const pageNow = (): Page => session.tab(tabId)?.page ?? session.activePage() ?? page;
     const maxWindowMs = error === undefined ? this.config.maxWindowMs : Math.min(this.config.maxWindowMs, FAILED_WINDOW_MS);
     const { timedOut } = await waitForQuiet({
-      pending: () => (this.isCancelled ? 0 : this.recorder.pending(t0)),
-      lastActivity: () => (this.isCancelled ? -Infinity : this.recorder.lastActivity()),
+      pending: () => (this.isCancelled || input.cut?.() ? 0 : this.recorder.pending(t0)),
+      lastActivity: () => (this.isCancelled || input.cut?.() ? -Infinity : this.recorder.lastActivity()),
       now: () => this.now(),
       quietMs: input.quick ? Math.min(QUICK_QUIET_MS, this.config.quietMs) : this.config.quietMs,
       maxWindowMs,
@@ -1315,7 +1334,7 @@ export class EngineCore implements Engine {
    * next action starts and before the page or the trace is read, so that neither sees them
    * as nobody's. The next answer says it: `late from #4: POST /draft 200`.
    */
-  private adoptLate(): void {
+  private adoptLate(before = Infinity): void {
     this.recorder.recordUntraced();
     this.recorder.flushBodies();
     this.store.inheritAttribution(NETWORK_EVENT_TYPES);
@@ -1337,16 +1356,16 @@ export class EngineCore implements Engine {
     });
     if (news.length > 0) summary = { ...summary, writes: answered };
 
-    const late = this.store.requests({ since: last.t1 }).filter((r) => r.bucket === null);
+    const late = this.store.requests({ since: last.t1 }).filter((r) => r.bucket === null && r.t < before);
     const mine: RequestRecord[] = [];
     if (late.length > 0) {
-      const before = this.store.requests({ since: Math.max(0, last.t0 - 30_000), until: last.t1 });
+      const earlier = this.store.requests({ since: Math.max(0, last.t0 - 30_000), until: last.t1 });
       for (const r of late) {
         const window: ActionWindow = { id: last.id, t0: r.t, t1: this.now(), tabId: last.tabId, navigated: false, openedTabIds: summary.tabsOpened };
-        const bucket = attributeRequests(window, [r], before, { starts: this.performStarts }).get(r.id)!;
+        const bucket = attributeRequests(window, [r], earlier, { starts: this.performStarts }).get(r.id)!;
         const actionId = bucket === 'attributed' ? last.id : null;
         this.store.setRequestAttribution(r.id, actionId, bucket);
-        before.push({ ...r, actionId });
+        earlier.push({ ...r, actionId });
         if (actionId !== null) mine.push(r);
       }
       this.store.inheritAttribution(NETWORK_EVENT_TYPES);
@@ -1560,6 +1579,21 @@ export class EngineCore implements Engine {
     );
     for (const c of fresh) delete c.fresh;
     jar.save(this.paths.cookies);
+  }
+
+  /** Why the run in progress has to stop, if somebody asked: checked before every flow step. */
+  stopReason: string | undefined;
+
+  /** The caller gave up, or its time ran out: from here on nothing it asked for is sent. */
+  stopRun(reason: string): void {
+    this.stopReason ??= reason;
+    if (this.session) this.session.writesHeld = true;
+  }
+
+  /** A new request starts clean. */
+  resumeRuns(): void {
+    this.stopReason = undefined;
+    if (this.session) this.session.writesHeld = false;
   }
 
   assertUploadAllowed(filePath: string): void {
@@ -1870,7 +1904,9 @@ export class EngineCore implements Engine {
   }
 
   async allow(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    return allow(this, rawParams);
+    const result = allow(this, rawParams);
+    this.openedToCheck = false; // now somebody chose
+    return result;
   }
 
   async approve(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -2062,10 +2098,14 @@ export class EngineCore implements Engine {
   async flowRun(rawParams: Record<string, unknown>): Promise<RpcResult> {
     return this.flows.flowRun(rawParams);
   }
+  async flowCheck(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    return this.flows.flowCheck(rawParams);
+  }
   async routineRun(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(RoutineRunParamsSchema, rawParams);
     const input: RoutineRunInput = { file: params.file };
     if (params.params !== undefined) input.params = params.params;
+    if (params.limitMs !== undefined) input.limitMs = params.limitMs;
     if (params.trustedOnly !== undefined) input.trustedOnly = params.trustedOnly;
     const result = await runRoutineInBrowser(this, input);
     return { text: formatRoutineResult(result), data: result };
