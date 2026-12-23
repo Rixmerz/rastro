@@ -323,7 +323,7 @@ describe('whose session it is', () => {
 
 test('the server process ends when its client goes away (MC9)', async () => {
   const child = spawn(process.execPath, [new URL('../bin/rastro.js', import.meta.url).pathname, 'mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env });
-  const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+  const exited = new Promise<number | null>((resolve) => child.once('close', resolve));
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c', version: '0' } } })}\n`);
   await new Promise((resolve) => child.stdout.once('data', resolve));
   child.stdin.end();
@@ -334,7 +334,7 @@ test('the server process ends when its client goes away (MC9)', async () => {
 
 test('a call under way when the input ends is still answered', async () => {
   const child = spawn(process.execPath, [new URL('../bin/rastro.js', import.meta.url).pathname, 'mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env });
-  const exited = new Promise((resolve) => child.once('exit', resolve));
+  const exited = new Promise((resolve) => child.once('close', resolve));
   let out = '';
   child.stdout.on('data', (d: Buffer) => (out += d.toString()));
   const send = (m: object): boolean => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
