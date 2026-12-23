@@ -226,10 +226,19 @@ describe('questions', () => {
 });
 
 describe('downloads', () => {
+  /** What was said of a download by its end: a line that came before says
+   * `downloading`, and the news follows. */
+  const finished = async (text: string): Promise<string> => {
+    if (/download «/.test(text)) return text;
+    expect(text).toMatch(/downloading «[^»]+» \(rastro wait --download\)/);
+    await e.wait({ download: true });
+    return text + String(e.takeNotice());
+  };
+
   test('two of the same name are two files, and neither counts as a failure', async () => {
     await at('/files');
-    const first = await click('link', 'January');
-    const second = await click('link', 'February');
+    const first = await finished(await click('link', 'January'));
+    const second = await finished(await click('link', 'February'));
     expect(first).toMatch(/download «\/.*\/invoice\.txt» 18 B/);
     expect(second).toMatch(/download «\/.*\/invoice \(2\)\.txt» 19 B/);
     expect(first + second).not.toContain('failed');
@@ -258,7 +267,7 @@ describe('downloads', () => {
 
   test('going to an address that downloads is not an error', async () => {
     await at('/files');
-    const { text } = await at('/file/invoice.txt?m=direct');
+    const text = await finished((await at('/file/invoice.txt?m=direct')).text);
     expect(text).toContain('the address is a file, not a page');
     const path = /download «(\/[^»]*)»/.exec(text)![1]!;
     expect(basename(path)).toMatch(/^invoice/);

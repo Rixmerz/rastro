@@ -373,7 +373,9 @@ describe('download', () => {
         await engine.open({ url: `${server.origin}/download`, allowWrite: ['127.0.0.1'] });
         const ref = await refByName(engine, 'Invoice');
         const res = await engine.act({ ref, kind: 'click' });
-        expect(res.text).toMatch(/download «\/.*\/invoice\.pdf» \d+ B/);
+        // The line may come before the file is whole; then it says `downloading`.
+        if (res.text.includes('downloading «invoice.pdf»')) await engine.wait({ download: true });
+        else expect(res.text).toMatch(/download «\/.*\/invoice\.pdf» \d+ B/);
 
         const events = (await engine.trace({})).data as TraceEvent[];
         const dl = events.find((e) => e.type === 'download');
