@@ -12,6 +12,10 @@ network cut, and listed with its request as `not sent`, unless named in
 - **WHEN** flood submits a contact form on a session with no `--allow-write`
 - **THEN** the request is aborted, and the map's endpoint index lists `POST /api/contact` as a blocked write with its masked field names
 
+#### Scenario: Logout skipped
+- **WHEN** a state contains a link named «Log out»
+- **THEN** its request appears in the map as `not sent` and the workers stay logged in
+
 #### Scenario: A dangerous link without a telling name
 - **WHEN** an icon with no name requests `GET /orders/7/delete` when pressed
 - **THEN** the server does not receive it and the map lists it as `not sent`
