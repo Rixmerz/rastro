@@ -86,7 +86,7 @@ describe('pages that never settle', () => {
     const { core } = await opened('/loop');
     const ref = refIn((await core.view({})).data, 'Loop');
     core.setCall({ signal: new AbortController().signal, timeoutMs: 500 });
-    await expect(core.act({ ref, kind: 'click' })).rejects.toThrow(/Timeout.*could not be read: not responding/s);
+    await expect(core.act({ ref, kind: 'click' })).rejects.toThrow(/timed out after.*could not be read: not responding/s);
     core.setCall(undefined);
     await expect(core.view({})).rejects.toMatchObject({
       message: expect.stringContaining('page not responding'),
@@ -201,7 +201,10 @@ describe('clients that leave (FI6, FI8)', () => {
 
   test('each call can carry its own limit', async () => {
     const ref = refIn((await call('leave', 'goto', { url: `${pages.origin}/covered` }).then(() => call('leave', 'view', {}))).data, 'Hidden');
-    await expect(call('leave', 'act', { ref, kind: 'click' }, { actionTimeoutMs: 300 })).rejects.toThrow('Timeout 300ms');
+    const start = performance.now();
+    await expect(call('leave', 'act', { ref, kind: 'click' }, { actionTimeoutMs: 300 })).rejects.toThrow(/is covered by/);
+    // The session's own limit is 5 s.
+    expect(performance.now() - start).toBeLessThan(4000);
   });
 
   test('a daemon that dies mid-call is reported at once', async () => {

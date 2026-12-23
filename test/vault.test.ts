@@ -2,7 +2,7 @@
 // the security-relevant behaviour), and one keyring round trip.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -142,12 +142,18 @@ describe('asking for a value with no terminal', () => {
     // No tty (spawned by vitest) and nothing on PATH to open one: the command
     // must explain itself rather than silently read the agent's stdin, which
     // is the one thing the prompt exists to prevent.
+    // A keyring that answers and has no such entry: without one, `secret set`
+    // stops before it asks (surface-cli.test.ts).
+    const dir = mkdtempSync(join(tmpdir(), 'rastro-no-term-'));
+    const tool = join(dir, 'secret-tool');
+    writeFileSync(tool, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const child = spawn(process.execPath, [BIN, 'secret', 'set', 'test.no-term'], {
-      env: { ...process.env, PATH: '/nonexistent' },
+      env: { ...process.env, PATH: '/nonexistent', RASTRO_SECRET_TOOL: tool },
     });
     let stderr = '';
     child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
     const code = await new Promise<number | null>((r) => child.on('close', r));
+    rmSync(dir, { recursive: true, force: true });
 
     expect(code).toBe(1);
     expect(stderr).toContain('no terminal');

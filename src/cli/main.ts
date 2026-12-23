@@ -2,10 +2,9 @@
 // CLI entry point. Parses argv, calls the daemon, and applies the output
 // contract (text vs --json, >4 KB spills to a file).
 
-import { parseArgs } from 'node:util';
-import type { ParseArgsConfig } from 'node:util';
 import { writeFileSync, chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { ACT_KINDS } from '../core/act-kinds.ts';
 import { RastroError } from '../core/types.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import type { RpcMethod } from '../core/types.ts';
@@ -29,6 +28,7 @@ import {
   toNumber,
 } from './args.ts';
 import type { Dispatch } from './args.ts';
+import { atMost, dispatchAct, dispatchDialog, dispatchDrag, dispatchFill, dispatchPress, dispatchScroll, dispatchSteps, dispatchTabs, dispatchWait, isRef, sub, str, bool, list } from './surface.ts';
 import { VERSION } from '../version.ts';
 
 const MAX_INLINE_BYTES = 4096;
@@ -61,34 +61,13 @@ function printJson(data: unknown, ok = true): void {
   console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data }));
 }
 
-function sub(argv: string[], options: ParseArgsConfig['options']): { values: Record<string, string | boolean | (string | boolean)[] | undefined>; positionals: string[] } {
-  try {
-    const result = parseArgs({ args: argv, options, allowPositionals: true, strict: true });
-    return { values: result.values, positionals: result.positionals };
-  } catch (err) {
-    throw new UsageError(err instanceof Error ? err.message : String(err));
-  }
-}
-
-function str(v: string | boolean | (string | boolean)[] | undefined): string | undefined {
-  return typeof v === 'string' ? v : undefined;
-}
-
-function bool(v: string | boolean | (string | boolean)[] | undefined): boolean | undefined {
-  return typeof v === 'boolean' ? v : undefined;
-}
-
-function list(v: string | boolean | (string | boolean)[] | undefined): string[] {
-  if (v === undefined) return [];
-  const arr = Array.isArray(v) ? v : [v];
-  return arr.filter((x): x is string => typeof x === 'string');
-}
-
 function requirePositional(positionals: string[], index: number, name: string, usage: string): string {
   const value = positionals[index];
   if (value === undefined) throw new UsageError(`missing ${name}\nusage: ${usage}`);
   return value;
 }
+
+const isActKind = (kind: string): boolean => (ACT_KINDS as readonly string[]).includes(kind);
 
 /** Maps one CLI command + its remaining args to an RPC method and params. */
 function dispatch(command: string, argv: string[]): Dispatch {
@@ -110,7 +89,10 @@ function dispatch(command: string, argv: string[]): Dispatch {
         profile: { type: 'string' },
         viewport: { type: 'string' },
         mobile: { type: 'boolean' },
+        geolocation: { type: 'string' },
+        'http-auth': { type: 'string' },
       });
+      atMost(positionals, 1, 'open', 'one address');
       return {
         method: 'open',
         params: {
@@ -130,15 +112,19 @@ function dispatch(command: string, argv: string[]): Dispatch {
           profile: str(values.profile),
           viewport: str(values.viewport),
           mobile: bool(values.mobile),
+          geolocation: str(values.geolocation),
+          httpAuth: str(values['http-auth']),
         },
       };
     }
     case 'goto': {
       const { positionals } = sub(argv, {});
+      atMost(positionals, 1, 'goto', 'one address');
       return { method: 'goto', params: { url: toNavigableUrl(requirePositional(positionals, 0, 'url', USAGE.goto ?? ''), process.cwd()) } };
     }
     case 'viewport': {
       const { values, positionals } = sub(argv, { mobile: { type: 'boolean' }, scale: { type: 'string' } });
+      atMost(positionals, 1, 'viewport', 'one size');
       return {
         method: 'viewport',
         params: { size: positionals[0], mobile: bool(values.mobile), scale: toNumber(str(values.scale), '--scale') },
@@ -147,86 +133,82 @@ function dispatch(command: string, argv: string[]): Dispatch {
     case 'back':
     case 'forward':
     case 'reload':
-      sub(argv, {});
+      atMost(sub(argv, {}).positionals, 0, command);
       return { method: command, params: {} };
     case 'view': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         region: { type: 'string' },
         all: { type: 'boolean' },
         urls: { type: 'boolean' },
         find: { type: 'string' },
+        from: { type: 'string' },
       });
+      atMost(positionals, 1, 'view', 'one region');
+      const [region = str(values.region)] = positionals;
+      // `view e12` asks about one element, which is another command.
+      if (region !== undefined && isRef(region)) return { method: 'detail', params: { ref: region } };
       return {
         method: 'view',
-        params: { region: str(values.region), all: bool(values.all), urls: bool(values.urls), find: str(values.find) },
+        params: { region, all: bool(values.all), urls: bool(values.urls), find: str(values.find), from: toNumber(str(values.from), '--from') },
       };
     }
     case 'read': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         region: { type: 'string' },
         ref: { type: 'string' },
         find: { type: 'string' },
         max: { type: 'string' },
       });
+      atMost(positionals, 1, 'read', 'one ref or region');
+      const [what] = positionals;
+      const ref = str(values.ref) ?? (what !== undefined && isRef(what) ? what : undefined);
       return {
         method: 'read',
-        params: { region: str(values.region), ref: str(values.ref), find: str(values.find), max: toNumber(str(values.max), '--max') },
+        params: { region: str(values.region) ?? (ref === undefined ? what : undefined), ref, find: str(values.find), max: toNumber(str(values.max), '--max') },
       };
     }
     case 'act': {
-      const { values, positionals } = sub(argv, { secret: { type: 'boolean' } });
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.act ?? '');
-      const kind = requirePositional(positionals, 1, 'kind', USAGE.act ?? '');
-      return { method: 'act', params: { ref, kind, value: positionals[2], secret: bool(values.secret) } };
+      const [ref, kind, ...more] = argv;
+      if (ref === undefined || kind === undefined) throw new UsageError(`act needs a ref and a kind\nusage: ${USAGE.act}`);
+      if (!isActKind(kind)) throw new UsageError(`unknown act kind "${kind}"\nusage: ${USAGE.act}`);
+      return dispatch(kind, [ref, ...more]);
     }
     case 'click':
     case 'dblclick':
     case 'check':
     case 'uncheck':
-    case 'hover': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE[command] ?? '');
-      return { method: 'act', params: { ref, kind: command } };
-    }
+    case 'hover':
+    case 'clear':
+    case 'type':
+    case 'select':
+    case 'upload':
+      return dispatchAct(command, argv);
     case 'fill':
-    case 'type': {
-      const { values, positionals } = sub(argv, { secret: { type: 'boolean' } });
-      const ref = requirePositional(positionals, 0, 'ref', USAGE[command] ?? '');
-      return { method: 'act', params: { ref, kind: command, value: positionals[1], secret: bool(values.secret) } };
-    }
-    case 'select': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.select ?? '');
-      const value = requirePositional(positionals, 1, 'value', USAGE.select ?? '');
-      return { method: 'act', params: { ref, kind: 'select', value } };
-    }
-    case 'press': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.press ?? '');
-      const key = requirePositional(positionals, 1, 'key', USAGE.press ?? '');
-      return { method: 'act', params: { ref, kind: 'press', value: key } };
-    }
-    case 'scroll': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.scroll ?? '');
-      return { method: 'act', params: { ref, kind: 'scroll', value: positionals[1] } };
-    }
-    case 'upload': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.upload ?? '');
-      const file = requirePositional(positionals, 1, 'file', USAGE.upload ?? '');
-      return { method: 'act', params: { ref, kind: 'upload', value: resolvePath(file) } };
-    }
+      return dispatchFill(argv);
+    case 'press':
+      return dispatchPress(argv);
+    case 'scroll':
+      return dispatchScroll(argv);
+    case 'drag':
+      return dispatchDrag(argv);
+    case 'wait':
+      return dispatchWait(argv);
+    case 'dialog':
+      return dispatchDialog(argv);
+    case 'steps':
+      return dispatchSteps(argv, dispatch);
     case 'detail': {
       const { positionals } = sub(argv, {});
+      atMost(positionals, 1, 'detail', 'one ref');
       return { method: 'detail', params: { ref: requirePositional(positionals, 0, 'ref', USAGE.detail ?? '') } };
     }
     case 'history': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         limit: { type: 'string' },
         from: { type: 'string' },
         to: { type: 'string' },
       });
+      atMost(positionals, 0, 'history');
       return {
         method: 'history',
         params: {
@@ -238,11 +220,12 @@ function dispatch(command: string, argv: string[]): Dispatch {
     }
     case 'effects': {
       const { values, positionals } = sub(argv, { all: { type: 'boolean' } });
+      atMost(positionals, 1, 'effects', 'one action id');
       const id = requirePositional(positionals, 0, 'id', USAGE.effects ?? '');
       return { method: 'effects', params: { action: toNumber(id, 'id'), all: bool(values.all) } };
     }
     case 'trace': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         action: { type: 'string' },
         since: { type: 'string' },
         type: { type: 'string' },
@@ -253,6 +236,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         method: { type: 'string' },
         status: { type: 'string' },
       });
+      atMost(positionals, 0, 'trace');
       return {
         method: 'trace',
         params: {
@@ -275,6 +259,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         curl: { type: 'boolean' },
         reveal: { type: 'boolean' },
       });
+      atMost(positionals, 1, 'request', 'one request id');
       const id = requirePositional(positionals, 0, 'id', USAGE.request ?? '');
       return {
         method: 'request',
@@ -283,42 +268,41 @@ function dispatch(command: string, argv: string[]): Dispatch {
     }
     case 'snapshot': {
       const { values, positionals } = sub(argv, { before: { type: 'boolean' }, after: { type: 'boolean' } });
+      atMost(positionals, 1, 'snapshot', 'one action id');
       const id = requirePositional(positionals, 0, 'id', USAGE.snapshot ?? '');
       const phase = bool(values.before) ? 'before' : 'after';
       return { method: 'snapshot', params: { action: toNumber(id, 'id'), phase } };
     }
     case 'screenshot': {
       const { values, positionals } = sub(argv, { full: { type: 'boolean' }, force: { type: 'boolean' } });
+      atMost(positionals, 1, 'screenshot', 'one path');
       return {
         method: 'screenshot',
         params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]), full: bool(values.full), force: bool(values.force) },
       };
     }
     case 'console': {
-      const { values } = sub(argv, { errors: { type: 'boolean' }, limit: { type: 'string' } });
-      return { method: 'console', params: { errors: bool(values.errors), limit: toNumber(str(values.limit), '--limit') } };
+      const { values, positionals } = sub(argv, { errors: { type: 'boolean' }, limit: { type: 'string' }, all: { type: 'boolean' } });
+      atMost(positionals, 0, 'console');
+      return { method: 'console', params: { errors: bool(values.errors), limit: toNumber(str(values.limit), '--limit'), all: bool(values.all) } };
     }
     case 'cookies':
     case 'storage': {
-      const { values } = sub(argv, { reveal: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { reveal: { type: 'boolean' } });
+      atMost(positionals, 0, command);
       return { method: command, params: { reveal: bool(values.reveal) } };
     }
-    case 'tabs': {
-      const { values, positionals } = sub(argv, { select: { type: 'string' }, close: { type: 'string' } });
-      // `tabs use t2` used to list the tabs and ignore the rest without a word,
-      // so the tab never changed and nothing said why.
-      if (positionals.length > 0) {
-        throw new UsageError(`tabs takes no positional argument (got "${positionals[0]!}")\nusage: ${USAGE.tabs ?? ''}`);
-      }
-      return { method: 'tabs', params: { select: str(values.select), close: str(values.close) } };
-    }
+    case 'tabs':
+      return dispatchTabs(argv);
     case 'eval': {
       const { values, positionals } = sub(argv, { ref: { type: 'string' } });
+      atMost(positionals, 1, 'eval', 'one expression');
       const expr = requirePositional(positionals, 0, 'expr', USAGE.eval ?? '');
       return { method: 'eval', params: { expr, ref: str(values.ref) } };
     }
     case 'replay': {
       const { values, positionals } = sub(argv, { yes: { type: 'boolean' } });
+      atMost(positionals, 1, 'replay', 'one request id');
       const id = requirePositional(positionals, 0, 'requestId', USAGE.replay ?? '');
       return { method: 'replay', params: { id, yes: bool(values.yes) } };
     }
@@ -343,6 +327,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
     }
     case 'export': {
       const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' }, force: { type: 'boolean' } });
+      atMost(positionals, 2, 'export', 'a format and a path');
       const format = requirePositional(positionals, 0, 'format', USAGE.export ?? '');
       return {
         method: 'export',
@@ -366,13 +351,15 @@ function dispatchRecord(sub_: string, argv: string[]): Dispatch {
       continue: { type: 'string' },
       at: { type: 'string' },
     });
+    atMost(positionals, 1, 'record start', 'one address');
     return {
       method: 'recordStart',
       params: { url: positionals[0], continue: str(values.continue), at: toNumber(str(values.at), '--at') },
     };
   }
   if (sub_ === 'stop') {
-    const { values } = sub(argv, { save: { type: 'string' } });
+    const { values, positionals } = sub(argv, { save: { type: 'string' } });
+    atMost(positionals, 0, 'record stop');
     const save = str(values.save);
     return { method: 'recordStop', params: { save: save === undefined ? undefined : resolveFlowRef(save) } };
   }
@@ -386,6 +373,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
       to: { type: 'string' },
       name: { type: 'string' },
     });
+    atMost(positionals, 1, 'flow save', 'one name');
     const file = resolveFlowRef(requirePositional(positionals, 0, 'file', USAGE['flow save'] ?? ''));
     return {
       method: 'flowSave',
@@ -402,6 +390,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
       from: { type: 'string' },
       param: { type: 'string', multiple: true },
     });
+    atMost(positionals, 1, 'flow run', 'one name; parameters go as --param k=v');
     const file = resolveFlowRef(requirePositional(positionals, 0, 'file', USAGE['flow run'] ?? ''));
     return {
       method: 'flowRun',
@@ -418,6 +407,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
       from: { type: 'string' },
       to: { type: 'string' },
     });
+    atMost(positionals, 1, 'flow link', 'one name; parameters go as --param k=v');
     const ref = requirePositional(positionals, 0, 'file', USAGE['flow link'] ?? '');
     // A bare name links the routine `routine run` would run, so the recipe
     // lands next to the file that will use it (routine dirs, RASTRO_FLOWS).
@@ -434,6 +424,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
   }
   if (sub_ === 'export') {
     const { values, positionals } = sub(argv, { out: { type: 'string' }, playwright: { type: 'boolean' } });
+    atMost(positionals, 1, 'flow export', 'one name');
     const file = requirePositional(positionals, 0, 'file', USAGE['flow export'] ?? '');
     const out = str(values.out);
     return {
@@ -443,6 +434,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
   }
   if (sub_ === 'import') {
     const { positionals } = sub(argv, {});
+    atMost(positionals, 2, 'flow import', 'two files');
     const file = requirePositional(positionals, 0, 'chrome.json', USAGE['flow import'] ?? '');
     const out = requirePositional(positionals, 1, 'out.yaml', USAGE['flow import'] ?? '');
     return { method: 'flowImport', params: { file: resolvePath(file), out: resolvePath(out) } };
@@ -729,6 +721,8 @@ function runSecret(args: string[], json: boolean): void {
     if (extra !== undefined && !extra.startsWith('--')) {
       throw new RastroError('the value cannot be passed as an argument', `run: rastro secret set ${name}`);
     }
+    // Asked for only when there is somewhere to keep it.
+    secretGet(name);
     secretSet(name, readSecretInteractively(`value for ${name}`, ['secret', 'set', name]));
     if (json) printJson({ name, stored: true });
     else console.log(`stored ${name}`);
@@ -755,6 +749,12 @@ function runSecret(args: string[], json: boolean): void {
   throw new RastroError(`unknown secret subcommand "${sub}"`, USAGE.secret);
 }
 
+/** `flow --help` has no usage line of its own: the ones of its subcommands. */
+function family(command: string): string | undefined {
+  const lines = Object.entries(USAGE).filter(([key]) => key.startsWith(`${command} `)).map(([, usage]) => usage);
+  return lines.length === 0 ? undefined : lines.join('\n       ');
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const { session, json, help, version, rest } = parseGlobalFlags(argv);
@@ -769,8 +769,10 @@ async function main(): Promise<void> {
   const args = allArgs;
 
   if (help || command === undefined) {
-    if (command !== undefined && USAGE[command] !== undefined) {
-      console.log(`usage: ${USAGE[command]}`);
+    const two = `${command ?? ''} ${args[0] ?? ''}`;
+    const usage = USAGE[two] ?? (command === undefined ? undefined : (USAGE[command] ?? family(command)));
+    if (usage !== undefined) {
+      console.log(`usage: ${usage}`);
     } else {
       console.log(TOP_LEVEL_HELP);
     }
@@ -779,7 +781,7 @@ async function main(): Promise<void> {
 
   if ((command === 'record' || command === 'flow' || command === 'routine' || command === 'flood') && (args[0] === undefined || args.includes('-h') || args.includes('--help'))) {
     const key = args[0] === undefined ? command : `${command} ${args[0]}`;
-    console.log(`usage: ${USAGE[key] ?? (command === 'flood' ? USAGE.flood : undefined) ?? TOP_LEVEL_HELP}`);
+    console.log(`usage: ${USAGE[key] ?? USAGE[command] ?? family(command) ?? TOP_LEVEL_HELP}`);
     return;
   }
 
@@ -983,6 +985,7 @@ async function main(): Promise<void> {
       if (engine !== 'auto' && engine !== 'browser' && engine !== 'http') {
         throw new UsageError(`--engine expects auto, browser or http, got "${engine}"`);
       }
+      atMost(positionals, 1, 'routine run', 'one name; parameters go as --param k=v');
       const routine = routines.findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine run'] ?? ''));
       const runSession = sessionIsExplicit(argv) ? session : (routine.tool.session ?? session);
       const result = await routines.dispatchRoutine(routine, parseKeyValues(list(values.param), '--param') ?? {}, runSession, {
@@ -998,8 +1001,12 @@ async function main(): Promise<void> {
     }
     const method: RpcMethod = target.method;
     // A whole flow is given the time a routine is: the daemon would go on writing after the caller gave up.
-    const wholeFlow = method === 'flowRun' || method === 'flowLink';
-    const callOptions: CallOptions = wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {};
+    const wholeFlow = method === 'flowRun' || method === 'flowLink' || method === 'steps';
+    if (method === 'wait' && actionTimeoutMs !== undefined) target.params.timeoutMs = actionTimeoutMs;
+    // A wait may be longer than the time any other call is given.
+    const waiting = method === 'wait' ? Number(target.params.timeoutMs ?? target.params.ms ?? 0) : 0;
+    const callOptions: CallOptions =
+      waiting > 60_000 ? { timeoutMs: waiting + 60_000 } : wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {};
     if (actionTimeoutMs !== undefined) callOptions.actionTimeoutMs = actionTimeoutMs;
     const result = await call(session, method, target.params, callOptions);
     printResult(session, command, json, result);

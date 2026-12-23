@@ -12,7 +12,7 @@ import type { RequestRecord } from '../src/core/types.ts';
 import { EngineCore } from '../src/engine/engine.ts';
 import { NO_POLICY } from '../src/security/policy.ts';
 import { html, startSite } from './fixtures/sites.ts';
-import { heldSecrets } from '../src/engine/secret-fields.ts';
+import { heldSecrets } from '../src/perception/secret-fields.ts';
 import { resolveExecutablePath } from '../src/engine/session.ts';
 import { toHar } from '../src/export/har.ts';
 import { toCurl } from '../src/format/output.ts';
@@ -184,6 +184,14 @@ test('a one-time code in a plain text box is masked without being told, and pw-t
     await engine.act({ ref: refs[0], kind: 'fill', value: '918273' });
     await engine.act({ ref: refs[1], kind: 'fill', value: 'Lima' });
     expect(engine.store.actions().slice(-2).map((a) => a.value)).toEqual([MASK, 'Lima']);
+    // The same through the two commands that act several times in one call.
+    const form = await engine.fillForm({ fields: [{ ref: refs[0], value: '445566' }, { ref: refs[1], value: 'Quito' }] });
+    expect(engine.store.actions().slice(-2).map((a) => a.value)).toEqual([MASK, 'Quito']);
+    const steps = await engine.steps({ steps: [{ do: 'act', ref: refs[0], kind: 'fill', value: '778899' }, { do: 'view' }] });
+    expect(engine.store.actions().at(-1)?.value).toBe(MASK);
+    expect(JSON.stringify([form, steps])).not.toMatch(/445566|778899/);
+    expect(JSON.stringify(engine.store.actions().map((a) => engine.store.getSnapshot(a.snapshotAfter!)))).not.toMatch(/918273|445566|778899/);
+    await expect(engine.steps({ steps: [{ do: 'eval', js: '1' }] })).rejects.toThrow();
     await expect(engine.export({ format: 'pw-trace' })).rejects.toThrow(/refused/);
   } finally {
     await engine.shutdown();
