@@ -161,7 +161,7 @@ export class FlowController {
       // auto-launch (see runner.ts). The host comes from `url` when given,
       // else from the continued flow's own first navigation.
       const host = params.url ? hostOf(params.url) : firstNavigationHost(this.continuedSteps);
-      await this.core.open({ headed, allowWrite: host ? [host] : [] });
+      await this.core.open({ headed, allowWrite: host ? [host] : [], implied: true });
     } else if (headed) {
       // A session opened earlier is headless, and a human cannot drive what
       // they cannot see. Switching costs a relaunch (headed is a property of

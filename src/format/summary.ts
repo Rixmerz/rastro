@@ -61,6 +61,8 @@ export function buildSummary(input: SummaryInput): EffectSummary {
   const tabsOpened: string[] = [];
   const downloads: string[] = [];
   const blockedWrites: string[] = [];
+  const blockedRequests: string[] = [];
+  const heldWrites: string[] = [];
   const wsSent: string[] = [];
   const otherWrites: string[] = [];
   // Writes the recorder saw are already in «N req».
@@ -105,13 +107,22 @@ export function buildSummary(input: SummaryInput): EffectSummary {
         blockedWrites.push(d.host);
         break;
       }
+      case 'blocked_request': {
+        blockedRequests.push((event.data as { host: string }).host);
+        break;
+      }
+      case 'held_write': {
+        heldWrites.push((event.data as { what: string }).what);
+        break;
+      }
       case 'ws_sent': {
         const d = event.data as { url: string };
         wsSent.push(URL.canParse(d.url) ? new URL(d.url).host : d.url);
         break;
       }
       case 'write_sent': {
-        const d = event.data as { method: string; url: string };
+        const d = event.data as { method: string; url: string; held?: string };
+        if (d.held !== undefined) break; // an approved write: the action itself says so
         const key = `${d.method} ${d.url}`;
         const left = counted.get(key) ?? 0;
         if (left > 0) counted.set(key, left - 1);
@@ -139,6 +150,8 @@ export function buildSummary(input: SummaryInput): EffectSummary {
     tabsOpened,
     downloads,
     blockedWrites,
+    ...(blockedRequests.length > 0 ? { blockedRequests } : {}),
+    ...(heldWrites.length > 0 ? { heldWrites } : {}),
     wsSent,
     otherWrites,
     blocked: blocked ?? blockedState,
@@ -191,6 +204,15 @@ function summaryParts(summary: EffectSummary, base?: string): string[] {
   if (summary.blockedWrites.length > 0) {
     const hosts = [...new Set(summary.blockedWrites)];
     parts.push(`${plural(summary.blockedWrites.length, 'write')} blocked (${hosts.join(', ')})`);
+  }
+
+  if (summary.blockedRequests && summary.blockedRequests.length > 0) {
+    parts.push(`${plural(summary.blockedRequests.length, 'request')} blocked (${[...new Set(summary.blockedRequests)].join(', ')})`);
+  }
+
+  for (const what of summary.heldWrites ?? []) {
+    const id = what.split(' ', 1)[0]!;
+    parts.push(`write held, not sent: ${what} (rastro approve ${id}, or deny ${id})`);
   }
 
   if (summary.otherWrites && summary.otherWrites.length > 0) {

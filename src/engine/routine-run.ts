@@ -5,33 +5,21 @@
 // the daemon can scope the session's lists and knows which requests the run
 // sent.
 
-import { readFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
+import { expandHome } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
-import { resolveFlowRef } from '../core/paths.ts';
-import { navigationHosts, parseFlow, type Flow } from '../flow/format.ts';
+import { navigationHosts, parseFlow, stepKind, substitute, type Flow, type FlowStep } from '../flow/format.ts';
 import { evaluateCondition, runFlow, type RunFlowResult } from '../flow/runner.ts';
 import { validateRoutineParams } from '../routines/params.ts';
 import { contentHash, isVerified, markVerified, recordRun } from '../routines/state.ts';
 import { bareOf, isWriteMethod, type RoutineResult, type WriteRecord } from '../routines/result.ts';
 import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
+import { assertTrustedText, resolveLoginFile, writeHosts } from '../routines/trust.ts';
+import { assertWithin, clipWrites } from '../security/policy.ts';
+import { assertInsideDirs } from '../security/sandbox.ts';
 import type { EngineCore } from './engine.ts';
-
-function expandHome(path: string): string {
-  if (path.startsWith('~/')) return join(homedir(), path.slice(2));
-  return path;
-}
-
-/** A `login:` reference: a sibling of the routine first, then the usual lookup. */
-function resolveLoginFile(ref: string, routineFile: string): string {
-  if (!ref.includes('/') && !/\.ya?ml$/i.test(ref)) {
-    const sibling = join(dirname(routineFile), `${ref}.yaml`);
-    if (existsSync(sibling)) return sibling;
-  }
-  return resolveFlowRef(ref);
-}
+import { setPermissions } from './permissions.ts';
 
 /**
  * Every write the run sent, by time rather than by attribution: a POST that
@@ -98,6 +86,28 @@ function currentUrl(core: EngineCore): string | undefined {
 export interface RoutineRunInput {
   file: string;
   params?: Record<string, unknown>;
+  /** Refuse anything a person has not trusted, whatever the caller's list said. */
+  trustedOnly?: boolean;
+}
+
+/** Every file the routine will upload, checked before its first step: found
+ * half-way, a write has already gone out. */
+function assertUploads(steps: FlowStep[], values: Record<string, string>, dirs: string[]): void {
+  for (const step of steps) {
+    const raw = step as unknown as Record<string, unknown>;
+    const kind = stepKind(step);
+    if (kind === 'if') {
+      assertUploads(raw['then'] as FlowStep[], values, dirs);
+      assertUploads((raw['else'] as FlowStep[] | undefined) ?? [], values, dirs);
+    } else if (kind === 'upload') assertInsideDirs(substitute(raw['value'] as string, values), dirs);
+  }
+}
+
+/** Writes the guard stopped during the run, by host. */
+function blockedHosts(core: EngineCore, firstAction: number): string[] {
+  const start = core.store.actions({ from: firstAction, limit: 1 })[0]?.t0;
+  if (start === undefined) return [];
+  return [...new Set(core.store.events({ since: start, types: ['blocked_write'] }).map((e) => String(e.data['host'])))];
 }
 
 export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInput): Promise<RoutineResult> {
@@ -107,37 +117,42 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
   const name = basename(input.file).replace(/\.ya?ml$/i, '');
   if (!flow.tool) throw new RastroError(`${name} is a flow, not a routine`, 'add a tool: block to expose it');
   const tool = flow.tool;
+  const loginText = tool.login === undefined ? undefined : readFileSync(resolveLoginFile(tool.login, input.file), 'utf8');
+  if (input.trustedOnly === true || core.policy.routines === 'trusted') assertTrustedText(name, text, loginText);
   const values = validateRoutineParams(flow, input.params);
 
-  const allowWrite = tool.allowWrite ?? navigationHosts(flow.steps, values);
+  // What the routine declares has to fit the policy; what is only read off its
+  // steps is trimmed to it. A routine that says it reads gets no writes.
   const allowUpload = (tool.allowUpload ?? []).map((d) => resolve(expandHome(d)));
+  assertWithin(core.policy, { allowWrite: tool.allowWrite, allowUpload });
+  const allowWrite = writeHosts(flow, values, core.policy);
 
-  // Scope the lists to this run. `open` on a live session *replaces* them,
-  // so the previous ones are saved and put back whatever happens.
-  const hadSession = core.session !== undefined;
-  const previous = hadSession
-    ? { allowWrite: [...core.session!.allowWrite], allowUpload: core.session!.uploadDirs.slice(1) }
-    : { allowWrite: [] as string[], allowUpload: [] as string[] };
-  await core.open({ allowWrite, allowUpload });
+  // The run gets the routine's permissions and nothing of the session's, which
+  // come back whatever happens.
+  await core.open({});
+  const previous = core.requireSession().permissions();
+  setPermissions(core, { allowWrite, allowUpload, approveWrites: core.policy.approveWrites }, `routine ${name}`);
 
   const firstAction = nextActionId(core);
   let attemptFirst = firstAction;
   let loginRefreshed = false;
   let run: RunFlowResult;
   try {
+    assertUploads(flow.steps, values, core.requireSession().uploadDirs);
     run = await runFlow({ core }, flow, { params: values });
 
-    if (!run.ok && tool.login !== undefined && tool.loginWhen !== undefined && writesOf(core, firstAction).length === 0) {
+    if (!run.ok && loginText !== undefined && tool.loginWhen !== undefined && writesOf(core, firstAction).length === 0) {
       if (await evaluateCondition(core, tool.loginWhen, [])) {
-        const loginFlow = parseFlow(readFileSync(resolveLoginFile(tool.login, input.file), 'utf8'));
+        const loginFlow = parseFlow(loginText);
         // The login form usually posts to its own host (an SSO one, often), so
         // widen the list for the login run by that flow's own hosts.
-        const loginHosts = loginFlow.tool?.allowWrite ?? navigationHosts(loginFlow.steps, {});
-        core.session?.applyOptions({ allowWrite: [...new Set([...allowWrite, ...loginHosts])] });
+        const loginHosts = loginFlow.tool?.allowWrite ?? clipWrites(core.policy, navigationHosts(loginFlow.steps, {}));
+        assertWithin(core.policy, { allowWrite: loginHosts });
+        setPermissions(core, { allowWrite: [...new Set([...allowWrite, ...loginHosts])] }, `login ${tool.login!}`);
         const login = await runFlow({ core }, loginFlow, {});
-        core.session?.applyOptions({ allowWrite });
+        setPermissions(core, { allowWrite }, `routine ${name}`);
         if (!login.ok) {
-          run = { ...run, reason: `login flow ${tool.login} failed: ${login.reason ?? 'unknown error'}` };
+          run = { ...run, reason: `login flow ${tool.login!} failed: ${login.reason ?? 'unknown error'}` };
         } else {
           loginRefreshed = true;
           attemptFirst = nextActionId(core);
@@ -146,8 +161,13 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
       }
     }
     if (run.ok && tool.effect !== 'read' && writesOf(core, firstAction).length === 0) await waitForLateWrite(core, firstAction);
+  } catch (err) {
+    // Before the first action nothing can have been sent, and the error says
+    // more on its own. After it, the report of what was sent must survive.
+    if (nextActionId(core) === firstAction) throw err;
+    run = { ok: false, stepsRun: nextActionId(core) - firstAction, reason: core.secrets.mask(err instanceof Error ? err.message : String(err)), lines: [] };
   } finally {
-    core.session?.applyOptions(previous);
+    if (core.session !== undefined) setPermissions(core, previous, `end of ${name}`);
   }
 
   const lastAction = core.store.lastAction()?.id ?? 0;
@@ -168,6 +188,10 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
     verified: run.ok || isVerified(hash),
   };
   if (run.ok && tool.effect !== 'read' && writes.length === 0) result.wroteNothing = true;
+  const stopped = blockedHosts(core, firstAction);
+  if (stopped.length > 0) {
+    result.blockedHosts = stopped;
+  }
   if (run.outputs) result.outputs = run.outputs;
   const finalUrl = currentUrl(core);
   if (finalUrl) result.finalUrl = finalUrl;

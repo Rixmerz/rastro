@@ -1,14 +1,19 @@
 // Browser/context/page lifecycle: tabs registry, dialog policy, downloads,
 // popups, crash detection with lazy relaunch, and the write guard.
 
-import { chmodSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 import type { SessionPaths } from '../core/paths.ts';
 import { assertProfileFree, backupSavedSession, loadBinding, restoreSavedSession, type ProfileBinding } from '../core/profiles.ts';
-import { hostAllowed } from '../core/target.ts';
+import { writePrivateFile } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
+import { dirsBeyond, NO_POLICY, type Policy } from '../security/policy.ts';
+import { hostAllowed, isWriteMethod, requestAllowed } from '../security/rules.ts';
+import { HeldWrites, type HeldWrite } from './held.ts';
+import { guardBlobWorkers, guardWebSockets, WorkerGuard, type WebSocketGuard } from './websocket-guard.ts';
 import { applyEmulation, type Emulation } from './viewport.ts';
 
 export interface TabRecord {
@@ -21,8 +26,17 @@ export interface SessionOptions {
   allowWrite?: string[];
   /** Absolute directories `upload` may read from, besides the session uploads dir. */
   allowUpload?: string[];
+  /** Hosts pages may talk to at all, reads included; absent, any. */
+  allowHosts?: string[];
+  /** Absolute directories whose files may be opened as pages. */
+  allowFiles?: string[];
+  /** Hold a write outside the allowlist for a person instead of blocking it. */
+  approveWrites?: boolean;
   dialogs?: 'accept' | 'dismiss';
 }
+
+/** The part of the options that says what the session may do. */
+export type Permissions = Required<Pick<SessionOptions, 'allowWrite' | 'allowUpload' | 'allowFiles' | 'approveWrites'>> & Pick<SessionOptions, 'allowHosts'>;
 
 /** Callbacks the engine wires up to turn session lifecycle moments into trace
  * events; session.ts has no store dependency of its own. */
@@ -35,6 +49,12 @@ export interface SessionHooks {
   /** `body` and `contentType` are what the browser built for the aborted
    * request, when it exposes them; they never left the browser. */
   onBlockedWrite(tabId: string, method: string, url: string, host: string, body?: string, contentType?: string): void;
+  /** A request of any method to a place pages may not reach. */
+  onBlockedRequest?(tabId: string, method: string, url: string): void;
+  /** A WebSocket message that left from a worker, where no recorder listens. */
+  onWorkerSocketSent?(tabId: string, url: string, message: string): void;
+  /** A write waiting for a person; the server has received nothing. */
+  onHeldWrite?(write: HeldWrite): void;
   onCrash(tabId: string): void;
   /**
    * Best-effort sighting of every context-wide request as Playwright's own
@@ -57,7 +77,7 @@ export interface SessionHooks {
    * list of writes a session makes: "no write was sent" is only true if this
    * never fired.
    */
-  onWriteSent?(tabId: string, method: string, url: string, resourceType: string): void;
+  onWriteSent?(tabId: string, method: string, url: string, resourceType: string, heldId?: string): void;
 }
 
 /**
@@ -125,7 +145,16 @@ function extensionArgs(): string[] {
 
 export { hostAllowed };
 
-const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+/** Whether a `file:` address is inside the session's directories and the policy's. */
+export function mayOpenFile(url: string, allowFiles: string[], policy: Policy): boolean {
+  let path: string;
+  try {
+    path = fileURLToPath(url);
+  } catch {
+    return false;
+  }
+  return dirsBeyond([path], allowFiles).length === 0 && dirsBeyond([path], policy.allowFiles).length === 0;
+}
 
 const EGL_VENDOR_DIR = '/usr/share/glvnd/egl_vendor.d';
 const VULKAN_ICD_DIR = '/usr/share/vulkan/icd.d';
@@ -169,6 +198,12 @@ export class Session {
   allowWrite: string[];
   /** Session uploads dir plus any `allowUpload` dirs from the latest options. */
   uploadDirs: string[];
+  allowHosts: string[] | undefined;
+  allowFiles: string[];
+  approveWrites: boolean;
+  /** The person's ceiling, checked on every request next to the session's own lists. */
+  readonly policy: Policy;
+  readonly held = new HeldWrites();
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
   /** Set by a flood: why a GET must not be sent, or undefined. */
@@ -188,13 +223,17 @@ export class Session {
   private recoveredFromCrash = false;
   private isDead = false;
 
-  private constructor(context: BrowserContext, paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks) {
+  private constructor(context: BrowserContext, paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks, policy: Policy) {
     this.hooks = hooks;
+    this.policy = policy;
     this.context = context;
     this.paths = paths;
     this.downloadsPath = paths.downloads;
     this.allowWrite = opts.allowWrite ?? [];
     this.uploadDirs = [paths.uploads, ...(opts.allowUpload ?? [])];
+    this.allowHosts = opts.allowHosts;
+    this.allowFiles = opts.allowFiles ?? [];
+    this.approveWrites = opts.approveWrites ?? false;
     this.dialogs = opts.dialogs ?? 'accept';
     this.headed = opts.headed ?? false;
   }
@@ -205,9 +244,9 @@ export class Session {
     return this.isDead;
   }
 
-  static async launch(paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks): Promise<Session> {
+  static async launch(paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks, policy: Policy = NO_POLICY): Promise<Session> {
     const context = await Session.createContext(paths, opts);
-    const session = new Session(context, paths, opts, hooks);
+    const session = new Session(context, paths, opts, hooks, policy);
     session.wireContext();
 
     const initial = context.pages()[0] ?? (await context.newPage());
@@ -217,26 +256,23 @@ export class Session {
   }
 
   /**
-   * Points the profile's omnibox at DuckDuckGo.
+   * Settles two preferences of Rastro's own profile before the browser starts
+   * (Chromium rewrites the file on exit and would drop a later edit).
    *
-   * Chromium's built-in default is Google, and Google refuses automated
-   * browsers: anything typed in the address bar that is not already a URL
-   * becomes a Google search and lands on a reCAPTCHA that will not validate no
-   * matter who clicks it — not even a human driving a recording. DuckDuckGo
-   * serves the same browser without complaint.
-   *
-   * Written before launch, because Chromium rewrites Preferences on exit and
-   * would drop an edit made while it is running. A profile that has no
-   * Preferences yet gets this on its second launch, which is soon enough: the
-   * first one has no omnibox history to search from either.
+   * - The omnibox searches DuckDuckGo: Google, the built-in default, answers
+   *   automated browsers with a CAPTCHA nobody can pass, not even a person
+   *   driving a recording.
+   * - No password leak check: with it on, Chromium asks a Google server about
+   *   every password submitted, traffic no trace of ours can show.
    */
-  private static seedSearchEngine(profile: string): void {
+  private static seedPreferences(profile: string): void {
     const file = join(profile, 'Default', 'Preferences');
-    if (!existsSync(file)) return;
     try {
-      const prefs = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-      if (prefs.default_search_provider_data !== undefined) return;
-      prefs.default_search_provider_data = {
+      const prefs = existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>) : {};
+      const inner = (prefs.profile ?? {}) as Record<string, unknown>;
+      if (prefs.default_search_provider_data !== undefined && inner.password_manager_leak_detection === false) return;
+      prefs.profile = { ...inner, password_manager_leak_detection: false };
+      prefs.default_search_provider_data ??= {
         template_url_data: {
           short_name: 'DuckDuckGo',
           keyword: 'duckduckgo.com',
@@ -249,17 +285,18 @@ export class Session {
           id: '2',
         },
       };
-      writeFileSync(file, JSON.stringify(prefs), { mode: 0o600 });
+      mkdirSync(join(profile, 'Default'), { recursive: true, mode: 0o700 });
+      writePrivateFile(file, JSON.stringify(prefs), { replace: true });
     } catch {
       // A corrupt or unreadable Preferences file is Chromium's to rebuild;
-      // the search engine is a convenience, never a reason not to launch.
+      // neither preference is a reason not to launch.
     }
   }
 
   private static async createContext(paths: SessionPaths, opts: SessionOptions): Promise<BrowserContext> {
     const borrowed = loadBinding(paths);
     if (borrowed === null) {
-      Session.seedSearchEngine(paths.profile);
+      Session.seedPreferences(paths.profile);
     } else {
       if (!existsSync(borrowed.executable)) {
         throw new RastroError(`${borrowed.label} is no longer installed at ${borrowed.executable}`, `bind the profile again: rastro profile use ${borrowed.browser}:${borrowed.profileDirectory}`);
@@ -275,7 +312,12 @@ export class Session {
       ...(headed && process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
       // Only a hint: a tiling compositor sizes the window itself.
       ...(headed ? ['--window-size=1280,900'] : []),
-      ...(borrowed === null ? [] : [`--profile-directory=${borrowed.profileDirectory}`]),
+      // The browser's own chatter with accounts.google.com, which no trace of
+      // ours shows. A borrowed profile keeps its account.
+      ...(borrowed === null ? ['--gaia-url=http://127.0.0.1:9'] : [`--profile-directory=${borrowed.profileDirectory}`]),
+      // WebRTC sends packets no guard can judge by host: off, unless every
+      // host may be written to. (WebTransport: websocket-guard.ts.)
+      ...(opts.allowWrite?.includes('*') ? [] : ['--webrtc-ip-handling-policy=disable_non_proxied_udp']),
       ...extensionArgs(),
     ];
     /**
@@ -381,7 +423,8 @@ export class Session {
     this.closedByUs = false;
     this.isDead = false;
 
-    const opts: SessionOptions = { headed: this.headed, allowWrite: this.allowWrite, dialogs: this.dialogs };
+    this.held.clear();
+    const opts: SessionOptions = { headed: this.headed, dialogs: this.dialogs, ...this.permissions() };
     this.context = await Session.createContext(this.paths, opts);
     this.wireContext();
 
@@ -391,10 +434,40 @@ export class Session {
   }
 
   /** Mutates the live session's allowlist/dialog policy in place. */
-  applyOptions(opts: { allowWrite?: string[]; allowUpload?: string[]; dialogs?: 'accept' | 'dismiss' }): void {
+  applyOptions(opts: Partial<Permissions> & { dialogs?: 'accept' | 'dismiss' }): void {
     if (opts.allowWrite !== undefined) this.allowWrite = opts.allowWrite;
     if (opts.allowUpload !== undefined) this.uploadDirs = [this.paths.uploads, ...opts.allowUpload];
+    if (opts.allowHosts !== undefined) this.allowHosts = opts.allowHosts;
+    if (opts.allowFiles !== undefined) this.allowFiles = opts.allowFiles;
+    if (opts.approveWrites !== undefined) this.approveWrites = opts.approveWrites;
     if (opts.dialogs !== undefined) this.dialogs = opts.dialogs;
+  }
+
+  /** What the session may do right now, as a copy: to report it, or to put it back. */
+  permissions(): Permissions {
+    return {
+      allowWrite: [...this.allowWrite],
+      allowUpload: this.uploadDirs.slice(1),
+      allowFiles: [...this.allowFiles],
+      approveWrites: this.approveWrites,
+      ...(this.allowHosts === undefined ? {} : { allowHosts: [...this.allowHosts] }),
+    };
+  }
+
+  private underCeiling(method: string, url: string): boolean {
+    return this.policy.allowWrite === undefined || requestAllowed(method, url, this.policy.allowWrite);
+  }
+
+  /** Whether a write may leave: the session's list says so and the policy does not object. */
+  mayWrite(method: string, url: string): boolean {
+    return requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
+  }
+
+  /** Whether a page may talk to `url` at all. */
+  mayReach(url: string): boolean {
+    if (url.startsWith('file:')) return mayOpenFile(url, this.allowFiles, this.policy);
+    if (!/^(?:https?|wss?):/i.test(url)) return true;
+    return [this.allowHosts, this.policy.allowHosts].every((list) => list === undefined || requestAllowed('GET', url, list));
   }
 
   /** Sets (or with null, clears) the screen-size emulation on every open tab. */
@@ -545,6 +618,8 @@ export class Session {
   }
 
   private guardInstalled: Promise<void> = Promise.resolve();
+  private sockets: WebSocketGuard | undefined;
+  private workers: WorkerGuard | undefined;
   /** Main-frame (target) id → tab id, to credit a write to its tab. */
   private readonly tabByTarget = new Map<string, string>();
 
@@ -630,7 +705,20 @@ export class Session {
     const client = await page.context().newCDPSession(page);
     const { targetInfo } = (await client.send('Target.getTargetInfo')) as { targetInfo: { targetId: string } };
     this.tabByTarget.set(targetInfo.targetId, id);
-    await client.detach();
+    await this.guardInstalled.catch(() => undefined); // it makes the socket guard
+    if (this.sockets === undefined) return;
+    await guardBlobWorkers(client, this.sockets);
+    // A frame from another site runs in its own process, workers included.
+    const sockets = this.sockets;
+    const seen = new WeakSet<object>();
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame() || seen.has(frame)) return;
+      void (async () => {
+        const own = await page.context().newCDPSession(frame);
+        seen.add(frame);
+        await guardBlobWorkers(own, sockets);
+      })().catch(() => undefined); // same process as the page: its session covers it
+    });
   }
 
   /**
@@ -645,7 +733,8 @@ export class Session {
    * browser will really use, so a 302 after a login goes on as the GET it is
    * and a 307 to another host is judged as the write it is.
    *
-   * Not requests, so not seen here: WebSocket messages and WebRTC.
+   * Not requests, so not seen here: WebSocket messages (websocket-guard.ts),
+   * WebRTC (switched off in `createContext`) and WebTransport (removed there too).
    */
   private async installWriteGuard(): Promise<void> {
     const browser = this.context.browser();
@@ -656,6 +745,20 @@ export class Session {
         // The request died with its page before we answered: nothing was sent.
       });
     });
+    const sockets: WebSocketGuard = {
+      maySend: (url) => this.mayWrite('GET', url) || this.mayWrite('POST', url),
+      mayConnect: (url) => this.mayReach(url),
+      onBlocked: (url, message) => {
+        const host = URL.canParse(url) ? new URL(url).hostname : '';
+        if (message === undefined) this.safeHook(() => this.hooks.onBlockedRequest?.(this.activeTabId, 'WEBSOCKET', url));
+        else this.safeHook(() => this.hooks.onBlockedWrite(this.activeTabId, 'WEBSOCKET', url, host, message));
+      },
+      onWorkerSent: (url, message) => this.safeHook(() => this.hooks.onWorkerSocketSent?.(this.activeTabId, url, message)),
+    };
+    this.sockets = sockets;
+    await guardWebSockets(this.context, sockets);
+    this.workers = new WorkerGuard(await browser.newBrowserCDPSession(), sockets);
+    await this.workers.watch();
     await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     // Workers already running (an extension's starts with the browser) keep the
     // unguarded loader they were born with: stop them, the next event starts
@@ -667,6 +770,38 @@ export class Session {
     await local.detach();
   }
 
+  /** Approved form posts on their way, by address: the navigation that
+   * `replayable` starts is a GET until the guard gives it its body back. */
+  private readonly replays = new Map<string, { id: string; method: string; headers: Record<string, string>; postData: string }>();
+
+  /** How to send a cancelled form post later, exactly as captured. Undefined
+   * for one with a file in it, whose bytes the browser does not hand over. */
+  private replayable(event: CdpFetchRequestPaused): ((id: () => string) => Promise<number | undefined>) | undefined {
+    const { request, frameId } = event;
+    const parts = request.postDataEntries ?? [];
+    if (request.hasPostData && (parts.length === 0 || parts.some((p) => p.bytes === undefined))) return undefined;
+    const tabId = frameId === undefined ? undefined : this.tabByTarget.get(frameId);
+    const page = tabId === undefined ? undefined : this.tab(tabId)?.page;
+    if (page === undefined) return undefined; // inside a frame: nothing to navigate from outside
+    const from = page.url();
+    return async (id) => {
+      if (page.isClosed() || page.url() !== from) throw new Error('page gone');
+      const postData = Buffer.concat(parts.map((p) => Buffer.from(p.bytes ?? '', 'base64'))).toString('base64');
+      // The guard sees addresses without their fragment.
+      const url = request.url.replace(/#.*$/, '');
+      this.replays.set(url, { id: id(), method: request.method, headers: request.headers, postData });
+      try {
+        return (await page.goto(url, { waitUntil: 'commit' }))?.status();
+      } catch {
+        // Sent already, or not: the entry is taken when the request leaves.
+        if (this.replays.has(url)) throw new Error('page gone');
+        return undefined;
+      } finally {
+        this.replays.delete(url);
+      }
+    };
+  }
+
   private async guardRequest(client: CDPSession, event: CdpFetchRequestPaused): Promise<void> {
     const { requestId, request } = event;
     const resourceType = event.resourceType.toLowerCase();
@@ -674,7 +809,19 @@ export class Session {
     this.safeHook(() => this.hooks.onRequestSeen?.(tabId, request.method, request.url, resourceType));
 
     const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
-    if (IDEMPOTENT_METHODS.has(request.method.toUpperCase())) {
+    if (!this.mayReach(request.url)) {
+      this.safeHook(() => this.hooks.onBlockedRequest?.(tabId, request.method, request.url));
+      await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+      return;
+    }
+    const replay = resourceType === 'document' ? this.replays.get(request.url) : undefined;
+    if (replay !== undefined) {
+      this.replays.delete(request.url);
+      this.safeHook(() => this.hooks.onWriteSent?.(tabId, replay.method, request.url, resourceType, replay.id));
+      await client.send('Fetch.continueRequest', { requestId, method: replay.method, postData: replay.postData, headers: headerList({ ...request.headers, ...replay.headers }) });
+      return;
+    }
+    if (!isWriteMethod(request.method)) {
       // A flood presses things nobody chose: a GET whose URL says it logs
       // out, deletes or buys is held like a write would be.
       const denied = !/^(?:script|stylesheet|image|font|media)$/.test(resourceType) && this.denyGet?.(request.url) !== undefined;
@@ -683,21 +830,56 @@ export class Session {
         await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
         return;
       }
+      if (isWorkerScript(event)) await this.workers?.attach(event.networkId!);
       await client.send('Fetch.continueRequest', { requestId });
       return;
     }
 
     const body = postDataOf(request);
-    if (!hostAllowed(host, this.allowWrite)) {
+    if (!this.mayWrite(request.method, request.url)) {
       const contentType = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+      // Approving one write is a way past the session's list, never past the
+      // policy's: a write beyond that one is blocked like any other.
+      const navigation = resourceType === 'document' ? this.replayable(event) : undefined;
+      if (this.approveWrites && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
+        const write = this.held.add(
+          { tabId, method: request.method, url: request.url, host, body, contentType, ...(navigation === undefined && event.networkId !== undefined ? { networkId: event.networkId } : {}) },
+          async (go) => {
+            if (navigation !== undefined) return go ? navigation(() => write.id) : undefined;
+            if (go) {
+              await client.send('Fetch.continueRequest', { requestId });
+              if (body !== undefined) this.safeHook(() => this.hooks.onWriteBody?.(request.method, request.url, body));
+              this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType, write.id));
+            } else await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+            return undefined;
+          },
+        );
+        this.safeHook(() => this.hooks.onHeldWrite?.(write));
+        // `Aborted` leaves the page where it was; any other reason would put
+        // an error page in its place.
+        if (navigation !== undefined) await client.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' });
+        return;
+      }
       this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host, body, contentType));
       await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
       return;
     }
     if (body !== undefined) this.safeHook(() => this.hooks.onWriteBody?.(request.method, request.url, body));
+    // Noted before it leaves: a write nobody knows about is worse than one
+    // noted and lost with its page.
     this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType));
     await client.send('Fetch.continueRequest', { requestId });
   }
+}
+
+/** The main script of a worker: the browser asks for it itself, so it lacks the
+ * User-Agent every request of a page carries, and its id is the worker's. */
+function isWorkerScript(event: CdpFetchRequestPaused): boolean {
+  return event.resourceType === 'Other' && event.networkId !== undefined && !Object.keys(event.request.headers).some((n) => n.toLowerCase() === 'user-agent');
+}
+
+function headerList(headers: Record<string, string>): { name: string; value: string }[] {
+  return Object.entries(headers).map(([name, value]) => ({ name, value }));
 }
 
 function postDataOf(request: CdpFetchRequest): string | undefined {
@@ -715,11 +897,13 @@ interface CdpFetchRequest {
   method: string;
   headers: Record<string, string>;
   postData?: string;
+  hasPostData?: boolean;
   postDataEntries?: { bytes?: string }[];
 }
 
 interface CdpFetchRequestPaused {
   requestId: string;
+  networkId?: string;
   frameId?: string;
   resourceType: string;
   request: CdpFetchRequest;

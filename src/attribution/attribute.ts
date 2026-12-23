@@ -263,6 +263,8 @@ const ATTRIBUTED_IF_IN_SCOPE: ReadonlySet<EventType> = new Set([
   'cookie_diff',
   'storage_diff',
   'blocked_write',
+  'blocked_request',
+  'held_write',
   'ws_sent',
   'write_sent',
   'blocked_state',

@@ -30,6 +30,8 @@ export interface FlowRunnerCore {
   now(): number;
   readBody(hash: string): Buffer | null;
   open(params: Record<string, unknown>): Promise<RpcResult>;
+  /** The address, checked: a flow may not open what `goto` would refuse. */
+  navigable(url: string): string;
   runAction(input: RunActionInput): Promise<RpcResult>;
   /** The upload sandbox, shared with `act` rather than reimplemented: one rule
    * in one place is how the symlink case stays covered in both. */
@@ -324,19 +326,12 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     switch (kind) {
       case 'open':
       case 'goto': {
-        const url = substitute(raw[kind] as string, paramValues);
-        if (!core.session) {
-          // A flow is a script the caller chose to run, not an agent probing
-          // an unfamiliar site: allow writes to the host it opens, the same
-          // way `rastro open --allow-write` would for an interactive session.
-          let allowWrite: string[] = [];
-          try {
-            allowWrite = [new URL(url).hostname];
-          } catch {
-            // malformed URL: runAction below will fail on the goto itself.
-          }
-          await core.open({ allowWrite });
-        }
+        const target = substitute(raw[kind] as string, paramValues);
+        // A flow is a script the caller chose to run, not an agent probing an
+        // unfamiliar site: allow writes to the host it opens, the same way
+        // `rastro open --allow-write` would for an interactive session.
+        if (!core.session) await core.open({ allowWrite: URL.canParse(target) ? [new URL(target).hostname].filter(Boolean) : [], implied: true });
+        const url = core.navigable(target);
         result = await core.runAction({
           kind,
           source: 'flow',

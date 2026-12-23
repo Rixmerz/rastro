@@ -279,9 +279,15 @@ export class Recorder {
   }
 
   private readonly inFlightStart = new Map<string, number>();
+  private readonly held = new Set<string>();
+  /** A request the guard is holding for a person: no action waits for it. */
+  noteHeld(networkId: string): void {
+    this.held.add(networkId);
+    this.markActivity();
+  }
   pending(since = 0): number {
     let n = 0;
-    for (const id of this.inFlight) if ((this.inFlightStart.get(id) ?? 0) >= since) n++;
+    for (const id of this.inFlight) if (!this.held.has(id) && (this.inFlightStart.get(id) ?? 0) >= since) n++;
     return n;
   }
 

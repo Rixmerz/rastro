@@ -30,14 +30,14 @@ describe('browserEnv', () => {
   });
 });
 
-describe('omnibox search engine', () => {
+describe('profile preferences', () => {
   test('a fresh profile is pointed at DuckDuckGo, and an existing choice is left alone', () => {
     const profile = mkdtempSync(join(tmpdir(), 'rastro-prof-'));
     const prefs = join(profile, 'Default', 'Preferences');
     mkdirSync(join(profile, 'Default'), { recursive: true });
     writeFileSync(prefs, JSON.stringify({ some: 'state' }));
 
-    const seed = (Session as unknown as { seedSearchEngine(p: string): void }).seedSearchEngine.bind(Session);
+    const seed = (Session as unknown as { seedPreferences(p: string): void }).seedPreferences.bind(Session);
 
     // Chromium's built-in default is Google, which refuses automated browsers:
     // anything typed in the omnibox becomes a search that lands on a reCAPTCHA
@@ -46,7 +46,10 @@ describe('omnibox search engine', () => {
     const after = JSON.parse(readFileSync(prefs, 'utf8')) as {
       some: string;
       default_search_provider_data: { template_url_data: { short_name: string; url: string } };
+      profile: { password_manager_leak_detection: boolean };
     };
+    // On, it asks a Google server about every password submitted.
+    expect(after.profile.password_manager_leak_detection).toBe(false);
     expect(after.default_search_provider_data.template_url_data.short_name).toBe('DuckDuckGo');
     expect(after.default_search_provider_data.template_url_data.url).toContain('duckduckgo.com');
     expect(after.some).toBe('state');

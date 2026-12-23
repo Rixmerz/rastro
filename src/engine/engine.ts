@@ -17,12 +17,12 @@ import type {
   RpcResult,
 } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import { hostAllowed, toNavigableUrl } from '../core/target.ts';
 import { ensureSessionDirs, sessionPaths, type SessionPaths } from '../core/paths.ts';
-import { describeAllowWrite, describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
+import { describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
 import { TraceStore } from '../store/db.ts';
 import { BodyStore } from '../store/bodies.ts';
 import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
+import { assertMethodAllowed, assertProfileAllowed, loadPolicy, type Policy } from '../security/policy.ts';
 import { quote, sanitize } from '../format/text.ts';
 import { buildView, findRef, formatView, newInteractiveCount } from '../perception/view.ts';
 import { captureBundle } from '../perception/locators.ts';
@@ -44,6 +44,7 @@ import {
 import { toHar } from '../export/har.ts';
 import { toPerfetto } from '../export/perfetto.ts';
 import { Session, type TabRecord } from './session.ts';
+import { allow, approve, describeHeld, describePermissions, initialPermissions, narrowPermissions, navigableUrl, notePermissions, setPermissions } from './permissions.ts';
 import { describeViewport, parseViewport } from './viewport.ts';
 import { Recorder } from './recorder.ts';
 import { newText } from '../perception/text-diff.ts';
@@ -66,6 +67,10 @@ const OpenParamsSchema = z.object({
   headed: z.boolean().optional(),
   allowWrite: z.array(z.string()).optional(),
   allowUpload: z.array(z.string()).optional(),
+  allowHosts: z.array(z.string()).optional(),
+  allowFiles: z.array(z.string()).optional(),
+  approveWrites: z.boolean().optional(),
+  implied: z.boolean().optional(),
   dialogs: z.enum(['accept', 'dismiss']).optional(),
   pwTrace: z.boolean().optional(),
   quietMs: z.number().positive().optional(),
@@ -128,6 +133,7 @@ const ExportParamsSchema = z.object({
 const ActionIdSchema = z.object({ action: z.union([z.number(), z.string()]).transform((v) => Number(v)) });
 const RoutineRunParamsSchema = z.object({
   file: z.string(),
+  trustedOnly: z.boolean().optional(),
   params: z.record(z.string(), z.unknown()).optional(),
 });
 const FlowLinkParamsSchema = z.object({
@@ -257,6 +263,8 @@ export class EngineCore implements Engine {
   readonly store: TraceStore;
   readonly secrets = new SecretRegistry();
   session: Session | undefined;
+  /** The person's limits, read once: editing the file takes a new session, on purpose. */
+  readonly policy: Policy;
 
   private readonly bodies: BodyStore;
   private readonly paths: SessionPaths;
@@ -275,8 +283,9 @@ export class EngineCore implements Engine {
   private relaunchedPending = false;
   private readonly secretsFile: string;
 
-  private constructor(paths: SessionPaths) {
+  private constructor(paths: SessionPaths, policy: Policy) {
     this.paths = paths;
+    this.policy = policy;
     this.store = TraceStore.open(paths.db);
     const existing = this.store.getSession();
     if (existing) {
@@ -391,10 +400,10 @@ export class EngineCore implements Engine {
     }
   }
 
-  static async create(sessionName: string): Promise<EngineCore> {
+  static async create(sessionName: string, policy: Policy = loadPolicy()): Promise<EngineCore> {
     const paths = sessionPaths(sessionName);
     ensureSessionDirs(paths);
-    return new EngineCore(paths);
+    return new EngineCore(paths, policy);
   }
 
   now(): number {
@@ -412,7 +421,7 @@ export class EngineCore implements Engine {
 
   // --- session lifecycle -------------------------------------------------
 
-  private requireSession(): Session {
+  requireSession(): Session {
     if (!this.session) throw new RastroError('no browser open', 'run rastro open <url>');
     return this.session;
   }
@@ -452,6 +461,7 @@ export class EngineCore implements Engine {
 
     if (params.profile !== undefined) {
       const wanted = params.profile.trim().toLowerCase() === OWN_PROFILE ? null : resolveProfileRef(params.profile);
+      if (wanted !== null) assertProfileAllowed(this.policy, `${wanted.browser}:${wanted.profileDirectory}`);
       if (this.session) {
         // The profile decides the browser process, like headed, but unlike
         // headed it cannot be switched under the agent's feet: the old one may
@@ -467,6 +477,11 @@ export class EngineCore implements Engine {
       }
     }
 
+    // Checked before anything starts: a session left open by a refused address
+    // would then have to be widened instead of opened right.
+    const allowFiles = params.allowFiles ?? this.session?.permissions().allowFiles ?? [];
+    const url = params.url === undefined ? undefined : navigableUrl(params.url, allowFiles, this.policy, launching ? 'rastro open <file> --allow-file' : 'rastro allow --file');
+
     if (!this.session) {
       this.config = {
         quietMs: params.quietMs ?? this.config.quietMs,
@@ -476,15 +491,19 @@ export class EngineCore implements Engine {
       };
 
       this.sessionHeaded = params.headed ?? false;
+      const bound = loadBinding(this.paths);
+      if (bound !== null) assertProfileAllowed(this.policy, `${bound.browser}:${bound.profileDirectory}`);
       // An explicit allowlist wins for this run; otherwise the one saved with
       // the borrowed profile applies.
-      const allowWrite = params.allowWrite ?? loadBinding(this.paths)?.allowWrite;
+      const permissions = initialPermissions(this.policy, params, bound?.allowWrite);
       const session = await Session.launch(
         this.paths,
-        { headed: params.headed, allowWrite, allowUpload: params.allowUpload, dialogs: params.dialogs },
+        { headed: params.headed, dialogs: params.dialogs, ...permissions },
         {
           onPageCreated: (tab: TabRecord) => {
-            this.attachPromises.set(tab.page, this.recorder.attach(tab.page, tab.id));
+            const attaching = this.recorder.attach(tab.page, tab.id);
+            attaching.catch(() => undefined); // a tab can close while it is being wired
+            this.attachPromises.set(tab.page, attaching);
             // A new tab is activity: without this, a click that only opens a
             // popup (no network/DOM change on the opener) can go quiet before
             // the popup's own `tab_open` event has been recorded, dropping it
@@ -516,9 +535,21 @@ export class EngineCore implements Engine {
             }
             this.store.addEvent({ t: this.now(), type: 'blocked_write', actionId: null, bucket: null, tabId, requestId: null, data });
           },
-          onWriteSent: (tabId, method, url, resourceType) => {
+          onBlockedRequest: (tabId, method, url) => {
+            const host = URL.canParse(url) ? new URL(url).host || 'local file' : '';
+            this.store.addEvent({ t: this.now(), type: 'blocked_request', actionId: null, bucket: null, tabId, requestId: null, data: { method, url, host } });
+          },
+          onWorkerSocketSent: (tabId, url, message) => {
             this.recorder.markActivity();
-            this.store.addEvent({ t: this.now(), type: 'write_sent', actionId: null, bucket: null, tabId, requestId: null, data: { method, url, resourceType } });
+            this.store.addEvent({ t: this.now(), type: 'ws_sent', actionId: null, bucket: null, tabId, requestId: null, data: { url, bytes: message.length, payload: message } });
+          },
+          onHeldWrite: (write) => {
+            if (write.networkId !== undefined) this.recorder.noteHeld(write.networkId);
+            this.store.addEvent({ t: this.now(), type: 'held_write', actionId: null, bucket: null, tabId: write.tabId, requestId: null, data: { id: write.id, what: describeHeld(this, write) } });
+          },
+          onWriteSent: (tabId, method, url, resourceType, held) => {
+            this.recorder.markActivity();
+            this.store.addEvent({ t: this.now(), type: 'write_sent', actionId: null, bucket: null, tabId, requestId: null, data: { method, url, resourceType, ...(held === undefined ? {} : { held }) } });
           },
           onWriteBody: (method, url, body) => {
             this.recorder.noteWriteBody(method, url, body);
@@ -527,8 +558,10 @@ export class EngineCore implements Engine {
             this.store.addEvent({ t: this.now(), type: 'crash', actionId: null, bucket: null, tabId, requestId: null, data: { target: tabId } });
           },
         },
+        this.policy,
       );
       this.session = session;
+      notePermissions(this, 'open', describePermissions(session.permissions()));
       if (this.config.pwTrace) await session.context.tracing.start({ screenshots: true, snapshots: true });
     } else {
       // R10: `open` on an already-open session must not silently drop these
@@ -539,11 +572,8 @@ export class EngineCore implements Engine {
         timeoutMs: params.timeoutMs ?? this.config.timeoutMs,
         pwTrace: this.config.pwTrace,
       };
-      const applyOpts: { allowWrite?: string[]; allowUpload?: string[]; dialogs?: 'accept' | 'dismiss' } = {};
-      if (params.allowWrite !== undefined) applyOpts.allowWrite = params.allowWrite;
-      if (params.allowUpload !== undefined) applyOpts.allowUpload = params.allowUpload;
-      if (params.dialogs !== undefined) applyOpts.dialogs = params.dialogs;
-      this.session.applyOptions(applyOpts);
+      setPermissions(this, narrowPermissions(this.session, params), 'open');
+      if (params.dialogs !== undefined) this.session.applyOptions({ dialogs: params.dialogs });
       // Headed is not a per-request option: it decides the browser process, so
       // switching it means relaunching, and the new value has to travel with
       // the call. Relying on the session to "keep" it left `record start`
@@ -559,7 +589,6 @@ export class EngineCore implements Engine {
     if (params.viewport !== undefined || params.mobile !== undefined) {
       await this.session!.setEmulation(parseViewport(params.viewport ?? 'mobile', { mobile: params.mobile }));
     }
-    const url = params.url === undefined ? undefined : toNavigableUrl(params.url);
     const result: RpcResult = url
       ? await this.runAction({
           kind: 'open',
@@ -575,16 +604,21 @@ export class EngineCore implements Engine {
       // Said on every launch, because the inverse mistake is silent: starting
       // the browser by hand while Rastro holds its profile hands the new
       // window to Rastro's (often headless) instance instead of opening one.
-      const writes = describeAllowWrite(this.session!.allowWrite);
+      const writes = describePermissions(this.session!.permissions());
       result.text = `profile: ${describeBinding(borrowed)} (the user's own) · ${writes} · ${borrowed.label} must stay closed until this session closes (rastro close)\n${result.text}`;
     }
     return result;
   }
 
+  navigable(target: string): string {
+    return navigableUrl(target, this.requireSession().permissions().allowFiles, this.policy, 'rastro allow --file');
+  }
+
   async goto(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(NavParamsSchema, rawParams);
     if (!params.url) throw new RastroError('goto requires a url');
-    const url = toNavigableUrl(params.url);
+    await this.ensureAlive();
+    const url = this.navigable(params.url);
     return this.runAction({
       kind: 'goto',
       source: 'agent',
@@ -1305,6 +1339,7 @@ export class EngineCore implements Engine {
   }
 
   async eval(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    assertMethodAllowed(this.policy, 'eval', rawParams);
     const params = z.object({ ref: z.string().optional(), expr: z.string() }).parse(rawParams);
     const page = await this.ensureAlive();
     let result: unknown;
@@ -1321,6 +1356,7 @@ export class EngineCore implements Engine {
   }
 
   async replay(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    assertMethodAllowed(this.policy, 'replay', rawParams);
     const params = parse(ReplayParamsSchema, rawParams);
     if (!params.yes) {
       // An error, not a note: this exits non-zero, so a script that replays
@@ -1340,13 +1376,8 @@ export class EngineCore implements Engine {
       targetName: rec.url,
       perform: async (_page, ctx) => {
         void ctx;
-        let host = '';
-        try {
-          host = new URL(rec.url).hostname;
-        } catch {
-          // malformed URL: falls through to blocked below, same as the live write guard.
-        }
-        const allowed = hostAllowed(host, session.allowWrite);
+        const host = URL.canParse(rec.url) ? new URL(rec.url).hostname : '';
+        const allowed = session.mayWrite(rec.method, rec.url) && session.mayReach(rec.url);
         if (!allowed) {
           this.store.addEvent({
             t: this.now(),
@@ -1373,6 +1404,14 @@ export class EngineCore implements Engine {
         ctx.note = `replayed ${rec.method} → ${String(res.status())}${location ? ` · redirect to ${sanitize(location)} not followed` : ''}`;
       },
     });
+  }
+
+  async allow(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    return allow(this, rawParams);
+  }
+
+  async approve(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    return approve(this, rawParams);
   }
 
   async export(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1494,6 +1533,7 @@ export class EngineCore implements Engine {
     const params = parse(RoutineRunParamsSchema, rawParams);
     const input: RoutineRunInput = { file: params.file };
     if (params.params !== undefined) input.params = params.params;
+    if (params.trustedOnly !== undefined) input.trustedOnly = params.trustedOnly;
     const result = await runRoutineInBrowser(this, input);
     return { text: formatRoutineResult(result), data: result };
   }

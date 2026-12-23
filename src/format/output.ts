@@ -385,6 +385,14 @@ function traceEventBody(
       const d = event.data as { method: string; url: string };
       return { source: 'guard', details: `${d.method} ${shortUrl(d.url)}` };
     }
+    case 'blocked_request': {
+      const d = event.data as { method: string; url: string };
+      return { source: 'guard', details: `unreachable ${sanitize(d.method)} ${shortUrl(d.url)}` };
+    }
+    case 'held_write':
+      return { source: 'guard', details: `held ${String(event.data['what'])}` };
+    case 'permissions':
+      return { source: 'guard', details: `permissions (${sanitize(String(event.data['by']))}): ${sanitize(String(event.data['now']), 400)}` };
     case 'blocked_state':
       return { source: 'state', details: `blocked: ${String((event.data as { reason: string }).reason)}` };
     case 'crash':
