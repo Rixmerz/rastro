@@ -5,56 +5,129 @@ Versioned with [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
-### Added — phone and tablet screen sizes
+## [0.6.0] — 2026-12-23
 
-There was no way to change the screen size: the viewport was fixed when the
-browser launched, so testing a mobile layout meant loading the app inside a
-390 px iframe of the same tab.
+A review of 0.5.0 left 163 findings. The serious ones shared a shape: Rastro said
+something that was not true. `no effects` after a request that came late, `done`
+for half a map, `verified` for a recipe with a frozen value. This release fixes the
+line you read before you decide, and the guard behind it.
 
-- **`rastro viewport [WxH|mobile|tablet|desktop] [--mobile] [--scale n]`** and
-  **`rastro_viewport`**: resize the live session without a relaunch, on every
-  tab, new tabs and relaunches included. `--mobile` adds the mobile flag,
-  touch and an Android Chrome user agent.
-- `open --viewport <size>` / `--mobile`, and `viewport` / `mobile` on
-  `rastro_open`.
+### Breaking
 
-### Fixed — local targets
+Permissions:
 
-- `open` and `goto` rejected anything that was not a full URL with "Cannot
-  navigate to invalid URL": a local file (`./index.html`, `/abs/x.html`,
-  `~/x.html`) now opens as a `file://` URL resolved against the caller's
-  directory, and a bare host gets a scheme (`localhost:3000` and private
-  addresses http, others https).
-- An `--allow-write` entry with a port or a scheme (`localhost:3000`,
-  `http://localhost:3000`) never matched, since a request's host carries
-  neither: writes to a local dev server were blocked. Entries are now reduced
-  to their host, in the browser's write guard, `replay` and recipe checks.
+- `open` no longer widens a running session. Use `rastro allow`.
+- Local files need `--allow-file <dir>`.
+- `localhost:3000` in `--allow-write` means that port only.
+- `rastro mcp --routines-only` runs only routines that a person approved with
+  `rastro routine trust <name>`.
+- Over MCP, writes to every site, local files and an unbound browser profile need a
+  flag of `rastro mcp`. The agent cannot ask for them.
+- `export pw-trace` always needs `--reveal`. `export` and `screenshot` do not
+  replace a file without `--force`.
+- A file with a hard link somewhere else cannot be uploaded.
 
-### Added — MCP over HTTP, and evals that drive it like an agent
+Actions and output:
 
-Set against Browserbase's MCP server, Rastro's could only be spawned over
-stdio, and its token budgets were never measured through the protocol an agent
-actually uses.
+- `confirm`, `prompt` and leave-page dialogs are dismissed instead of accepted.
+  Answer the next one with `rastro dialog accept`, or go back to the old way with
+  `open --dialogs accept`.
+- Missing or extra arguments are usage errors, with exit code 2. `fill e12` with no
+  value no longer empties the field: that is `rastro clear e12`.
+- `type` goes on after what the field holds, as the documentation said.
+- `trace --limit n` gives the last n events. `console` shows what came after the
+  last action; `--all` gives the session.
+- Page text in `read` and `request --body` goes between `--- page text <mark>` and
+  `--- end <mark>`. Programs should use `--json`.
+- `--json` answers over the limit are cut and carry `truncated`.
+- A flow that stops at a CAPTCHA, a one-time code or a login exits with 3.
+- An unknown field in a flow is an error.
 
-- **`rastro mcp --http`** serves the same tools over Streamable HTTP at
-  `http://127.0.0.1:7713/mcp` (`--host`, `--port`). Every request needs a
-  bearer token (`RASTRO_MCP_TOKEN`, or one generated once and kept 0600 in
-  `mcp-http.token`); the server says where it is and never prints it. On
-  loopback the `Host` header is checked against DNS rebinding; any other
-  address warns. Each client gets its own MCP session and routine watcher, up to 32
-  (least recently used closed first).
-- **`pnpm evals`**: a real `rastro mcp` over stdio and HTTP, a real Chromium
-  and the fixture site, in six scenarios (login and the request it caused,
-  write guard, reading a mail, prompt injection, a large page, a CAPTCHA).
-  Each asserts the outcome, that no secret reaches the agent, and the token
-  budgets, and the run reports what the agent read. `RASTRO_EVAL_OUT` writes
-  it as JSON.
-- The README comparison includes Browserbase MCP.
+MCP:
+
+- Tools reject unknown arguments. `rastro_view` with `all` returns the tree, not a
+  path.
+- A second client no longer shares the first one's browser. `rastro mcp -s <name>`
+  sets the session.
+- A browser left unused for an hour is closed, and a borrowed profile after 15
+  minutes.
+
+Recipes, clients and floods:
+
+- A recipe is verified only by comparing it with what the browser sent in two runs
+  with different values. Marks from older versions are ignored: link again and run
+  it once more in the browser.
+- A list is followed only with `pages: N` in its `capture`.
+- TypeScript clients are `<flow>.client.mts`.
+- Flows with `if`, and values that cannot be bound, are refused instead of linked.
+- A flood stays on the server of its first page (`--hosts` adds others) and does not
+  replace an existing map without `--force`.
+
+### Added
+
+- **Effects that can be believed.** Requests are tied to an action by the script
+  that started them, not by the clock. The line also gives what the page said, a
+  duplicated write, late requests, service workers, WebSocket messages, saved data
+  and downloads, and names what could not be seen.
+- **A write guard for the whole browser**: popups from their first request, workers,
+  WebSockets and frames. Rules can name a method and a path. `--approve-writes`
+  holds a write until a person runs `approve` or `deny`, and `--allow-hosts` limits
+  reads.
+- **A policy file**, `~/.config/rastro/policy.yaml` or `/etc/rastro/policy.yaml`,
+  that only takes permissions away.
+- **Actions**: `clear`, `drag`, `wait`, `dialog`, `steps`, `tabs select|close`, mouse
+  buttons and modifiers, `--text` instead of a ref, several fields in one `fill`,
+  several values in `select` and `upload`, `scroll --until`.
+- **Views** with rows, values and states, a region in pages, and controls that have
+  no name described by what they look like.
+- **Browser settings**: `open --locale --timezone --geolocation --permissions
+  --color-scheme --user-agent --header --proxy --http-auth`, and defaults for a
+  project in `rastro.config.yaml`.
+- **Your own Chrome**: `open --attach` works in a tab of its own and never closes
+  yours.
+- `doctor`, `report`, `downloads`, `page-tool` (WebMCP), `session export|import`,
+  `read --markdown` and `read --llms`.
+- **`flow check`** goes through a flow with every write cut and says what no longer
+  fits.
+- **Flow steps**: `dblclick`, `drag`, `scroll`, `tab`, `wait`, `assert`, `dialog`,
+  buttons, modifiers and several values. The Playwright export covers all of them.
+- **`flood` presses what it is not sure about with the network cut**, so it maps the
+  call without making it. It knows dangerous names in 13 languages. `flood rm`,
+  `resume` after a crash.
+- **`rastro viewport`** and `open --viewport` / `--mobile`: phone and tablet sizes on
+  the live session.
+- **`rastro mcp --http`**: the same tools over Streamable HTTP, with a bearer token.
+- **`pnpm evals`** drives a real MCP client against the fixture site, and
+  `pnpm evals:model` does it with a real model and any other MCP server.
+- Recipes write dates, prices, JSON inside strings and files, follow pages, and make
+  idempotency keys anew.
 
 ### Fixed
 
-- The fixture server failed to start on hosts without IPv6 (some CI
-  containers), skipping or failing every browser test. It falls back to IPv4.
+- Secrets reached the output through JSON inside strings, URLs, WebSocket messages,
+  XML, file names, snapshots and generated code. All of it passes through one mask
+  before it leaves the daemon.
+- A cancelled or timed-out call kept working, and could write. Now it stops.
+- A failed action printed only its error. It also says what it had already sent.
+- `no effects` was printed for a request made after the quiet window.
+- A replay with no answer after a write was reported as safe to repeat.
+- Waiting took 500 ms after every action. It takes 200.
+- A crash of one tab no longer closes the browser, and the next answer says what was
+  lost.
+- Traces grew without limit. `gc` and the size limits keep them bounded.
+- `open` and `goto` take local files and bare hosts.
+- The package ran with Node versions it could not run on. It needs 22.13.
+- The fixture server failed on machines without IPv6.
+- The package has a licence, the plugin asks for permission before what widens
+  access, and every push runs the tests on two versions of Node.
+
+### Known limits
+
+- WebRTC data channels are not counted or matched against the rules.
+- A worker made from a `blob:` may send a WebSocket message in its first
+  milliseconds.
+- A person has to deal with every CAPTCHA and one-time code.
+- Tested on Linux only. The macOS parts exist and have not been run.
 
 ## [0.5.0] — 2026-10-13
 
@@ -568,6 +641,8 @@ recording.
   high) fixed in full, each with a regression test. The 5 high ones were secret
   leaks through `--json`, snapshots, HAR and `pw-trace`.
 
+[Unreleased]: https://github.com/Rixmerz/rastro/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Rixmerz/rastro/releases/tag/v0.6.0
 [0.5.0]: https://github.com/Rixmerz/rastro/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Rixmerz/rastro/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Rixmerz/rastro/releases/tag/v0.3.0
