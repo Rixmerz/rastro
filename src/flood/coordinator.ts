@@ -399,7 +399,7 @@ class Flood {
   }
 
   /** One activation per control and screen. The neighbours are part of it: the
-   * «Siguiente» of step 2 is not the one of step 1, while the page behind a
+   * «Next» of step 2 is not the one of step 1, while the page behind a
    * dialog keeps its neighbours and is not pressed again. */
   private claimKey(state: MapState, el: { key: string; region: string }, near: Neighbours): string {
     if (CHROME_REGIONS.has(el.region)) return `*::${el.key}`;
@@ -488,7 +488,7 @@ class Flood {
       const deny = denyReason(el.name, { skip: this.opts.skip, include: this.opts.include });
       if (nav === undefined || deny !== undefined) {
         // A control is claimed by name and place; a link by where it goes, or
-        // the «Nuevo» of every section would be one.
+        // the «New» of every section would be one.
         const claim = this.claimKey(state, el, near);
         if (this.keyClaims.has(claim)) {
           el.outcome = 'skipped:seen';

@@ -128,11 +128,11 @@ describe('tool listing', () => {
     const calls: Call[] = [];
     const { client } = await connect((session, method, params) => {
       calls.push({ session, method, params });
-      return Promise.resolve({ text: 'https://mail.test · main · 20 chars\nHola profe, ¿qué tal?', data: null });
+      return Promise.resolve({ text: 'https://mail.test · main · 20 chars\nHello, how are you?', data: null });
     });
-    const result = await client.callTool({ name: 'rastro_read', arguments: { region: 'main', find: 'profe' } });
-    expect((result.content as { text: string }[])[0]!.text).toContain('Hola profe');
-    expect(calls[0]).toMatchObject({ method: 'read', params: { region: 'main', find: 'profe' } });
+    const result = await client.callTool({ name: 'rastro_read', arguments: { region: 'main', find: 'Hello' } });
+    expect((result.content as { text: string }[])[0]!.text).toContain('Hello');
+    expect(calls[0]).toMatchObject({ method: 'read', params: { region: 'main', find: 'Hello' } });
   });
 
   test('rastro_request input schema has no reveal field', async () => {
@@ -428,9 +428,9 @@ steps:
       calls.push({ session, method, params });
       return Promise.resolve({ text: 'add-note ok · 1 steps', data: { ok: true } });
     });
-    const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hola', count: 2 } });
+    const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hello', count: 2 } });
     expect(result.isError).toBeFalsy();
-    expect(calls).toEqual([{ session: 'default', method: 'routineRun', params: { file, params: { title: 'Hola', count: 2 }, limitMs: 900_000 } }]);
+    expect(calls).toEqual([{ session: 'default', method: 'routineRun', params: { file, params: { title: 'Hello', count: 2 }, limitMs: 900_000 } }]);
   });
 
   test('a first good run through rastro_routine_run promotes the routine', async () => {
@@ -537,11 +537,11 @@ steps:
       recordLinkRun(contentHash(recipeText), { title: 'a', count: '1' });
       recordLinkRun(contentHash(recipeText), { title: 'b', count: '2' });
 
-      const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hola' } });
+      const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hello' } });
       expect(result.isError).toBeFalsy();
       expect((result.content as { text: string }[])[0]!.text).toContain('add-note ok · 1 steps · http');
       expect(calls).toEqual([]);
-      expect(hits).toEqual(['GET /new?t=Hola']);
+      expect(hits).toEqual(['GET /new?t=Hello']);
     } finally {
       await new Promise<void>((resolve) => http.close(() => resolve()));
     }
@@ -577,7 +577,7 @@ describe('flood tools', () => {
       map,
       { id: 'r31', action: 12, phase: 'activate', method: 'GET', url: 'https://shop.test/api/orders/7', resourceType: 'fetch', status: 200 },
       'flood-shop-w1',
-      { state: 'S1', key: 'button|ver pedido|main|0', name: 'Ver pedido' },
+      { state: 'S1', key: 'button|view order|main|0', name: 'View order' },
     );
     mkdirSync(floodDir('shop'), { recursive: true });
     writeFileSync(join(floodDir('shop'), 'map.json'), JSON.stringify(map));
