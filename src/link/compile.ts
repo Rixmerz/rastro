@@ -50,8 +50,10 @@ export interface CompileInput {
   cookies: { name: string; value: string }[];
   /** True when `text` contains a value the daemon knows to be secret. */
   containsSecret(text: string): boolean;
-  /** Texts the author wrote in the flow, parameters filled in: values, addresses, names of targets. */
+  /** Texts the author wrote in the flow without a parameter: values, addresses, names of targets. */
   literals?: string[];
+  /** Addresses the flow opens, parameters filled in. */
+  visited?: string[];
   /** The flow's `expect.requests` patterns: the writes its author said matter. */
   expected?: string[];
   /** The flow's `capture` steps: the responses the recipe must keep and read. */
@@ -221,11 +223,13 @@ export function compileRecipe(input: CompileInput): Recipe {
   if (exchanges.length === 0) throw new NotLinkable('the run caused no document, xhr or fetch request');
 
   const authored = input.literals ?? [];
-  const visited = new Set(authored.flatMap((l) => (/^https?:/i.test(l) && URL.canParse(l) ? [new URL(l).href] : [])));
-  const literals = new Set([...authored, ...[...visited].flatMap((href) => [...new URL(href).pathname.split('/').filter(Boolean), ...new URL(href).searchParams.values()])]);
+  const addresses = (texts: string[]): Set<string> => new Set(texts.flatMap((l) => (/^https?:/i.test(l) && URL.canParse(l) ? [new URL(l).href] : [])));
+  const written = addresses(authored);
+  const visited = new Set([...written, ...addresses(input.visited ?? [])]);
+  const literals = new Set([...authored, ...[...written].flatMap((href) => [...new URL(href).pathname.split('/').filter(Boolean), ...new URL(href).searchParams.values()])]);
   for (const value of Object.values(input.params)) literals.delete(value);
   const params: Anchor[] = Object.entries(input.params).filter(([, v]) => v.length > 1).map(([name, text]) => ({ text, template: `{{${name}}}` }));
-  const anchors = [...params, ...authored.filter((text) => text.length > 1 && !text.includes('{{') && !visited.has(text)).map((text) => ({ text, template: text }))];
+  const anchors = [...params, ...authored.filter((text) => text.length > 1 && !text.includes('{{') && !/^https?:/i.test(text)).map((text) => ({ text, template: text }))];
 
   const forms: SubmissionInput = { params: input.params, uploads: input.uploads, literals, anchors };
   const binder = new Binder({ params: input.params, uploads: input.uploads, cookies: input.cookies, literals, anchors }, exchanges);

@@ -44,6 +44,8 @@ export interface CaptureSpec {
   request: string;
   json?: string;
   fields?: Record<string, string>;
+  /** Follow the list to its next pages, up to this many in all. */
+  pages?: number;
 }
 
 export type FlowStep = StepBase &
@@ -320,7 +322,7 @@ function parseRead(raw: unknown, path: string): ReadSpec {
 
 function parseCapture(raw: unknown, path: string): CaptureSpec {
   const obj = requireObject(raw, path);
-  const extra = Object.keys(obj).find((k) => !['request', 'json', 'fields'].includes(k));
+  const extra = Object.keys(obj).find((k) => !['request', 'json', 'fields', 'pages'].includes(k));
   if (extra) throw new Error(`${path}: unknown field ${extra}`);
   const request = parseStringValue(obj['request'], `${path}.request`);
   try {
@@ -329,6 +331,10 @@ function parseCapture(raw: unknown, path: string): CaptureSpec {
     throw new Error(`${path}.request: ${(err as Error).message}`, { cause: err });
   }
   const spec: CaptureSpec = { request };
+  if (obj['pages'] !== undefined) {
+    if (typeof obj['pages'] !== 'number' || !Number.isInteger(obj['pages']) || obj['pages'] < 1 || obj['pages'] > 200) throw new Error(`${path}.pages: expected a whole number from 1 to 200`);
+    spec.pages = obj['pages'];
+  }
   if (obj['json'] !== undefined) spec.json = parseStringValue(obj['json'], `${path}.json`);
   if (obj['fields'] !== undefined) {
     const fields = requireObject(obj['fields'], `${path}.fields`);

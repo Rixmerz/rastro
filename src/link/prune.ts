@@ -6,6 +6,7 @@
 
 import { matchesRequestPattern } from '../flow/request-pattern.ts';
 import type { ExtractRule, RecipeRequest } from './runtime/types.ts';
+import { pathPattern } from './submission.ts';
 import { headerOf, NotLinkable, type Exchange, type Traffic } from './traffic.ts';
 
 export interface PruneInput {
@@ -99,5 +100,10 @@ export function pruneRequests({ requests, extracts, traffic, expected, captured,
     other.push(text);
   }
   if (other.length > 0) warnings.push(`left out writes a recipe cannot send: ${[...new Set(other)].join(', ')}`);
-  return { kept, ignored: [...new Set([...dropped, ...other])], warnings };
+  // Ids as `*`: the next run's autosave has another one.
+  const ignored = new Set([...dropped, ...other].map((text) => {
+    const [method = '', path = ''] = text.split(' ');
+    return `${method} ${pathPattern(path)}`;
+  }));
+  return { kept, ignored: [...ignored], warnings };
 }

@@ -97,7 +97,7 @@ export function parsePairs(text: string, charset: string): Field[] {
   });
 }
 
-function parseBody(id: string, head: RequestRecord, contentType: string, charset: string): SentBody {
+export function parseBody(id: string, head: Pick<RequestRecord, 'postData' | 'requestHeaders' | 'resourceType'>, contentType: string, charset: string): SentBody {
   const data = head.postData;
   const multipart = /multipart\/form-data/i.test(contentType);
   if (data === undefined || data === '') {

@@ -53,6 +53,7 @@ import { FlowController } from './flows.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
 import { readText, type ReadOptions } from '../perception/read.ts';
 import { CookieJar } from '../link/jar.ts';
+import { SessionBusy, withFileLock } from '../link/runtime/lock.ts';
 import { linkFlow } from './link.ts';
 import { runRoutineInBrowser, type RoutineRunInput } from './routine-run.ts';
 import { formatRoutineResult } from '../routines/result.ts';
@@ -1075,20 +1076,35 @@ export class EngineCore implements Engine {
    * recipe's hosts: a plain-text jar is worth having only for what replays it. */
   async exportCookieJar(hosts: string[]): Promise<void> {
     if (!this.session || hosts.length === 0) return;
-    // Other recipes of the session keep theirs: only what these hosts would receive is replaced.
-    const stored = CookieJar.load(this.paths.cookies);
-    const mine = new Set(stored.forHosts(hosts));
-    stored.cookies = [...stored.cookies.filter((c) => !mine.has(c)), ...CookieJar.fromBrowser(await this.session.context.cookies(), hosts).cookies];
-    stored.save(this.paths.cookies);
+    await this.withJar(async () => {
+      // An HTTP run may have rotated the session since the browser last looked.
+      await this.adoptFreshCookies();
+      // Other recipes of the session keep theirs: only what these hosts would receive is replaced.
+      const stored = CookieJar.load(this.paths.cookies);
+      const mine = new Set(stored.forHosts(hosts));
+      stored.cookies = [...stored.cookies.filter((c) => !mine.has(c)), ...CookieJar.fromBrowser(await this.session!.context.cookies(), hosts).cookies];
+      stored.save(this.paths.cookies);
+    });
   }
 
   /** What an HTTP run rotated is newer than what the browser has: without it, the next page finds itself logged out. */
   async importCookieJar(): Promise<void> {
-    if (!this.session) return;
+    if (!this.session || !existsSync(this.paths.cookies)) return;
+    await this.withJar(() => this.adoptFreshCookies());
+  }
+
+  /** An HTTP run holding the jar delays the browser, never fails it: what it rotated is adopted next time. */
+  private async withJar(fn: () => Promise<void>): Promise<void> {
+    await withFileLock(`${this.paths.cookies}.lock`, fn, 10_000).catch((err: unknown) => {
+      if (!(err instanceof SessionBusy)) throw err;
+    });
+  }
+
+  private async adoptFreshCookies(): Promise<void> {
     const jar = CookieJar.load(this.paths.cookies);
     const fresh = jar.cookies.filter((c) => c.fresh);
     if (fresh.length === 0) return;
-    await this.session.context.addCookies(
+    await this.session!.context.addCookies(
       fresh.map((c) => ({ name: c.name, value: c.value, domain: c.hostOnly ? c.domain : `.${c.domain}`, path: c.path, secure: c.secure, expires: c.expires, httpOnly: c.httpOnly ?? false, ...(c.sameSite ? { sameSite: c.sameSite } : {}) })),
     );
     for (const c of fresh) delete c.fresh;

@@ -5,6 +5,8 @@
 
 import { linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
+export class SessionBusy extends Error {}
+
 function ownerIsAlive(lock: string): boolean {
   try {
     const pid = Number(readFileSync(lock, 'utf8'));
@@ -41,7 +43,7 @@ export async function withFileLock<T>(lock: string, fn: () => Promise<T>, waitMs
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
     if (!ownerIsAlive(lock)) takeOver(lock);
-    else if (Date.now() > deadline) throw new Error('another run is using this session; nothing was sent');
+    else if (Date.now() > deadline) throw new SessionBusy('another run is using this session; nothing was sent');
     else await new Promise((r) => setTimeout(r, 50));
   }
   try {
