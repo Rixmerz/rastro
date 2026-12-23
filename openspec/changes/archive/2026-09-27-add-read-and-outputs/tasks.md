@@ -22,5 +22,5 @@
 
 ## 4. Docs and gates
 
-- [x] 4.1 README, README.es, CHANGELOG, skill references.
+- [x] 4.1 README, CHANGELOG, skill references.
 - [x] 4.2 `pnpm typecheck`, `pnpm lint`, `pnpm test` green, by exit code.

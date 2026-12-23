@@ -1,5 +1,4 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { secretRemove, secretSet } from '../src/security/vault.ts';
 import { tmpdir } from 'node:os';
@@ -591,9 +590,7 @@ describe('flow export/import', () => {
   });
 });
 
-const hasKeyring = spawnSync('sh', ['-c', 'command -v secret-tool'], { stdio: 'ignore' }).status === 0;
-
-describe.runIf(hasKeyring)('a vault value never reaches the trace', () => {
+describe('a vault value never reaches the trace', () => {
   const ENTRY = 'rastro.flowtest.pw';
   afterAll(() => {
     secretRemove(ENTRY);

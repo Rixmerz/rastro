@@ -27,5 +27,5 @@
 
 ## 5. Docs and gates
 
-- [x] 5.1 README, README.es, CHANGELOG, skill, navegador agent.
+- [x] 5.1 README, CHANGELOG, skill, navegador agent.
 - [x] 5.2 `pnpm typecheck`, `pnpm lint`, `pnpm test` green, by exit code.

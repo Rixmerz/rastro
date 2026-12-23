@@ -1,42 +1,43 @@
-# Bóveda de secretos y hogar por defecto para los flows
+# Secret vault and a default home for flows
 
 ## Why
 
-Hoy un flow que necesita una contraseña obliga al usuario a ponerla en la línea
-de comandos (`rastro fill e19 "$(cat archivo)" --secret`). Eso tiene tres
-problemas: la fricción de inventar un archivo por cada credencial, el valor
-acaba en el historial del shell o en la transcripción de la sesión, y el flow
-no es reutilizable porque lleva la ruta del archivo dentro.
+A flow that needs a password forces the user to put it on the command line
+(`rastro fill e19 "$(cat file)" --secret`). That has three problems: the
+friction of inventing a file for each credential, the value ending up in the
+shell history or the session transcript, and a flow that is not reusable
+because it carries the file's path.
 
-En paralelo, `rastro flow save` exige una ruta explícita, así que no hay ningún
-sitio donde los flows se acumulen. Cada uno acaba en el directorio desde el que
-se corrió el comando y no se vuelve a encontrar.
+Meanwhile `rastro flow save` demands an explicit path, so there is no place
+where flows gather. Each one ends up in the directory the command was run from
+and is never found again.
 
-Las dos cosas bloquean lo mismo: reejecutar un flujo conocido sin volver a
-armarlo a mano.
+Both block the same thing: running a known flow again without rebuilding it by
+hand.
 
 ## What Changes
 
-- Se añade una **bóveda** de secretos con nombre, respaldada por el keyring del
-  sistema (libsecret vía `secret-tool`), compartida por todas las sesiones:
-  `rastro secret set|list|rm`. `set` pide el valor sin eco por la terminal; si
-  no hay terminal, abre una.
-- **No hay `rastro secret get`.** El valor solo lo lee el daemon al ejecutar.
-- Los parámetros de un flow aceptan la referencia `secret:<nombre>`, que el
-  daemon resuelve contra la bóveda. El valor nunca pasa por `argv`.
-- `rastro flow save|run` aceptan un **nombre pelado** además de una ruta, y lo
-  resuelven contra `./.rastro/flows/` y luego `~/.config/rastro/flows/`.
+- A **vault** of named secrets, backed by the system keyring (libsecret through
+  `secret-tool`) and shared by every session: `rastro secret set|list|rm`.
+  `set` asks for the value on the terminal without echo; with no terminal it
+  opens one.
+- **There is no `rastro secret get`.** Only the daemon reads the value, when it
+  runs.
+- Flow parameters accept the reference `secret:<name>`, which the daemon
+  resolves against the vault. The value never goes through `argv`.
+- `rastro flow save|run` accept a **bare name** as well as a path, resolved
+  against `./.rastro/flows/` and then `~/.config/rastro/flows/`.
 
 ## Impact
 
-- Affected specs: `write-safety` (bóveda y no-`get`), `flow-recording`
-  (referencia `secret:` y hogar de los flows).
-- Affected code: `src/security/vault.ts` (nuevo), `src/cli/prompt.ts` (nuevo),
+- Affected specs: `write-safety` (vault, no `get`), `flow-recording`
+  (`secret:` references and the home of flows).
+- Affected code: `src/security/vault.ts` (new), `src/cli/prompt.ts` (new),
   `src/core/paths.ts`, `src/cli/main.ts`, `src/flow/format.ts`,
   `src/engine/flows.ts`.
-- Nueva dependencia de entorno: el binario `secret-tool` y un keyring
-  desbloqueado. Sin él, los comandos de bóveda fallan con una pista; el resto
-  de Rastro sigue igual.
-- Modelo de amenaza: con el keyring desbloqueado, cualquier proceso de la
-  sesión del usuario puede leer estos valores, igual que las contraseñas
-  guardadas del navegador. Es aceptable y queda documentado.
+- New environment dependency: the `secret-tool` binary and an unlocked keyring.
+  Without them the vault commands fail with a hint; the rest of Rastro is
+  unchanged.
+- Threat model: with the keyring unlocked, any process of the user's session can
+  read these values, like the browser's saved passwords. This is acceptable and
+  documented.

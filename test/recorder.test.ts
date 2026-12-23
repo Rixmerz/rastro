@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { Recorder } from '../src/engine/recorder.ts';
+import { resolveExecutablePath } from '../src/engine/session.ts';
 import { TraceStore } from '../src/store/db.ts';
 import { BodyStore } from '../src/store/bodies.ts';
 
@@ -74,7 +75,7 @@ beforeAll(async () => {
   const port = typeof address === 'object' && address ? address.port : 0;
   origin = `http://127.0.0.1:${port}`;
 
-  browser = await chromium.launch({ executablePath: process.env.RASTRO_CHROMIUM ?? '/usr/bin/chromium', headless: true });
+  browser = await chromium.launch({ executablePath: resolveExecutablePath(), headless: true });
 }, 30000);
 
 afterAll(async () => {

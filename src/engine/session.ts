@@ -138,7 +138,7 @@ const VULKAN_ICD_DIR = '/usr/share/vulkan/icd.d';
  * non-NVIDIA ones instead. Explicit user values win; RASTRO_KEEP_GPU_ENV=1
  * disables the override.
  */
-export function browserEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function browserEnv(base: NodeJS.ProcessEnv = process.env, dirs = { egl: EGL_VENDOR_DIR, vulkan: VULKAN_ICD_DIR }): Record<string, string> {
   const env = Object.fromEntries(Object.entries(base).filter((e): e is [string, string] => e[1] !== undefined));
   if (base.RASTRO_KEEP_GPU_ENV === '1') return env;
   const list = (dir: string): string[] => {
@@ -148,15 +148,15 @@ export function browserEnv(base: NodeJS.ProcessEnv = process.env): Record<string
       return [];
     }
   };
-  const egl = list(EGL_VENDOR_DIR);
+  const egl = list(dirs.egl);
   if (egl.some((f) => f.includes('nvidia')) && env.__EGL_VENDOR_LIBRARY_FILENAMES === undefined) {
-    const others = egl.filter((f) => !f.includes('nvidia')).map((f) => join(EGL_VENDOR_DIR, f));
+    const others = egl.filter((f) => !f.includes('nvidia')).map((f) => join(dirs.egl, f));
     if (others.length) env.__EGL_VENDOR_LIBRARY_FILENAMES = others.join(':');
     env.__GLX_VENDOR_LIBRARY_NAME ??= 'mesa';
   }
-  const icds = list(VULKAN_ICD_DIR);
+  const icds = list(dirs.vulkan);
   if (icds.some((f) => f.includes('nvidia')) && env.VK_ICD_FILENAMES === undefined && env.VK_DRIVER_FILES === undefined) {
-    const others = icds.filter((f) => !f.includes('nvidia')).map((f) => join(VULKAN_ICD_DIR, f));
+    const others = icds.filter((f) => !f.includes('nvidia')).map((f) => join(dirs.vulkan, f));
     if (others.length) env.VK_ICD_FILENAMES = others.join(':');
   }
   env.CUDA_VISIBLE_DEVICES ??= '';

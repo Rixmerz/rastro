@@ -7,4 +7,15 @@ import { existsSync } from 'node:fs';
 import { URL, fileURLToPath } from 'node:url';
 
 const source = new URL('../src/cli/main.ts', import.meta.url);
-await import(existsSync(fileURLToPath(source)) ? source.href : new URL('../dist/cli/main.js', import.meta.url).href);
+const clone = existsSync(fileURLToPath(source));
+
+// `node:sqlite` needs no flag since 22.13, and TypeScript runs as is since
+// 22.18. Older versions used to install fine and then die in the daemon.
+const [major, minor] = process.versions.node.split('.').map(Number);
+const needed = clone ? 18 : 13;
+if (major < 22 || (major === 22 && minor < needed)) {
+  console.error(`error: rastro needs Node 22.${needed} or newer${clone ? ' to run from a clone' : ''}; this is ${process.versions.node}`);
+  process.exit(1);
+}
+
+await import(clone ? source.href : new URL('../dist/cli/main.js', import.meta.url).href);
