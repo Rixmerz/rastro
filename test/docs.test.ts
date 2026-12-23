@@ -7,6 +7,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { USAGE } from '../src/cli/args.ts';
+import { parseFlow } from '../src/flow/format.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 
@@ -112,4 +113,10 @@ test('the skill stays short: it is loaded whole', () => {
   const skill = readFileSync(join(ROOT, 'plugin/skills/rastro/SKILL.md'), 'utf8');
   // Four characters to a token, the measure of the agent-integration spec.
   expect(Math.ceil(skill.length / 4)).toBeLessThanOrEqual(1500);
+});
+
+test('every flow written in the documentation is a valid flow', () => {
+  const flows = DOCS.flatMap((file) => [...readFileSync(file, 'utf8').matchAll(/```yaml\n([\s\S]*?)```/g)].map((m) => m[1]!).filter((yaml) => /^name: /m.test(yaml) && /^steps:/m.test(yaml)));
+  expect(flows.length).toBeGreaterThan(2);
+  for (const yaml of flows) expect(() => parseFlow(yaml), yaml).not.toThrow();
 });

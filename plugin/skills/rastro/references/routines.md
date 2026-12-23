@@ -6,7 +6,7 @@ browsing.
 ```bash
 rastro routine list
 rastro routine show publish
-rastro routine run publish --param course=12345 --param file=./notes.pdf
+rastro routine run publish --param course=12345 --param file=~/notes.pdf
 ```
 
 ## Read the result
