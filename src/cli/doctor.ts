@@ -1,11 +1,12 @@
 // `rastro doctor`: is everything Rastro stands on in place? One line per
 // check, and under each one that fails, how to fix it.
 
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { chromium } from 'playwright-core';
+import { removeTree } from '../core/remove-tree.ts';
 import { assertSocketPathFits, ensurePrivateDir, rastroHome, runtimeDir, sessionPaths } from '../core/paths.ts';
 import { RastroError } from '../core/types.ts';
 import { call, listSessions } from '../daemon/client.ts';
@@ -87,7 +88,7 @@ async function checkBrowser(): Promise<Check[]> {
     const line = why.split('\n').find((l) => /sandbox|root|error while loading|No such file|FATAL/i.test(l)) ?? why.split('\n')[0]!;
     checks.push({ name: 'browser starts', state: 'fail', detail: sanitize(line.replace(/^[\s-]+/, ''), 200), fix: sandboxAdvice(facts) });
   } finally {
-    rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+    removeTree(profile);
   }
   return checks;
 }

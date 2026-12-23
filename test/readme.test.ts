@@ -3,10 +3,11 @@
 // the port changes. The server's log says whether the lines are true.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { html, json, redirect, startRecordingServer, type RecordingServer } from './helpers/recording-server.ts';
 
 const BIN = new URL('../bin/rastro.js', import.meta.url).pathname;
@@ -55,7 +56,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await rastro(['close']);
   await shop.close();
-  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  removeTree(home);
 });
 
 test('the session at the top of the README', async () => {

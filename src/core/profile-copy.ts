@@ -9,6 +9,7 @@ import { constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, wr
 import { chmod, copyFile, mkdir, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { removeTree } from './remove-tree.ts';
 import { rastroHome, sessionPaths, type SessionPaths } from './paths.ts';
 import { inspectLock, type ProfileBinding } from './profiles.ts';
 import { commandLineOf, pidAlive } from './process.ts';
@@ -197,7 +198,7 @@ export function removeProfileCopy(paths: SessionPaths): void {
   const marker = readMarker(paths);
   for (const dir of new Set([join(paths.root, nameOf(paths)), ...(marker ? [marker.dir] : [])])) {
     // The browser's last helpers may still be writing as they exit.
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    removeTree(dir);
   }
   rmSync(markerOf(paths), { force: true });
 }

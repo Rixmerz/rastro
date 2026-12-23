@@ -1,9 +1,10 @@
 // State every test file starts from: a throwaway home, a stand-in keyring and
 // the browser Rastro itself would find. Without it a run would read the
 // person's own sessions and keyring, or skip whatever this machine lacks.
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { resolveExecutablePath } from '../src/engine/session.ts';
 
 export default function setup(): () => void {
@@ -15,5 +16,5 @@ export default function setup(): () => void {
   }
   process.env.RASTRO_SECRET_TOOL = new URL('./bin/secret-tool', import.meta.url).pathname;
   process.env.RASTRO_CHROMIUM = resolveExecutablePath();
-  return () => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  return () => removeTree(root);
 }

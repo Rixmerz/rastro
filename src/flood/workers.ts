@@ -3,6 +3,7 @@
 // are what `flood show` points into.
 
 import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { removeTree } from '../core/remove-tree.ts';
 import { sessionPaths } from '../core/paths.ts';
 import { call } from '../daemon/client.ts';
 
@@ -65,7 +66,7 @@ async function terminate(pid: number): Promise<void> {
 
 function deleteProfile(name: string): void {
   const { profile, socket } = sessionPaths(name);
-  rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  removeTree(profile);
   rmSync(socket, { force: true });
 }
 

@@ -1,7 +1,7 @@
 // `rastro mcp` as clients start it: a real process on stdio, spoken to by a
 // client of each protocol generation.
 
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
 import { Client } from '@modelcontextprotocol/client';
 import { TasksClientExtension } from '@modelcontextprotocol/client/ext/tasks';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { call } from '../src/daemon/client.ts';
 import { runningPid } from '../src/flood/commands.ts';
 import { startAgentSite, type AgentSite } from './fixtures/agent-site.ts';
@@ -36,8 +37,8 @@ afterEach(async () => {
 });
 
 afterAll(() => {
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 });
-  rmSync(runtime, { recursive: true, force: true, maxRetries: 5 });
+  removeTree(home);
+  removeTree(runtime);
 });
 
 type Era = 'legacy' | 'auto';

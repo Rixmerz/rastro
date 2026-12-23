@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { ensurePrivateDir, sessionPaths } from '../src/core/paths.ts';
 import { sweepProfileCopies } from '../src/core/profile-copy.ts';
 import { KNOWN_BROWSERS, saveBinding } from '../src/core/profiles.ts';
@@ -92,7 +93,7 @@ afterEach(async () => {
 
 afterAll(async () => {
   await site.close();
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  removeTree(home);
 });
 
 async function openCopy(params: Record<string, unknown> = {}): Promise<{ text: string; root: string }> {

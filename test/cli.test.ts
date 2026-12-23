@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { call } from '../src/daemon/client.ts';
 import { parseFlow } from '../src/flow/format.ts';
 
@@ -39,8 +40,8 @@ afterAll(async () => {
   delete process.env.XDG_RUNTIME_DIR;
   delete process.env.RASTRO_ENGINE_MODULE;
   delete process.env.NODE_DISABLE_COMPILE_CACHE;
-  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  rmSync(runtime, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  removeTree(home);
+  removeTree(runtime);
 });
 
 function track(session: string): string {

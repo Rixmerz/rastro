@@ -7,13 +7,14 @@
 // It spends money, so it is not part of `pnpm evals` nor of any test: the
 // tests run the same code against a scripted API.
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { runAgent, type Finished, type ModelOptions } from './agent-loop.ts';
 import { startTaskSite } from './task-site.ts';
 
@@ -64,7 +65,7 @@ export async function runTask(server: ServerSpec, name: string, model: ModelOpti
     await client.callTool({ name: 'rastro_close', arguments: {} }).catch(() => undefined);
     await client.close().catch(() => undefined);
     await site.close();
-    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+    removeTree(home);
   }
 }
 

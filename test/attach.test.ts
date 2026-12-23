@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { resolveAttach } from '../src/engine/attach.ts';
 import { createEngine } from '../src/engine/engine.ts';
 import { resolveExecutablePath } from '../src/engine/session.ts';
@@ -87,7 +88,7 @@ describe('in the browser the person has open', () => {
     process.kill(-child.pid!);
     await new Promise((resolve) => (child.exitCode !== null || child.signalCode !== null ? resolve(null) : child.once('exit', resolve)));
     await site.close();
-    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+    removeTree(home);
   });
 
   async function attach(params: Record<string, unknown> = {}): Promise<string> {

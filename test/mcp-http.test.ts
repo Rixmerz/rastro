@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { Client } from '@modelcontextprotocol/client';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { removeTree } from '../src/core/remove-tree.ts';
 import { createMcpServer } from '../src/mcp/server.ts';
 import { isLoopback, resolveToken, startHttpServer, tokenPath, type RunningHttpServer } from '../src/mcp/http.ts';
 import type { RpcMethod, RpcResult } from '../src/core/types.ts';
@@ -28,7 +29,7 @@ afterEach(async () => {
   await running?.close();
   running = undefined;
   // A process that is ending may still be writing its compile cache.
-  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  removeTree(home);
   delete process.env.RASTRO_HOME;
   delete process.env.RASTRO_FLOWS;
   delete process.env.RASTRO_MCP_TOKEN;
