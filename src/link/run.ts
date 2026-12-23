@@ -18,6 +18,8 @@ import { fill, fillDeep, isWriteRequest, type ExtractRule, type Paginate, type R
 import { nextPageUrl, pageItems, withItems } from './paginate.ts';
 
 export interface HttpRunOptions {
+  /** Whether a redirect may carry a write to `host`; the recipe's own hosts when omitted. */
+  allowHost?: (host: string) => boolean;
   /** Parameter values, keyring ones already resolved. */
   params: Record<string, string>;
   jar: CookieJar;
@@ -115,12 +117,20 @@ async function send(doFetch: typeof fetch, opts: HttpRunOptions, out: Outgoing, 
     const location = res.headers.get('location');
     if (res.status >= 300 && res.status < 400 && location && hop < MAX_REDIRECTS) {
       await res.arrayBuffer().catch(() => undefined);
-      url = new URL(location, url).href;
+      const next = new URL(location, url);
+      const crossed = next.host !== new URL(url).host;
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && method !== 'GET' && method !== 'HEAD')) {
         method = 'GET';
         body = undefined;
         headers.delete('content-type');
       }
+      // A 307/308 repeats the write wherever the server points: that host
+      // needs the same permission the first one did.
+      if (crossed && method !== 'GET' && method !== 'HEAD' && opts.allowHost?.(next.hostname) !== true) {
+        throw new Mismatch(`${method} ${bareOf(url)} was redirected to ${next.hostname}, outside the allowed hosts; not followed`);
+      }
+      if (crossed) for (const name of [...headers.keys()]) if (name === 'authorization' || name.startsWith('x-')) headers.delete(name);
+      url = next.href;
       continue;
     }
     return { first, res, url };

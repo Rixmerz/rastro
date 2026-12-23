@@ -8,6 +8,7 @@ import { appendFileSync, chmodSync, rmSync, writeFileSync } from 'node:fs';
 import type { Engine, RpcRequest, RpcResponse, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
 import { assertSocketPathFits, ensurePrivateDir, runtimeDir, sessionPaths } from '../core/paths.ts';
+import { maskUrlSecrets, type SecretRegistry } from '../security/redact.ts';
 
 export interface RunDaemonOptions {
   idleMs?: number;
@@ -30,6 +31,22 @@ function logLine(logPath: string, line: string): void {
 
 function toResponse(id: number, result: RpcResult): RpcResponse {
   return { id, ok: true, result };
+}
+
+/** Last stop before anything leaves the daemon: a formatter that forgot to
+ * mask is a bug here, not a leak. */
+function scrub<T>(engine: Engine, value: T): T {
+  const secrets = (engine as { secrets?: SecretRegistry }).secrets;
+  const clean = (text: string): string => maskUrlSecrets(secrets ? secrets.mask(text) : text);
+  const walk = (node: unknown): unknown => {
+    if (typeof node === 'string') return clean(node);
+    if (Array.isArray(node)) return node.map(walk);
+    if (node !== null && typeof node === 'object') {
+      return Object.fromEntries(Object.entries(node as Record<string, unknown>).map(([k, v]) => [k, walk(v)]));
+    }
+    return node;
+  };
+  return walk(value) as T;
 }
 
 function errorResponse(id: number, err: unknown): RpcResponse {
@@ -115,11 +132,11 @@ export async function runDaemon(
             response = { id: request.id, ok: false, error: { message: `unknown method ${request.method}` } };
           } else {
             const result = await fn.call(engine, request.params);
-            response = toResponse(request.id, result);
+            response = toResponse(request.id, request.params?.['reveal'] === true ? result : scrub(engine, result));
           }
         } catch (err) {
-          response = errorResponse(request.id, err);
-          logLine(logPath, `error handling ${request.method}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+          response = scrub(engine, errorResponse(request.id, err));
+          logLine(logPath, scrub(engine, `error handling ${request.method}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`));
         }
         socket.write(`${JSON.stringify(response)}\n`);
       });

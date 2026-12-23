@@ -95,6 +95,8 @@ export function maskCookieHeader(value: string, reveal: boolean): string {
 
 export function maskSetCookie(value: string, reveal: boolean): string {
   if (reveal) return value;
+  // CDP joins several Set-Cookie headers with a newline: one mask per line.
+  if (value.includes('\n')) return value.split('\n').map((line) => maskSetCookie(line, false)).join('\n');
   const [first = '', ...rest] = value.split(';');
   const idx = first.indexOf('=');
   const maskedFirst = idx === -1 ? first : `${first.slice(0, idx).trim()}=${MASK}`;
@@ -124,13 +126,23 @@ export function maskHeaders(
   return out;
 }
 
+/** Every leaf under a sensitive key: `tokens: ["…"]`, `token: { raw: "…" }`. */
+function maskLeaves(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(maskLeaves);
+  if (node !== null && typeof node === 'object') {
+    return Object.fromEntries(Object.entries(node as Record<string, unknown>).map(([k, v]) => [k, maskLeaves(v)]));
+  }
+  return typeof node === 'string' || typeof node === 'number' ? MASK : node;
+}
+
 function maskJsonNode(node: unknown): unknown {
+  if (typeof node === 'string') return looksLikeJsonObjectOrArray(node) ? maskJsonBody(node) : maskUrlSecrets(node);
   if (Array.isArray(node)) return node.map(maskJsonNode);
   if (node !== null && typeof node === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-      if (isSensitiveFieldName(key) && (typeof value === 'string' || typeof value === 'number')) {
-        out[key] = MASK;
+      if (isSensitiveFieldName(key)) {
+        out[key] = maskLeaves(value);
       } else {
         out[key] = maskJsonNode(value);
       }
@@ -217,14 +229,28 @@ export function maskBody(
   const ct = (contentType ?? '').toLowerCase();
 
   if (ct.includes('multipart/form-data')) return maskMultipart(body, contentType ?? '');
-  if (ct.includes('json')) return maskJsonBody(body);
   if (ct.includes('x-www-form-urlencoded')) return maskFormUrlEncoded(body);
 
-  if (!ct) {
-    if (looksLikeJsonObjectOrArray(body)) return maskJsonBody(body);
-    if (looksLikeFormUrlEncoded(body)) return maskFormUrlEncoded(body);
+  // `fetch` labels a string body text/plain, JSON or not: look at the body.
+  if (looksLikeJsonObjectOrArray(body)) return maskJsonBody(body);
+  if (looksLikeFormUrlEncoded(body)) return maskFormUrlEncoded(body);
+  const lines = body.split('\n');
+  if (lines.length > 1 && lines.every((l) => l.trim() === '' || looksLikeJsonObjectOrArray(l))) {
+    return lines.map((l) => (l.trim() === '' ? l : maskJsonBody(l))).join('\n');
   }
-  return body;
+  return maskUrlSecrets(body);
+}
+
+const URL_SECRET_KEY = /^(?:code|state|sig|signature|jwt|auth|key|x-amz-(?:signature|credential|security-token))$/i;
+
+/** Masks credential-looking query and fragment values in any URL inside `text`. */
+export function maskUrlSecrets(text: string): string {
+  // http://user:password@host
+  const bare = text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@"'<>]*):[^\s/@"'<>]+@/gi, `$1:${MASK}@`);
+  return bare.replace(/([?&#])([^=&#\s"'<>]{1,64})=([^&#\s"'<>)\]»]+)/g, (all, sep: string, key: string) => {
+    const name = safeDecodeURIComponent(key);
+    return isSensitiveFieldName(name) || URL_SECRET_KEY.test(name) ? `${sep}${key}=${MASK}` : all;
+  });
 }
 
 /**
@@ -254,12 +280,26 @@ export class SecretRegistry {
     if (!text || this.#values.size === 0) return text;
     const byLengthDesc = [...this.#values].sort((a, b) => b.length - a.length);
     return byLengthDesc.reduce((acc, value) => {
-      const encoded = encodeURIComponent(value);
-      const formEncoded = encoded.replaceAll('%20', '+');
-      let next = acc.replaceAll(value, MASK);
-      if (encoded !== value) next = next.replaceAll(encoded, MASK);
-      if (formEncoded !== value && formEncoded !== encoded) next = next.replaceAll(formEncoded, MASK);
+      let next = acc;
+      for (const form of encodedForms(value)) next = next.replaceAll(form, MASK);
       return next;
     }, text);
   }
+}
+
+/** The shapes a value takes on its way through a request, a log or a file. */
+function encodedForms(value: string): string[] {
+  const json = JSON.stringify(value).slice(1, -1);
+  const form = new URLSearchParams({ v: value }).toString().slice(2);
+  const forms = [
+    value,
+    encodeURIComponent(value),
+    encodeURIComponent(value).replaceAll('%20', '+'),
+    form,
+    JSON.stringify(json).slice(1, -1),
+    json,
+    value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+  ];
+  if (value.length >= 6) forms.push(Buffer.from(value).toString('base64').replace(/=+$/, ''));
+  return [...new Set(forms)].sort((a, b) => b.length - a.length);
 }

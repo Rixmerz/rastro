@@ -98,9 +98,7 @@ function buildEntry(req: RequestRecord, input: HarInput): Record<string, unknown
   };
   if (req.postData !== undefined) {
     const mimeType = headerValue(requestHeaders, 'content-type') ?? 'application/octet-stream';
-    // Only mask postData under the default masking path: an explicit `mask`
-    // means the caller already masks `.data` separately (see HarInput.mask).
-    const text = input.mask ? req.postData : maskBody(req.postData, mimeType, input.reveal === true);
+    const text = maskBody(req.postData, mimeType, input.reveal === true);
     request['postData'] = { mimeType, text };
   }
 
@@ -110,7 +108,7 @@ function buildEntry(req: RequestRecord, input: HarInput): Record<string, unknown
     mimeType: req.mimeType ?? '',
   };
   if (resolvedBody) {
-    content['text'] = resolvedBody.text;
+    content['text'] = maskBody(resolvedBody.text, req.mimeType, input.reveal === true);
     if (resolvedBody.encoding) content['encoding'] = resolvedBody.encoding;
   }
 
