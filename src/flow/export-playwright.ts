@@ -1,8 +1,9 @@
 // Turns a Flow into a @playwright/test spec file. Pure string generation:
 // no filesystem access, no Playwright import.
 
-import type { CaptureSpec, Condition, Expect, Flow, FlowParam, FlowStep, ReadSpec, Target } from './format.ts';
-import { parseRequestPattern, stepKind, visitStepTexts, type StepKind } from './format.ts';
+import type { CaptureSpec, Condition, Expect, Flow, FlowStep, ReadSpec, Target } from './format.ts';
+import { parseRequestPattern, stepKind, type StepKind } from './format.ts';
+import { paramsOfFlow } from '../routines/params.ts';
 import { frameAddress } from '../perception/describe-element.ts';
 
 // The suffix appended to a URL-assertion path so a path match doesn't also
@@ -337,17 +338,6 @@ function* allSteps(steps: FlowStep[]): Generator<FlowStep> {
   }
 }
 
-/** Declared params, plus those a hand-written flow only uses. */
-function paramsOf(flow: Flow): Record<string, FlowParam> {
-  const params: Record<string, FlowParam> = { ...flow.params };
-  for (const step of flow.steps) {
-    visitStepTexts(step, (text) => {
-      for (const m of text.matchAll(PLACEHOLDER)) if (!Object.hasOwn(params, m[1]!)) params[m[1]!] = {};
-    });
-  }
-  return params;
-}
-
 /** What the spec does not do like the flow, for whoever asked for it. */
 export function exportNotes(flow: Flow): string[] {
   const notes: string[] = [];
@@ -375,7 +365,7 @@ export function flowToPlaywright(flow: Flow): string {
   if (types.length > 0) lines.push(`import type { ${types.join(', ')} } from '@playwright/test';`);
   lines.push('');
 
-  const params = Object.entries(paramsOf(flow));
+  const params = Object.entries(paramsOfFlow(flow));
   for (const [name, def] of params) {
     const env = `process.env.${envVarName(name)}`;
     lines.push(`const ${ident(name)} = ${!def.secret && def.default !== undefined ? `${env} ?? ${JSON.stringify(def.default)}` : env};`);

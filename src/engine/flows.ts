@@ -24,7 +24,7 @@ import { mergeGestures, type GestureNote } from '../flow/gestures.ts';
 import { importChromeRecording } from '../flow/import-chrome.ts';
 import type { CapturedEvent } from '../flow/capture-script.ts';
 import { evaluateCondition, runFlow, type FlowRunnerCore } from '../flow/runner.ts';
-import { isCallerParam, isRequired, validateFlowParams } from '../routines/params.ts';
+import { isCallerParam, isRequired, paramsOfFlow, validateFlowParams } from '../routines/params.ts';
 import { contentHash, markVerified } from '../routines/state.ts';
 import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
 import { formatOutputs, formatWrites } from '../routines/result.ts';
@@ -465,7 +465,7 @@ export class FlowController {
     const { core } = this;
 
     const values = validateFlowParams({ ...flow, tool: undefined }, params.params);
-    for (const [name, def] of Object.entries(flow.params ?? {})) {
+    for (const [name, def] of Object.entries(paramsOfFlow(flow))) {
       if (isCallerParam(def) && isRequired(def) && values[name] === undefined) values[name] = standInFor(def);
     }
     const steps = withoutMissingFiles(flow.steps, params.params ?? {}, flow.params ?? {});

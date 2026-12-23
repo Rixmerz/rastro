@@ -95,14 +95,18 @@ function coerceProvided(declared: Record<string, FlowParam>, provided: Record<st
  * (`--from`) does not need the params of the steps it skips.
  */
 export function validateFlowParams(flow: Flow, provided: Record<string, unknown> | undefined): Record<string, string> {
-  if (flow.tool) return validateRoutineParams(flow, provided);
-  const declared: Record<string, FlowParam> = { ...flow.params };
+  return flow.tool ? validateRoutineParams(flow, provided) : coerceProvided(paramsOfFlow(flow), provided, 'flow');
+}
+
+/** Declared params, plus those a hand-written flow only uses. */
+export function paramsOfFlow(flow: Flow): Record<string, FlowParam> {
+  const params: Record<string, FlowParam> = { ...flow.params };
   for (const step of flow.steps) {
     visitStepTexts(step, (text) => {
-      for (const name of referencedParams(text)) if (!Object.hasOwn(declared, name)) declared[name] = {};
+      for (const name of referencedParams(text)) if (!Object.hasOwn(params, name)) params[name] = {};
     });
   }
-  return coerceProvided(declared, provided, 'flow');
+  return params;
 }
 
 /**

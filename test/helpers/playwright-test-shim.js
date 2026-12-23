@@ -1,6 +1,9 @@
 // Stands in for @playwright/test, which is not a dependency here: enough of
 // `test` and `expect` to execute an exported spec with playwright-core.
+import console from 'node:console';
 import { createRequire } from 'node:module';
+import process from 'node:process';
+import { setTimeout } from 'node:timers';
 
 const { chromium } = createRequire(process.env.SHIM_RESOLVE_FROM)('playwright-core');
 const TIMEOUT = Number(process.env.SHIM_TIMEOUT_MS ?? 5000);
