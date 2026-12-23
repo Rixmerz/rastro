@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 // CLI entry point. Parses argv, calls the daemon, and applies the output
-// contract (text vs --json, >4 KB spills to a file).
+// contract (text vs --json, long answers spill to a file).
 
 import { parseArgs } from 'node:util';
 import type { ParseArgsConfig } from 'node:util';
-import { writeFileSync, chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { writeFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { RastroError } from '../core/types.ts';
+import { errorKind, RastroError, type ErrorKind } from '../core/types.ts';
+import { closest } from '../core/suggest.ts';
+import { boundJson, INLINE_CHARS, jsonLimit, previewOf } from '../format/bound.ts';
+import { spill } from '../store/spill.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import type { RpcMethod } from '../core/types.ts';
 import { call, listSessions } from '../daemon/client.ts';
-import { ensurePrivateDir, resolveFlowRef, sessionPaths } from '../core/paths.ts';
+import { ensurePrivateDir, removeSocket, resolveFlowRef, sessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
 import { describeLink, findRoutine, loadRoutines, readLink } from '../routines/registry.ts';
 import { clientFileName, emitClient, envVars, type EmitLang } from '../link/emit.ts';
@@ -31,8 +34,8 @@ import {
 import type { Dispatch } from './args.ts';
 import { VERSION } from '../version.ts';
 import { runFloodCommand } from './flood.ts';
-
-const MAX_INLINE_BYTES = 4096;
+import { SETTING_FLAGS, settingParams } from './open-flags.ts';
+import { doctorPassed, formatDoctor, runDoctor } from './doctor.ts';
 
 /** Version of the `--json` envelope. Bumped when its shape, or the shape of a
  * command's `data`, changes in a way a parser would notice. */
@@ -40,9 +43,19 @@ const JSON_SCHEMA_VERSION = 1;
 
 /** Every `--json` answer is one line on stdout: `{schemaVersion, ok, data}`
  * on success, `{schemaVersion, ok: false, error}` on failure. A routine that
- * ran and failed is `ok: false` with its result in `data`. */
-function printJson(data: unknown, ok = true): void {
-  console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data }));
+ * ran and failed is `ok: false` with its result in `data`.
+ *
+ * Given a `spillTo`, an answer over the size limit has its long strings cut,
+ * or `data: null` when that is not enough, and `truncated: {file, chars}` with
+ * the whole of it. */
+function printJson(data: unknown, ok = true, spillTo?: { session: string; name: string }): void {
+  const bounded = spillTo === undefined ? { data } : boundJson(data, jsonLimit());
+  if (spillTo === undefined || bounded.chars === undefined) {
+    console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data }));
+    return;
+  }
+  const file = spill(spillTo.session, spillTo.name, JSON.stringify(data), 'json');
+  console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data: bounded.data, truncated: { file, chars: bounded.chars } }));
 }
 
 function sub(argv: string[], options: ParseArgsConfig['options']): { values: Record<string, string | boolean | (string | boolean)[] | undefined>; positionals: string[] } {
@@ -74,6 +87,23 @@ function requirePositional(positionals: string[], index: number, name: string, u
   return value;
 }
 
+/** One line and the likely command; the whole help is for whoever is lost. */
+function unknownCommand(command: string): UsageError {
+  const near = closest(command, [...new Set(Object.keys(USAGE).map((k) => k.split(' ')[0]!))]);
+  if (near === undefined) return new UsageError(`unknown command "${command}"\n\n${TOP_LEVEL_HELP}`);
+  return new UsageError(`unknown command "${command}", did you mean "${near}"?\nusage: ${USAGE[near] ?? 'rastro --help'}`);
+}
+
+function jsonObject(text: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Said below, the same as for a list or a number.
+  }
+  throw new UsageError(`expected a JSON object, got ${text.slice(0, 40)}\nusage: ${USAGE['page-tool'] ?? ''}`);
+}
+
 /** Maps one CLI command + its remaining args to an RPC method and params. */
 function dispatch(command: string, argv: string[]): Dispatch {
   switch (command) {
@@ -90,6 +120,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         profile: { type: 'string' },
         viewport: { type: 'string' },
         mobile: { type: 'boolean' },
+        ...SETTING_FLAGS,
       });
       return {
         method: 'open',
@@ -106,6 +137,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
           profile: str(values.profile),
           viewport: str(values.viewport),
           mobile: bool(values.mobile),
+          ...settingParams(values, process.cwd()),
         },
       };
     }
@@ -143,10 +175,13 @@ function dispatch(command: string, argv: string[]): Dispatch {
         ref: { type: 'string' },
         find: { type: 'string' },
         max: { type: 'string' },
+        markdown: { type: 'boolean' },
+        llms: { type: 'boolean' },
       });
+      if (bool(values.markdown) && bool(values.llms)) throw new UsageError(`one of --markdown and --llms\nusage: ${USAGE.read ?? ''}`);
       return {
         method: 'read',
-        params: { region: str(values.region), ref: str(values.ref), find: str(values.find), max: toNumber(str(values.max), '--max') },
+        params: { region: str(values.region), ref: str(values.ref), find: str(values.find), max: toNumber(str(values.max), '--max'), as: bool(values.markdown) ? 'markdown' : bool(values.llms) ? 'llms' : undefined },
       };
     }
     case 'act': {
@@ -290,6 +325,23 @@ function dispatch(command: string, argv: string[]): Dispatch {
       const id = requirePositional(positionals, 0, 'requestId', USAGE.replay ?? '');
       return { method: 'replay', params: { id, yes: bool(values.yes) } };
     }
+    case 'downloads':
+      sub(argv, {});
+      return { method: 'downloads', params: {} };
+    case 'report': {
+      const { positionals } = sub(argv, {});
+      return { method: 'report', params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]) } };
+    }
+    case 'page-tool': {
+      const { positionals } = sub(argv, {});
+      return { method: 'pageTool', params: { name: positionals[0], input: positionals[1] === undefined ? undefined : jsonObject(positionals[1]) } };
+    }
+    case 'session': {
+      const { positionals } = sub(argv, {});
+      const what = requirePositional(positionals, 0, 'export or import', USAGE.session ?? '');
+      if (what !== 'export' && what !== 'import') throw new UsageError(`unknown "session ${what}"\nusage: ${USAGE.session ?? ''}`);
+      return { method: what === 'export' ? 'stateExport' : 'stateImport', params: { path: resolvePath(requirePositional(positionals, 1, 'file', USAGE.session ?? '')) } };
+    }
     case 'export': {
       const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' } });
       const format = requirePositional(positionals, 0, 'format', USAGE.export ?? '');
@@ -304,7 +356,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
       };
     }
     default:
-      throw new UsageError(`unknown command "${command}"\n\n${TOP_LEVEL_HELP}`);
+      throw unknownCommand(command);
   }
 }
 
@@ -498,39 +550,34 @@ function emitFlow(args: string[], json: boolean): void {
 }
 
 function printError(err: unknown, json = false): number {
-  const usage = err instanceof UsageError;
+  const kind: ErrorKind = err instanceof UsageError ? 'usage' : errorKind(err);
   const message = err instanceof Error ? err.message : String(err);
   const hint = err instanceof RastroError ? err.hint : undefined;
   console.error(`error: ${message}`);
   if (hint) console.error(`hint: ${hint}`);
   if (json) {
-    const error: { kind: 'usage' | 'runtime'; message: string; hint?: string } = { kind: usage ? 'usage' : 'runtime', message };
+    const error: { kind: ErrorKind; message: string; hint?: string } = { kind, message };
     if (hint) error.hint = hint;
     console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok: false, error }));
   }
-  return usage ? 2 : 1;
+  return kind === 'usage' ? 2 : 1;
 }
 
-/** Applies the output contract: text vs --json, and the 4 KB spill-to-file rule. */
+/** Applies the output contract: text vs --json, and the spill-to-file rule. */
 function printResult(session: string, command: string, json: boolean, result: { text: string; data: unknown }): void {
   if (json) {
-    printJson(result.data, (result.data as { ok?: unknown } | null)?.ok !== false);
+    printJson(result.data, (result.data as { ok?: unknown } | null)?.ok !== false, { session, name: command });
     return;
   }
-  const bytes = Buffer.byteLength(result.text, 'utf8');
-  if (bytes <= MAX_INLINE_BYTES) {
+  if (result.text.length <= INLINE_CHARS) {
     console.log(result.text);
     return;
   }
-  const paths = sessionPaths(session);
-  ensurePrivateDir(paths.out);
-  const fileName = `${command}-${new Date().toISOString().replace(/:/g, '-')}.txt`;
-  const filePath = join(paths.out, fileName);
-  writeFileSync(filePath, result.text, { mode: 0o600 });
-  chmodSync(filePath, 0o600);
-  const lines = result.text.split('\n');
-  console.log(`output written to ${filePath} (${lines.length} lines)`);
-  console.log(lines.slice(0, 20).join('\n'));
+  const filePath = spill(session, command, result.text);
+  console.log(`output written to ${filePath} (${result.text.split('\n').length} lines); it starts:`);
+  const start = previewOf(result.text);
+  console.log(start);
+  console.log(`… ${result.text.length - start.length} more characters in the file`);
 }
 
 /**
@@ -542,7 +589,7 @@ function printResult(session: string, command: string, json: boolean, result: { 
 function killDaemon(session: string, force: boolean): string {
   const paths = sessionPaths(session);
   if (!existsSync(paths.pid)) {
-    rmSync(paths.socket, { force: true });
+    removeSocket(paths.socket);
     return `no daemon for ${session}`;
   }
   const pid = Number(readFileSync(paths.pid, 'utf8').trim());
@@ -553,7 +600,7 @@ function killDaemon(session: string, force: boolean): string {
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err;
     // The process is already gone; the files it should have removed are not.
-    rmSync(paths.socket, { force: true });
+    removeSocket(paths.socket);
     rmSync(paths.pid, { force: true });
     return `daemon ${String(pid)} was already gone; cleaned up ${session}`;
   }
@@ -688,7 +735,7 @@ function runSecret(args: string[], json: boolean): void {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const { session, json, help, version, rest } = parseGlobalFlags(argv);
+  const { session, named, json, help, version, rest } = parseGlobalFlags(argv);
 
   if (version) {
     if (json) printJson({ version: VERSION });
@@ -718,6 +765,18 @@ async function main(): Promise<void> {
       const message = killDaemon(session, args.includes('--force'));
       if (json) printJson({ session, message });
       else console.log(message);
+    } catch (err) {
+      process.exitCode = printError(err, json);
+    }
+    return;
+  }
+
+  if (command === 'doctor') {
+    try {
+      const checks = await runDoctor(session);
+      if (json) printJson(checks, doctorPassed(checks));
+      else console.log(formatDoctor(checks));
+      if (!doctorPassed(checks)) process.exitCode = 1;
     } catch (err) {
       process.exitCode = printError(err, json);
     }
@@ -839,7 +898,7 @@ async function main(): Promise<void> {
       return;
     }
     try {
-      type McpOpts = { routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
+      type McpOpts = { session?: string; routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
       // Not a literal specifier: avoids a compile-time dependency on a module
       // owned by src/engine's parallel build (src/mcp/server.ts). The extension
       // has to track this file's own: `.ts` unbuilt, `.js` once shipped.
@@ -848,7 +907,7 @@ async function main(): Promise<void> {
       const mod = (await import(specifier)) as {
         runMcpServer: (opts: McpOpts) => Promise<void>;
       };
-      const opts: McpOpts = {};
+      const opts: McpOpts = named ? { session } : {};
       if (routines !== undefined) opts.routines = routines as 'tools' | 'catalog' | 'off';
       if (routinesOnly) opts.routinesOnly = true;
       if (http) opts.http = http;

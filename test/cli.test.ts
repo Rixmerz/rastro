@@ -242,6 +242,28 @@ describe('rastro CLI', () => {
     expect(printedBody.length).toBeLessThanOrEqual(20);
   });
 
+  test('a --json answer over its limit says so and where the whole is', async () => {
+    const session = track('cli-large-json');
+    process.env.RASTRO_JSON_MAX = '300';
+    try {
+      const { stdout } = await runCli(['-s', session, '--json', 'eval', 'x'.repeat(5000)]);
+      const answer = JSON.parse(stdout) as { ok: boolean; truncated: { file: string; chars: number } };
+      expect(answer.ok).toBe(true);
+      expect(stdout.length).toBeLessThan(1000);
+      expect(readFileSync(answer.truncated.file, 'utf8')).toHaveLength(answer.truncated.chars);
+      expect(readFileSync(answer.truncated.file, 'utf8')).toContain('x'.repeat(5000));
+    } finally {
+      delete process.env.RASTRO_JSON_MAX;
+    }
+  });
+
+  test('a mistyped command is answered with the likely one, not the whole help', async () => {
+    const { stderr, code } = await runCli(['veiw']);
+    expect(code).toBe(2);
+    expect(stderr).toContain('unknown command "veiw", did you mean "view"?');
+    expect(stderr.split('\n').length).toBeLessThan(5);
+  });
+
   test('an engine error exits 1 and prints the hint on stderr', async () => {
     const session = track('cli-error');
     const { stdout, stderr, code } = await runCli(['-s', session, 'goto', 'https://example.test']);
