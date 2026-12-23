@@ -721,7 +721,7 @@ export async function floodExport(core: EngineCore, raw: Record<string, unknown>
  * and a lease. A worker nobody has talked to for `leaseMs` closes itself, so a
  * coordinator that was killed leaves no browser with the person's session. */
 export async function floodImport(core: EngineCore, raw: Record<string, unknown>): Promise<RpcResult> {
-  const parsed = z.object({ state: SeedStateSchema, rules: RulesSchema, leaseMs: z.number().positive().optional(), worker: z.string().regex(/^flood-/).optional() }).safeParse(raw);
+  const parsed = z.object({ state: SeedStateSchema, rules: RulesSchema, leaseMs: z.number().positive().optional(), worker: z.string().regex(/^flood-[\w-]+$/).optional() }).safeParse(raw);
   if (!parsed.success) throw new RastroError(`invalid seed state: ${parsed.error.message}`);
   const { state, rules, leaseMs, worker: name } = parsed.data;
   await core.ensureAlive();

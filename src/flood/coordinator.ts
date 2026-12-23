@@ -542,10 +542,12 @@ class Flood {
   /** Links seen without a click of their own to give them: those of a menu
    * still closed, or that a click revealed without changing the screen. */
   private async visitLinks(state: MapState, links: { name: string; url: string; region: string }[]): Promise<void> {
+    const keys = new Set(state.elements.map((e) => e.key));
     for (const [i, l] of links.entries()) {
       if (!this.inSite(l.url)) continue;
       const key = `link|${normalizeName(l.name)}|${l.region}|${String(i)}`;
-      if (this.claimedPages.has(this.learner.literal(l.url)) || state.elements.some((e) => e.key === key)) continue;
+      if (this.claimedPages.has(this.learner.literal(l.url)) || keys.has(key)) continue;
+      keys.add(key);
       const deny = denyReason(l.name, this.opts) ?? (dangerInUrl(l.url) === undefined ? undefined : 'denylist');
       const why = deny ?? ((await this.robotsAllow(l.url)) ? undefined : 'robots');
       if (why !== undefined) {
@@ -1128,6 +1130,11 @@ class Flood {
     }
     if (result.activated?.error !== undefined) {
       if (goes !== undefined && isPassing(result.activated.error) && this.hostFailed(host, item, 'no answer')) return;
+      // A slow moment, more often than a dead control.
+      if (/Timeout \d+ms/.test(result.activated.error) && item.retries < 1 && !this.shouldStop()) {
+        this.frontier.requeue(item);
+        return;
+      }
       this.judgeLink(el, state, undefined);
       this.fail(el, result.activated.error);
       return;

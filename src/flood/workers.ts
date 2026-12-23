@@ -13,7 +13,7 @@ export interface WorkerProcesses {
   dispose(name: string): Promise<void>;
 }
 
-function daemonPid(name: string): number | undefined {
+export function daemonPid(name: string): number | undefined {
   const file = sessionPaths(name).pid;
   if (!existsSync(file)) return undefined;
   const pid = Number(readFileSync(file, 'utf8').trim());

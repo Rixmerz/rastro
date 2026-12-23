@@ -660,6 +660,78 @@ describe('coordinator', () => {
     expect(map.states.find((s) => s.title === 'b')!.elements.map((e) => e.outcome)).toEqual(['same', 'skipped:repeat', 'skipped:repeat']);
   });
 
+  test('a control that only opens something is worth trying again in the next row', async () => {
+    const pages = tree();
+    pages.b!.els = [{ name: 'More' }, { name: 'More' }, { name: 'More' }];
+    const site = new FakeSite(pages);
+    const map = await runFlood(opts({ workers: 1 }), { call: site.call });
+    expect(map.states.find((s) => s.title === 'b')!.elements.map((e) => e.outcome)).toEqual(['same', 'same', 'same']);
+  });
+
+  test('sibling links: three are visited, alike means folded and counted', async () => {
+    const pages: Record<string, FakePage> = { home: { url: 'https://s.test/', title: 'home', els: TAGS.map((t) => ({ role: 'link', name: t, url: `https://s.test/tag/${t}`, to: t })) } };
+    for (const t of TAGS) pages[t] = { url: `https://s.test/tag/${t}`, title: 'tag', els: [{ name: 'Follow' }] };
+    const map = await runFlood(opts(), { call: new FakeSite(pages).call });
+    expect(map.folded).toEqual([{ template: 's.test/tag/{slug}', links: TAGS.length, visited: 3 }]);
+    expect(map.states[0]!.elements.filter((e) => e.outcome === 'skipped:folded')).toHaveLength(TAGS.length - 3);
+    expect(summaryLine(map)).toContain('left out: 10 folded');
+  });
+
+  test('sibling links: one that differs brings all the rest back', async () => {
+    const pages: Record<string, FakePage> = { home: { url: 'https://s.test/', title: 'home', els: TAGS.map((t) => ({ role: 'link', name: t, url: `https://s.test/docs/${t}`, to: t })) } };
+    for (const t of TAGS) pages[t] = { url: `https://s.test/docs/${t}`, title: t, els: [{ name: `Run ${t}` }] };
+    const map = await runFlood(opts(), { call: new FakeSite(pages).call });
+    expect(map.states).toHaveLength(TAGS.length + 1);
+    expect(map.folded).toEqual([]);
+  });
+
+  test('resume queues again what was queued, pending or failed, with a budget of its own', async () => {
+    const first = await runFlood(opts({ workers: 1, budget: 4 }), { call: new FakeSite(tree()).call });
+    expect(first.stopReason).toBe('budget');
+    // As a flood killed half-way leaves it.
+    first.status = 'running';
+    const el = first.states[1]!.elements[0]!;
+    el.outcome = 'queued';
+    first.unexplored = [];
+    first.hosts = [{ host: 's.test', status: 'stopped', reason: 'captcha twice in a row', rate: 1 }];
+    const again = await runFlood(opts({ workers: 1, budget: 20 }), { call: new FakeSite(tree()).call }, { map: first });
+    expect(again.status).toBe('done');
+    expect(again.states.flatMap((s) => s.elements).every((e) => ['done', 'same', 'skipped:duplicate-link'].includes(e.outcome))).toBe(true);
+    expect(again.states.map((s) => s.title).sort()).toEqual(['a', 'b', 'c', 'home']);
+  });
+
+  test('resume of a flood that never saw its start page begins again', async () => {
+    const down = await runFlood(opts({ workers: 1 }), { call: () => Promise.reject(new Error('no browser')) }).catch(() => undefined);
+    expect(down).toBeUndefined();
+    const map = await runFlood(opts({ workers: 1 }), { call: new FakeSite(tree()).call }, { map: newMap('fake', 'https://s.test/', 'seed', opts(), ['w1']) });
+    expect(map.status).toBe('done');
+    expect(map.states).toHaveLength(4);
+  });
+
+  test('something that failed is not done', async () => {
+    const site = new FakeSite(tree());
+    const broken = async (...args: Parameters<FakeSite['call']>): Promise<RpcResult> => {
+      if ((args[2] as { key?: string }).key === 'button|one|main|0') throw new Error('Protocol error');
+      return site.call(...args);
+    };
+    const map = await runFlood(opts({ workers: 1 }), { call: broken });
+    expect([map.status, map.stopReason]).toEqual(['limit', 'some elements failed']);
+    expect(map.unexplored.length).toBeGreaterThan(0);
+  });
+
+  test('twice the links cost about twice, not four times', async () => {
+    const time = async (n: number): Promise<number> => {
+      const pages: Record<string, FakePage> = { home: { url: 'https://s.test/', title: 'home', els: Array.from({ length: n }, (_, i) => ({ role: 'link', name: `Item ${String(i)}`, url: `https://s.test/list/${String(i)}/x${String(i)}y`, to: 'home' })) } };
+      const t0 = performance.now();
+      await runFlood(opts({ depth: 0 }), { call: new FakeSite(pages).call });
+      return performance.now() - t0;
+    };
+    await time(500);
+    const [small, large] = [await time(2_000), await time(8_000)];
+    // Four times the links: 4 when linear, 16 when quadratic.
+    expect(large / Math.max(small, 20)).toBeLessThan(9);
+  });
+
   test('a page that loops back is the same state, not a new one', async () => {
     const pages = tree();
     pages.b!.els = [{ role: 'link', name: 'Home', url: 'https://s.test/', to: 'home', region: 'main' }];
