@@ -16,6 +16,8 @@ export interface HeldMessage {
 interface Wire {
   cut: boolean;
   held: HeldMessage[];
+  /** When the last timer a handler started will have fired. */
+  due: number;
 }
 
 /** Runs in the page: it may use nothing from this module. */
@@ -23,7 +25,7 @@ function pageScript({ name, danger }: { name: string; danger: string }): void {
   const w = window as unknown as Record<string, unknown> & Window;
   if (w[name] !== undefined) return;
   const pattern = new RegExp(danger, 'i');
-  const wire: Wire = { cut: false, held: [] };
+  const wire: Wire = { cut: false, held: [], due: 0 };
   Object.defineProperty(w, name, { value: wire });
   /** A frame made during a dry press is under its parent's cut. */
   const cut = (): boolean => {
@@ -38,6 +40,19 @@ function pageScript({ name, danger }: { name: string; danger: string }): void {
   const hold = (url: string, data: unknown): void => {
     if (wire.held.length < 50) wire.held.push({ url, body: typeof data === 'string' ? data.slice(0, 4096) : '(binary)' });
   };
+
+  // A debounced search calls when its action is long over, and the call would
+  // be put down to the next button. The step waits for what a handler started.
+  let handling = -1;
+  for (const type of ['click', 'input', 'change', 'keydown']) addEventListener(type, () => (handling = performance.now()), { capture: true, passive: true });
+  const timeout = w.setTimeout.bind(w) as (...args: unknown[]) => number;
+  const watched = (...args: unknown[]): number => {
+    const ms = Number(args[1]);
+    const now = performance.now();
+    if (ms > 0 && ms <= 2_000 && handling >= 0 && now - handling < 50) wire.due = Math.max(wire.due, now + ms);
+    return timeout(...args);
+  };
+  w.setTimeout = watched as typeof w.setTimeout;
 
   if (typeof WebSocket === 'function') {
     const send = WebSocket.prototype.send;
@@ -87,19 +102,32 @@ export function wireScript(danger: string): [typeof pageScript, { name: string; 
   return [pageScript, { name: NAME, danger }];
 }
 
+/** `evaluate` has no timeout of its own, and a page about to navigate may
+ * never answer it. */
+async function within<T>(work: Promise<T>, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<T>((resolve) => (timer = setTimeout(() => resolve(fallback), 3_000)));
+  try {
+    return await Promise.race([work.catch(() => fallback), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Cuts (or reconnects) every frame; false when the page is not wired, and so
  * must not be pressed dry. */
 export async function setCut(page: Page, cut: boolean): Promise<boolean> {
   const done = await Promise.all(
     page.frames().map((frame) =>
-      frame
-        .evaluate(({ name, value }) => {
+      within(
+        frame.evaluate(({ name, value }) => {
           const wire = (window as unknown as Record<string, Wire | undefined>)[name];
           if (!wire) return false;
           wire.cut = value;
           return true;
-        }, { name: NAME, value: cut })
-        .catch(() => false),
+        }, { name: NAME, value: cut }),
+        false,
+      ),
     ),
   );
   return done[0] === true;
@@ -108,7 +136,13 @@ export async function setCut(page: Page, cut: boolean): Promise<boolean> {
 /** What was held since the last call. */
 export async function takeHeld(page: Page): Promise<HeldMessage[]> {
   const lists = await Promise.all(
-    page.frames().map((frame) => frame.evaluate((name) => (window as unknown as Record<string, Wire | undefined>)[name]?.held.splice(0) ?? [], NAME).catch(() => [] as HeldMessage[])),
+    page.frames().map((frame) => within(frame.evaluate((name) => (window as unknown as Record<string, Wire | undefined>)[name]?.held.splice(0) ?? [], NAME), [] as HeldMessage[])),
   );
   return lists.flat();
+}
+
+/** Waits for the short timers that the handlers of the last press started. */
+export async function timersDone(page: Page): Promise<void> {
+  const left = await within(page.evaluate((name) => ((window as unknown as Record<string, Wire | undefined>)[name]?.due ?? 0) - performance.now(), NAME), 0);
+  if (left > 0) await page.waitForTimeout(Math.min(left, 2_000) + 50).catch(() => undefined);
 }
