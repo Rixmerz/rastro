@@ -384,13 +384,13 @@ test('small truths: attributes are not nodes, an inline picture is not a request
 });
 
 test('a site with basic authentication, and one that asks where we are', async () => {
-  const { text } = await e.open({ url: `${server.origin}/private`, httpAuth: 'ann:open-sesame' });
+  const { text } = await e.open({ url: `${server.origin}/private`, settings: { httpAuth: 'ann:open-sesame' } });
   expect(text).not.toContain('open-sesame');
   expect((await e.read({})).text).toContain('Code K-77');
-  await e.open({ url: `${server.origin}/geo`, geolocation: '-12.05,-77.04' });
+  await e.open({ url: `${server.origin}/geo`, settings: { geolocation: '-12.05,-77.04' } });
   await click('button', 'Near me');
   await logged('at -12.05 -77.04');
-  expect(await failure(e.open({ geolocation: 'Lima' }))).toContain('geolocation takes latitude,longitude');
+  expect(await failure(e.open({ settings: { geolocation: 'Lima' } }))).toContain('bad geolocation "Lima"');
 });
 
 test('while a person records, the question is left to them and their answer is learned', async () => {

@@ -34,6 +34,10 @@
   "engines": {
     "node": ">=22.13"
   },
+  "os": [
+    "linux",
+    "darwin"
+  ],
   "bin": {
     "rastro": "./bin/rastro.js"
   },
@@ -49,19 +53,22 @@
     "typecheck": "tsc -p tsconfig.check.json",
     "test": "vitest run",
     "evals": "vitest run --config vitest.evals.config.ts",
+    "evals:model": "node evals/model.ts",
     "lint": "eslint .",
     "smoke": "node scripts/smoke-package.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm run typecheck && npm run lint && node scripts/check-versions.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@modelcontextprotocol/node": "^2.1.3",
+    "@modelcontextprotocol/server": "^2.6.0",
     "playwright-core": "1.66.1",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@modelcontextprotocol/client": "^2.6.0",
     "@types/node": "^22.20.8",
     "eslint": "^10.17.0",
     "typescript": "^5.9.3",

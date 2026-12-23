@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { Locator, Page } from 'playwright-core';
 import type { ActionKind, ActionRecord, AriaNode, RequestRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
+import { parseParams } from '../core/params.ts';
 import { sessionPaths } from '../core/paths.ts';
 import { interactiveItems, findRef } from '../perception/view.ts';
 import { captureBundle } from '../perception/locators.ts';
@@ -417,9 +418,7 @@ class Gate {
 }
 
 export async function floodStep(core: EngineCore, raw: Record<string, unknown>): Promise<RpcResult> {
-  const parsed = StepParamsSchema.safeParse(raw);
-  if (!parsed.success) throw new RastroError(`invalid params: ${parsed.error.message}`);
-  const params = parsed.data;
+  const params = parseParams(StepParamsSchema, raw);
   const worker = workers.get(core);
   if (worker) renewLease(worker);
   if (worker && params.robots) Object.assign(worker.rules.robots, params.robots as WorkerRules['robots']);

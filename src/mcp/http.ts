@@ -9,10 +9,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
+import { isInitializeRequest, type McpServer } from '@modelcontextprotocol/server';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { ensurePrivateDir, rastroHome } from '../core/paths.ts';
+import { isLoopback } from '../core/target.ts';
 
 export const MCP_PATH = '/mcp';
 export const DEFAULT_HTTP_PORT = 7713;
@@ -21,7 +21,6 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
  * routine watchers behind; past this many, the least recently used is closed
  * (its client gets a 404 and initializes again, as the protocol expects). */
 export const MAX_SESSIONS = 32;
-const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 
 export interface HttpServerOptions {
   host?: string;
@@ -45,9 +44,7 @@ export interface RunningHttpServer {
   close(): Promise<void>;
 }
 
-export function isLoopback(host: string): boolean {
-  return LOOPBACK.has(host.replace(/^\[|\]$/g, ''));
-}
+export { isLoopback };
 
 /** Where the generated token lives when `RASTRO_MCP_TOKEN` is not set. */
 export function tokenPath(): string {
@@ -127,7 +124,7 @@ export async function startHttpServer(opts: HttpServerOptions): Promise<RunningH
   const host = opts.host ?? '127.0.0.1';
   const maxSessions = opts.maxSessions ?? MAX_SESSIONS;
   // Insertion order doubles as recency: a session is re-inserted on every use.
-  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: McpServer }>();
+  const sessions = new Map<string, { transport: NodeStreamableHTTPServerTransport; server: McpServer }>();
   let allowedHosts: string[] = [];
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -171,7 +168,7 @@ export async function startHttpServer(opts: HttpServerOptions): Promise<RunningH
       if (sessions.size >= maxSessions && oldest.transport.sessionId !== undefined) sessions.delete(oldest.transport.sessionId);
     }
     const server = opts.createServer();
-    const transport = new StreamableHTTPServerTransport({
+    const transport = new NodeStreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => {
         sessions.set(id, { transport, server });

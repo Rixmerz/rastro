@@ -4,6 +4,7 @@
 import { existsSync, lstatSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { rastroHome, sessionPaths, type SessionPaths } from '../core/paths.ts';
+import { removeProfileCopy } from '../core/profile-copy.ts';
 import { loadBinding, restoreSavedSession } from '../core/profiles.ts';
 import { RastroError } from '../core/types.ts';
 import { BodyStore } from './bodies.ts';
@@ -110,6 +111,8 @@ export function purgeSession(session: string): number {
   // The saved tabs of a borrowed browser go back to their owner first.
   const borrowed = loadBinding(paths);
   if (borrowed !== null && existsSync(paths.profileSessionsBackup)) restoreSavedSession(borrowed, paths.profileSessionsBackup);
+  // The copy for a Snap or Flatpak browser lives outside the session.
+  removeProfileCopy(paths);
   for (const p of targets) rmSync(p, { recursive: true, force: true });
   return bytes;
 }

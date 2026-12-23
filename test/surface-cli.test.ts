@@ -108,7 +108,7 @@ describe('command line', () => {
 
   test('a geolocation and a user reach open as they were given', async () => {
     const { stdout } = await cli(['open', '--geolocation', '-12.05,-77.04', '--http-auth', 'ann:secret:site', '--json']);
-    expect((JSON.parse(stdout) as { data: { params: unknown } }).data.params).toMatchObject({ geolocation: '-12.05,-77.04', httpAuth: 'ann:secret:site' });
+    expect((JSON.parse(stdout) as { data: { params: unknown } }).data.params).toMatchObject({ settings: { geolocation: '-12.05,-77.04', httpAuth: 'ann:secret:site' } });
   });
 
   test('help knows the commands of two words', async () => {

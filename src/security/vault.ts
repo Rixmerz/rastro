@@ -1,10 +1,11 @@
-// Named secrets in the OS keyring (libsecret), shared by every session so one
+// Named secrets in the OS keyring (libsecret; the keychain on macOS), shared by every session so one
 // credential can be reused by every flow. Deliberately no encrypted-file
 // fallback: a second, weaker path that nobody exercises fails by leaving a file
 // the user believes is protected. When the keyring is unreachable, say so.
 
 import { spawnSync } from 'node:child_process';
 import { RastroError } from '../core/types.ts';
+import { keychainVault } from './keychain.ts';
 
 /** Keyring attribute pair every entry carries, so `search` can enumerate ours. */
 const SERVICE = 'rastro';
@@ -57,6 +58,8 @@ function run(args: string[], input?: string): { code: number; stdout: string; st
 
 export function secretSet(name: string, value: string): void {
   assertVaultName(name);
+  const keychain = keychainVault();
+  if (keychain) return keychain.set(name, value);
   // secret-tool reads the value from stdin, so it never appears in any argv.
   const { code, stderr } = run(['store', '--label', `rastro: ${name}`, 'service', SERVICE, 'key', name], value);
   if (code !== 0) throw new RastroError(`could not store «${name}»`, stderr.trim() || 'is the keyring unlocked?');
@@ -72,6 +75,8 @@ export function secretSet(name: string, value: string): void {
  */
 export function secretGet(name: string): string | null {
   assertVaultName(name);
+  const keychain = keychainVault();
+  if (keychain) return keychain.get(name);
   const { code, stdout, stderr } = run(['lookup', 'service', SERVICE, 'key', name]);
   if (code === 0) return stdout;
   assertReachable(stderr);
@@ -84,6 +89,8 @@ function assertReachable(stderr: string): void {
 }
 
 export function secretList(): string[] {
+  const keychain = keychainVault();
+  if (keychain) return keychain.list();
   // `search --all` splits its output: the values go to stdout, the attributes
   // — the part we actually want — to stderr. Read both, print neither: stdout
   // carries `secret = <value>` lines for every entry.
@@ -103,5 +110,7 @@ export function secretList(): string[] {
 
 export function secretRemove(name: string): boolean {
   assertVaultName(name);
+  const keychain = keychainVault();
+  if (keychain) return keychain.remove(name);
   return run(['clear', 'service', SERVICE, 'key', name]).code === 0;
 }

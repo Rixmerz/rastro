@@ -245,7 +245,12 @@ export async function readText(page: Page, opts: ReadOptions = {}): Promise<Read
     }
   }
 
-  let text = normalizeText(raw);
+  return { ...finishText(normalizeText(raw), region, opts), notRead };
+}
+
+/** `find` and `max`, the same for whatever text was read. */
+export function finishText(full: string, region: string, opts: Pick<ReadOptions, 'find' | 'max'>): ReadResult {
+  let text = full;
   if (opts.find) {
     text = filterLines(text, opts.find);
     if (text === '') throw new RastroError(`"${opts.find}" is not in the ${region} text`, `try ${region === 'page' ? '' : '--region page, or '}rastro read with no --find`);
@@ -256,5 +261,5 @@ export async function readText(page: Page, opts: ReadOptions = {}): Promise<Read
   if (truncated) {
     text = `${text.slice(0, max)}\n… ${chars - max} more characters cut; narrow it with --find <text>, --ref <ref> or a raised --max`;
   }
-  return { text, region, chars, truncated, notRead };
+  return { text, region, chars, truncated, notRead: [] };
 }

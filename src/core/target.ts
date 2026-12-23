@@ -67,3 +67,10 @@ export function toNavigableUrl(raw: string, cwd?: string): string {
 }
 
 export { hostAllowed } from '../security/rules.ts';
+
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/** This machine, by the names a URL or `--host` gives it. */
+export function isLoopback(host: string): boolean {
+  return LOOPBACK.has(host.replace(/^\[|\]$/g, ''));
+}

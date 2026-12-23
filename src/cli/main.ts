@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 // CLI entry point. Parses argv, calls the daemon, and applies the output
-// contract (text vs --json, >4 KB spills to a file).
+// contract (text vs --json, long answers spill to a file).
 
-import { writeFileSync, chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { writeFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { ACT_KINDS } from '../core/act-kinds.ts';
-import { RastroError } from '../core/types.ts';
+import { errorKind, RastroError, type ErrorKind } from '../core/types.ts';
+import { closest } from '../core/suggest.ts';
+import { boundJson, INLINE_CHARS, jsonLimit, previewOf } from '../format/bound.ts';
+import { spill } from '../store/spill.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import type { RpcMethod } from '../core/types.ts';
 import { call, listSessions, timedRun, type CallOptions } from '../daemon/client.ts';
-import { ensurePrivateDir, resolveFlowRef, sessionPaths } from '../core/paths.ts';
+import { CONFIG_FILE, ensurePrivateDir, removeSocket, resolveFlowRef, sessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
+import type { OpenDefaults } from '../core/config.ts';
 import type { EmitLang } from '../link/emit.ts';
 import { runExitCode } from '../routines/result.ts';
 import type { EngineChoice } from '../routines/dispatch.ts';
@@ -31,8 +35,7 @@ import {
 import type { Dispatch } from './args.ts';
 import { atMost, dispatchAct, dispatchDialog, dispatchDrag, dispatchFill, dispatchPress, dispatchScroll, dispatchSteps, dispatchTabs, dispatchWait, isRef, sub, str, bool, list } from './surface.ts';
 import { VERSION } from '../version.ts';
-
-const MAX_INLINE_BYTES = 4096;
+import { SETTING_FLAGS, settingParams } from './open-flags.ts';
 
 /** What only `flow` and `routine` commands need. They bring the YAML and
  * schema libraries, half of the start-up time of a plain `click`. */
@@ -57,9 +60,19 @@ const JSON_SCHEMA_VERSION = 1;
 
 /** Every `--json` answer is one line on stdout: `{schemaVersion, ok, data}`
  * on success, `{schemaVersion, ok: false, error}` on failure. A routine that
- * ran and failed is `ok: false` with its result in `data`. */
-function printJson(data: unknown, ok = true): void {
-  console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data }));
+ * ran and failed is `ok: false` with its result in `data`.
+ *
+ * Given a `spillTo`, an answer over the size limit has its long strings cut,
+ * or `data: null` when that is not enough, and `truncated: {file, chars}` with
+ * the whole of it. */
+function printJson(data: unknown, ok = true, spillTo?: { session: string; name: string }): void {
+  const bounded = spillTo === undefined ? { data } : boundJson(data, jsonLimit());
+  if (spillTo === undefined || bounded.chars === undefined) {
+    console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data }));
+    return;
+  }
+  const file = spill(spillTo.session, spillTo.name, JSON.stringify(data), 'json');
+  console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data: bounded.data, truncated: { file, chars: bounded.chars } }));
 }
 
 function requirePositional(positionals: string[], index: number, name: string, usage: string): string {
@@ -68,7 +81,27 @@ function requirePositional(positionals: string[], index: number, name: string, u
   return value;
 }
 
+/** One line and the likely command; the whole help is for whoever is lost. */
+function unknownCommand(command: string): UsageError {
+  const near = closest(command, [...new Set(Object.keys(USAGE).map((k) => k.split(' ')[0]!))]);
+  if (near === undefined) return new UsageError(`unknown command "${command}"\n\n${TOP_LEVEL_HELP}`);
+  return new UsageError(`unknown command "${command}", did you mean "${near}"?\nusage: ${USAGE[near] ?? 'rastro --help'}`);
+}
+
+function jsonObject(text: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Said below, the same as for a list or a number.
+  }
+  throw new UsageError(`expected a JSON object, got ${text.slice(0, 40)}\nusage: ${USAGE['page-tool'] ?? ''}`);
+}
+
 const isActKind = (kind: string): boolean => (ACT_KINDS as readonly string[]).includes(kind);
+
+/** What the project's rastro.config.yaml says, for `open`. */
+let openDefaults: OpenDefaults | undefined;
 
 /** Maps one CLI command + its remaining args to an RPC method and params. */
 function dispatch(command: string, argv: string[]): Dispatch {
@@ -83,15 +116,14 @@ function dispatch(command: string, argv: string[]): Dispatch {
         'approve-writes': { type: 'boolean' },
         dialogs: { type: 'string' },
         'pw-trace': { type: 'boolean' },
-        proxy: { type: 'string' },
         'quiet-ms': { type: 'string' },
         'max-window-ms': { type: 'string' },
         'timeout-ms': { type: 'string' },
         profile: { type: 'string' },
+        copy: { type: 'boolean' },
         viewport: { type: 'string' },
         mobile: { type: 'boolean' },
-        geolocation: { type: 'string' },
-        'http-auth': { type: 'string' },
+        ...SETTING_FLAGS,
       });
       atMost(positionals, 1, 'open', 'one address');
       return {
@@ -106,15 +138,14 @@ function dispatch(command: string, argv: string[]): Dispatch {
           approveWrites: bool(values['approve-writes']),
           dialogs: str(values.dialogs),
           pwTrace: bool(values['pw-trace']),
-          proxy: str(values.proxy),
           quietMs: toNumber(str(values['quiet-ms']), '--quiet-ms'),
           maxWindowMs: toNumber(str(values['max-window-ms']), '--max-window-ms'),
           timeoutMs: toNumber(str(values['timeout-ms']), '--timeout-ms'),
           profile: str(values.profile),
+          copy: bool(values.copy),
           viewport: str(values.viewport),
           mobile: bool(values.mobile),
-          geolocation: str(values.geolocation),
-          httpAuth: str(values['http-auth']),
+          ...settingParams(values, openDefaults),
         },
       };
     }
@@ -159,13 +190,16 @@ function dispatch(command: string, argv: string[]): Dispatch {
         ref: { type: 'string' },
         find: { type: 'string' },
         max: { type: 'string' },
+        markdown: { type: 'boolean' },
+        llms: { type: 'boolean' },
       });
+      if (bool(values.markdown) && bool(values.llms)) throw new UsageError(`one of --markdown and --llms\nusage: ${USAGE.read ?? ''}`);
       atMost(positionals, 1, 'read', 'one ref or region');
       const [what] = positionals;
       const ref = str(values.ref) ?? (what !== undefined && isRef(what) ? what : undefined);
       return {
         method: 'read',
-        params: { region: str(values.region) ?? (ref === undefined ? what : undefined), ref, find: str(values.find), max: toNumber(str(values.max), '--max') },
+        params: { region: str(values.region) ?? (ref === undefined ? what : undefined), ref, find: str(values.find), max: toNumber(str(values.max), '--max'), as: bool(values.markdown) ? 'markdown' : bool(values.llms) ? 'llms' : undefined },
       };
     }
     case 'act': {
@@ -307,6 +341,23 @@ function dispatch(command: string, argv: string[]): Dispatch {
       const id = requirePositional(positionals, 0, 'requestId', USAGE.replay ?? '');
       return { method: 'replay', params: { id, yes: bool(values.yes) } };
     }
+    case 'downloads':
+      sub(argv, {});
+      return { method: 'downloads', params: {} };
+    case 'report': {
+      const { positionals } = sub(argv, {});
+      return { method: 'report', params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]) } };
+    }
+    case 'page-tool': {
+      const { positionals } = sub(argv, {});
+      return { method: 'pageTool', params: { name: positionals[0], input: positionals[1] === undefined ? undefined : jsonObject(positionals[1]) } };
+    }
+    case 'session': {
+      const { positionals } = sub(argv, {});
+      const what = requirePositional(positionals, 0, 'export or import', USAGE.session ?? '');
+      if (what !== 'export' && what !== 'import') throw new UsageError(`unknown "session ${what}"\nusage: ${USAGE.session ?? ''}`);
+      return { method: what === 'export' ? 'stateExport' : 'stateImport', params: { path: resolvePath(requirePositional(positionals, 1, 'file', USAGE.session ?? '')) } };
+    }
     case 'allow': {
       const { values } = sub(argv, { write: { type: 'string' }, upload: { type: 'string' }, file: { type: 'string' }, host: { type: 'string' } });
       return {
@@ -342,7 +393,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
       };
     }
     default:
-      throw new UsageError(`unknown command "${command}"\n\n${TOP_LEVEL_HELP}`);
+      throw unknownCommand(command);
   }
 }
 
@@ -576,39 +627,34 @@ function emitFlow(args: string[], json: boolean): void {
 }
 
 function printError(err: unknown, json = false): number {
-  const usage = err instanceof UsageError;
+  const kind: ErrorKind = err instanceof UsageError ? 'usage' : errorKind(err);
   const message = err instanceof Error ? err.message : String(err);
   const hint = err instanceof RastroError ? err.hint : undefined;
   console.error(`error: ${message}`);
   if (hint) console.error(`hint: ${hint}`);
   if (json) {
-    const error: { kind: 'usage' | 'runtime'; message: string; hint?: string } = { kind: usage ? 'usage' : 'runtime', message };
+    const error: { kind: ErrorKind; message: string; hint?: string } = { kind, message };
     if (hint) error.hint = hint;
     console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok: false, error }));
   }
-  return usage ? 2 : 1;
+  return kind === 'usage' ? 2 : 1;
 }
 
-/** Applies the output contract: text vs --json, and the 4 KB spill-to-file rule. */
+/** Applies the output contract: text vs --json, and the spill-to-file rule. */
 function printResult(session: string, command: string, json: boolean, result: { text: string; data: unknown }): void {
   if (json) {
-    printJson(result.data, (result.data as { ok?: unknown } | null)?.ok !== false);
+    printJson(result.data, (result.data as { ok?: unknown } | null)?.ok !== false, { session, name: command });
     return;
   }
-  const bytes = Buffer.byteLength(result.text, 'utf8');
-  if (bytes <= MAX_INLINE_BYTES) {
+  if (result.text.length <= INLINE_CHARS) {
     console.log(result.text);
     return;
   }
-  const paths = sessionPaths(session);
-  ensurePrivateDir(paths.out);
-  const fileName = `${command}-${new Date().toISOString().replace(/:/g, '-')}.txt`;
-  const filePath = join(paths.out, fileName);
-  writeFileSync(filePath, result.text, { mode: 0o600 });
-  chmodSync(filePath, 0o600);
-  const lines = result.text.split('\n');
-  console.log(`output written to ${filePath} (${lines.length} lines)`);
-  console.log(lines.slice(0, 20).join('\n'));
+  const filePath = spill(session, command, result.text);
+  console.log(`output written to ${filePath} (${result.text.split('\n').length} lines); it starts:`);
+  const start = previewOf(result.text);
+  console.log(start);
+  console.log(`… ${result.text.length - start.length} more characters in the file`);
 }
 
 /**
@@ -620,7 +666,7 @@ function printResult(session: string, command: string, json: boolean, result: { 
 function killDaemon(session: string, force: boolean): string {
   const paths = sessionPaths(session);
   if (!existsSync(paths.pid)) {
-    rmSync(paths.socket, { force: true });
+    removeSocket(paths.socket);
     return `no daemon for ${session}`;
   }
   const pid = Number(readFileSync(paths.pid, 'utf8').trim());
@@ -631,7 +677,7 @@ function killDaemon(session: string, force: boolean): string {
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err;
     // The process is already gone; the files it should have removed are not.
-    rmSync(paths.socket, { force: true });
+    removeSocket(paths.socket);
     rmSync(paths.pid, { force: true });
     return `daemon ${String(pid)} was already gone; cleaned up ${session}`;
   }
@@ -661,7 +707,7 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
         profileName: p.profileName ?? null,
         userDataDir: p.userDataDir,
         installed: p.executable !== undefined,
-        lock: inspectLock(p.userDataDir),
+        lock: inspectLock(p.userDataDir, p.browser.confined?.by),
       }));
       printJson({ session, bound, profiles: rows });
     } else {
@@ -673,11 +719,11 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
     const bound = loadBinding(paths);
     if (json) printJson({ session, bound });
     else if (bound === null) console.log(`${session}: Rastro's own profile`);
-    else console.log(`${session}: ${describeBinding(bound)} (${bound.userDataDir}) · ${describeAllowWrite(bound.allowWrite)} by default`);
+    else console.log(`${session}: ${bound.copy ? 'a copy of ' : ''}${describeBinding(bound)} (${bound.userDataDir}) · ${describeAllowWrite(bound.allowWrite)} by default`);
     return;
   }
   if (action === 'use') {
-    const { values, positionals } = sub(refParts, { 'allow-write': { type: 'string' } });
+    const { values, positionals } = sub(refParts, { 'allow-write': { type: 'string' }, copy: { type: 'boolean' } });
     const ref = positionals.join(' ').trim();
     if (ref === '') throw new UsageError(`missing profile\nusage: ${USAGE.profile}`);
     const allowWrite = splitList(str(values['allow-write']));
@@ -689,7 +735,8 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
     if (resolved === null && allowWrite !== undefined) {
       throw new UsageError(`--allow-write is saved with a borrowed profile; for Rastro's own profile pass it to open\nusage: ${USAGE.profile}`);
     }
-    const binding = resolved === null ? null : { ...resolved, ...(allowWrite !== undefined ? { allowWrite } : {}) };
+    if (resolved === null && values.copy) throw new UsageError(`--copy is for another browser's profile\nusage: ${USAGE.profile}`);
+    const binding = resolved === null ? null : { ...resolved, ...(allowWrite !== undefined ? { allowWrite } : {}), ...(values.copy ? { copy: true } : {}) };
     ensurePrivateDir(paths.root);
     saveBinding(paths, binding);
     if (json) {
@@ -700,10 +747,14 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
       console.log(`${session}: back on Rastro's own profile`);
       return;
     }
-    const lock = inspectLock(binding.userDataDir);
+    if (binding.copy) {
+      console.log(`${session}: a copy of ${describeBinding(binding)}, made at each open and deleted at close · ${describeAllowWrite(binding.allowWrite)} by default`);
+      return;
+    }
+    const lock = inspectLock(binding.userDataDir, binding.confined);
     const note =
       lock.state === 'held' && !lock.byRastro
-        ? `\n${binding.label} is open right now (pid ${String(lock.pid)}): close it completely before rastro open`
+        ? `\n${binding.label} is open right now (pid ${String(lock.pid)}): close it completely before rastro open, or use --copy`
         : '';
     console.log(
       `${session}: ${describeBinding(binding)} · ${describeAllowWrite(binding.allowWrite)} by default — ${binding.label} must be closed while this session runs${note}`,
@@ -775,7 +826,7 @@ function family(command: string): string | undefined {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const { session, json, help, version, rest } = parseGlobalFlags(argv);
+  const { session, named, json, help, version, rest } = parseGlobalFlags(argv);
 
   if (version) {
     if (json) printJson({ version: VERSION });
@@ -808,6 +859,19 @@ async function main(): Promise<void> {
       const message = killDaemon(session, args.includes('--force'));
       if (json) printJson({ session, message });
       else console.log(message);
+    } catch (err) {
+      process.exitCode = printError(err, json);
+    }
+    return;
+  }
+
+  if (command === 'doctor') {
+    try {
+      const { doctorPassed, formatDoctor, runDoctor } = await import('./doctor.ts');
+      const checks = await runDoctor(session);
+      if (json) printJson(checks, doctorPassed(checks));
+      else console.log(formatDoctor(checks));
+      if (!doctorPassed(checks)) process.exitCode = 1;
     } catch (err) {
       process.exitCode = printError(err, json);
     }
@@ -895,6 +959,16 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'open') {
+    try {
+      // Loaded only when there is one: it brings the YAML library.
+      if (existsSync(CONFIG_FILE)) openDefaults = (await import('../core/config.ts')).loadOpenDefaults(process.cwd());
+    } catch (err) {
+      process.exitCode = printError(err, json);
+      return;
+    }
+  }
+
   if (command === 'flow' || command === 'routine') routines = await loadRoutineModules();
 
   if (command === 'flow' && args[0] === 'emit') {
@@ -964,7 +1038,7 @@ async function main(): Promise<void> {
       return;
     }
     try {
-      type McpOpts = { limits: McpLimits; routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
+      type McpOpts = { session?: string; limits: McpLimits; routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
       // Not a literal specifier: avoids a compile-time dependency on a module
       // owned by src/engine's parallel build (src/mcp/server.ts). The extension
       // has to track this file's own: `.ts` unbuilt, `.js` once shipped.
@@ -973,7 +1047,7 @@ async function main(): Promise<void> {
       const mod = (await import(specifier)) as {
         runMcpServer: (opts: McpOpts) => Promise<void>;
       };
-      const opts: McpOpts = { limits };
+      const opts: McpOpts = named ? { session, limits } : { limits };
       if (routines !== undefined) opts.routines = routines as 'tools' | 'catalog' | 'off';
       if (routinesOnly) opts.routinesOnly = true;
       if (http) opts.http = http;

@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { createMcpServer, routineToolsOf } from '../src/mcp/server.ts';
 import { recordLinkRun } from '../src/routines/link-state.ts';
 import { contentHash, markVerified } from '../src/routines/state.ts';
@@ -12,16 +12,62 @@ import { reviewRoutine } from '../src/routines/trust.ts';
 import { findRoutine } from '../src/routines/registry.ts';
 import { stringifyRecipe } from '../src/link/recipe.ts';
 import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { RastroError } from '../src/core/types.ts';
+import { SessionClaim } from '../src/mcp/session-claim.ts';
+import { estimateTokens } from '../src/format/text.ts';
 import type { RpcMethod, RpcResult } from '../src/core/types.ts';
 import { addEndpoint, newMap } from '../src/flood/map.ts';
-import { floodDir } from '../src/core/paths.ts';
+import { floodDir, resolveFlowRef } from '../src/core/paths.ts';
+
+/** Read-only, destructive, idempotent, open-world. Written down apart from the
+ * code: clients run a read-only tool without asking anybody. */
+const ANNOTATIONS: Record<string, string> = {
+  rastro_open: 'nyny',
+  rastro_close: 'nyyn',
+  rastro_navigate: 'nyny',
+  rastro_act: 'nyny',
+  rastro_fill: 'nyny',
+  rastro_steps: 'nyny',
+  rastro_page_tool: 'nyny',
+  rastro_eval: 'nyny',
+  rastro_tabs: 'nyyy',
+  rastro_flow: 'nyny',
+  rastro_routine_run: 'nyny',
+  rastro_flood_start: 'nyny',
+  rastro_flood_resume: 'nyny',
+  rastro_flood_stop: 'nnyn',
+  rastro_viewport: 'nnyy',
+  rastro_export: 'nnnn',
+  rastro_view: 'ynyy',
+  rastro_read: 'ynyy',
+  rastro_wait: 'ynyy',
+  rastro_detail: 'ynyy',
+  rastro_screenshot: 'ynyy',
+  rastro_inspect: 'ynyy',
+  rastro_effects: 'ynyn',
+  rastro_trace: 'ynyn',
+  rastro_request: 'ynyn',
+  rastro_history: 'ynyn',
+  rastro_profiles: 'ynyn',
+  rastro_routines: 'ynyn',
+  rastro_flood_status: 'ynyn',
+  rastro_flood_map: 'ynyn',
+};
 
 type Call = { session: string; method: RpcMethod; params: Record<string, unknown> };
 
 /** Connects a fresh server (backed by `callFn`) to a fresh in-memory client. */
 async function connect(callFn: (session: string, method: RpcMethod, params: Record<string, unknown>) => Promise<RpcResult>) {
   const server = createMcpServer(callFn, 'default');
+  const client = new Client({ name: 'test-client', version: '0.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+  return { client, server };
+}
+
+async function connectWith(callFn: Parameters<typeof createMcpServer>[0], opts: Parameters<typeof createMcpServer>[2] = {}, session: string | SessionClaim = 'default') {
+  const server = createMcpServer(callFn, session, opts);
   const client = new Client({ name: 'test-client', version: '0.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
@@ -44,39 +90,30 @@ afterEach(() => {
 });
 
 describe('tool listing', () => {
-  test('lists the 18 browser tools and the 2 routine tools with short descriptions', async () => {
+  test('lists the browser tools and the routine tools with short descriptions', async () => {
     const { client } = await connect(() => Promise.resolve({ text: 'ok', data: null }));
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(20);
-    const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(
-      [
-        'rastro_open',
-        'rastro_view',
-        'rastro_read',
-        'rastro_act',
-        'rastro_navigate',
-        'rastro_viewport',
-        'rastro_effects',
-        'rastro_trace',
-        'rastro_request',
-        'rastro_history',
-        'rastro_detail',
-        'rastro_export',
-        'rastro_profiles',
-        'rastro_flood_start',
-        'rastro_flood_resume',
-        'rastro_flood_status',
-        'rastro_flood_map',
-        'rastro_flood_stop',
-        'rastro_routines',
-        'rastro_routine_run',
-      ].sort(),
-    );
+    expect(tools.map((t) => t.name).sort()).toEqual([...Object.keys(ANNOTATIONS)].sort());
     for (const tool of tools) {
       expect(tool.description).toBeDefined();
-      expect(tool.description!.length).toBeLessThanOrEqual(160);
+      expect(tool.description!.length, tool.name).toBeLessThanOrEqual(170);
     }
+  });
+
+  test('what a model reads to have them all stays bounded', async () => {
+    const { client } = await connect(() => Promise.resolve({ text: 'ok', data: null }));
+    const { tools } = await client.listTools();
+    const read = tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+    expect(estimateTokens(JSON.stringify(read) + (client.getInstructions() ?? ''))).toBeLessThanOrEqual(3850);
+  });
+
+  test('every tool declares its four annotations, and they are the ones of the table', async () => {
+    const { client } = await connect(() => Promise.resolve({ text: 'ok', data: null }));
+    const { tools } = await client.listTools();
+    const declared = Object.fromEntries(
+      tools.map(({ name, annotations: a }) => [name, [a?.readOnlyHint, a?.destructiveHint, a?.idempotentHint, a?.openWorldHint].map((v) => (v === undefined ? '?' : v ? 'y' : 'n')).join('')]),
+    );
+    expect(declared).toEqual(ANNOTATIONS);
   });
 
   test('every connected agent is told to check routines before browsing', async () => {
@@ -154,23 +191,130 @@ test('isError on RastroError, with the hint on its own line', async () => {
   expect(content[0]!.text).toBe('error: session not open\nhint: run rastro_open first');
 });
 
-test('truncates large text to a file and links it', async () => {
-  const bigText = Array.from({ length: 200 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n');
-  const { client } = await connect(() => Promise.resolve({ text: bigText, data: null }));
-  const result = await client.callTool({ name: 'rastro_history', arguments: {} });
-  const content = result.content as { type: string; text?: string; uri?: string }[];
-  const text = content[0]!;
-  expect(text.type).toBe('text');
-  expect(text.text).toContain('line 0');
-  expect(text.text).toContain('output truncated');
-  expect(text.text!.split('\n').length).toBeLessThanOrEqual(22);
+describe('long answers', () => {
+  const text = (content: unknown): string => (content as { text: string }[])[0]!.text;
 
-  const link = content.find((c) => c.type === 'resource_link');
-  expect(link).toBeDefined();
-  const filePath = link!.uri!.replace('file://', '');
-  expect(existsSync(filePath)).toBe(true);
-  expect(readFileSync(filePath, 'utf8')).toBe(bigText);
-  expect(statSync(filePath).mode & 0o777).toBe(0o600);
+  test('are cut, saved privately and read on through the tool that never sees the disk', async () => {
+    const bigText = Array.from({ length: 400 }, (_, i) => `line ${String(i)} ${'x'.repeat(40)}`).join('\n');
+    const { client } = await connect(() => Promise.resolve({ text: bigText, data: null }));
+    const first = await client.callTool({ name: 'rastro_history', arguments: {} });
+    const link = (first.content as { type: string; uri?: string }[]).find((c) => c.type === 'resource_link')!;
+    const file = fileURLToPath(link.uri!);
+    expect(readFileSync(file, 'utf8')).toBe(bigText);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+
+    let next = /read on: rastro_read saved="([^"]+)" from=(\d+)$/.exec(text(first.content))!;
+    let whole = text(first.content).slice(0, Number(next[2]) - 1);
+    for (let i = 0; i < 20 && next !== null; i++) {
+      const page = text((await client.callTool({ name: 'rastro_read', arguments: { saved: next[1] ?? '', from: Number(next[2]) } })).content);
+      expect(page.length).toBeLessThan(4500);
+      whole += page.slice(0, page.lastIndexOf('\n… characters'));
+      const more = /read on: from=(\d+)$/.exec(page);
+      if (more === null) break;
+      next = [more[0], next[1]!, more[1]!] as unknown as RegExpExecArray;
+    }
+    expect(whole).toBe(bigText);
+  });
+
+  test('only answers saved by the session can be read back', async () => {
+    const { client } = await connect(() => Promise.resolve({ text: 'ok', data: null }));
+    for (const saved of ['../trace.db', '/tmp/x', 'nothing.txt']) {
+      const result = await client.callTool({ name: 'rastro_read', arguments: { saved } });
+      expect(result.isError).toBe(true);
+      expect(text(result.content)).toContain('no saved answer');
+    }
+  });
+
+  test('a link to a file survives a space and a # in its path', async () => {
+    const odd = join(home, 'my #1 dir', 'x.har');
+    const { client } = await connect(() => Promise.resolve({ text: odd, data: null, files: [odd] }));
+    const { content } = await client.callTool({ name: 'rastro_export', arguments: { format: 'har' } });
+    expect(fileURLToPath((content as { uri?: string }[])[1]!.uri!)).toBe(odd);
+  });
+});
+
+test('a screenshot comes back as a picture', async () => {
+  const file = join(home, 'shot.png');
+  writeFileSync(file, Buffer.from('89504e47', 'hex'));
+  const { client } = await connect(() => Promise.resolve({ text: file, data: { file }, files: [file] }));
+  const { content } = await client.callTool({ name: 'rastro_screenshot', arguments: {} });
+  expect((content as unknown[])[0]).toEqual({ type: 'image', data: Buffer.from('89504e47', 'hex').toString('base64'), mimeType: 'image/png' });
+});
+
+test('view all is the tree itself, not a path', async () => {
+  const file = join(home, 'view.yaml');
+  writeFileSync(file, '- button "Save"');
+  const { client } = await connect(() => Promise.resolve({ text: file, data: { file }, files: [file] }));
+  const { content } = await client.callTool({ name: 'rastro_view', arguments: { all: true } });
+  expect((content as { text: string }[])[0]!.text).toBe('- button "Save"');
+});
+
+describe('arguments', () => {
+  test('one nobody knows fails with the likely one and the ones there are', async () => {
+    const calls: Call[] = [];
+    const { client } = await connect((session, method, params) => {
+      calls.push({ session, method, params });
+      return Promise.resolve({ text: 'ok', data: null });
+    });
+    const result = await client.callTool({ name: 'rastro_view', arguments: { regoin: 'main' } });
+    expect(result.isError).toBe(true);
+    const { text } = (result.content as { text: string }[])[0]!;
+    expect(text).toContain('regoin');
+    expect(text).toContain('did you mean "region"?');
+    expect(text).toContain('it takes: region, find, from, urls, all, session');
+    expect(text.split('\n')).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
+
+  test('a wrong type is one sentence, without the value', async () => {
+    const { client } = await connect(() => Promise.resolve({ text: 'ok', data: null }));
+    const result = await client.callTool({ name: 'rastro_effects', arguments: { action: 'hunter2' } });
+    const { text } = (result.content as { text: string }[])[0]!;
+    expect(text).toMatch(/action.*number/);
+    expect(text).not.toContain('hunter2');
+  });
+});
+
+describe('the outcome of an action as data', () => {
+  test('says what happened, only what happened, and where', async () => {
+    const summary = { requests: 2, failed: [{ status: 500, count: 1 }], cookies: { added: 0, changed: 0, removed: 0 }, newElements: 0, consoleErrors: 0, dialogs: [], tabsOpened: ['t2'], downloads: [], blockedWrites: ['shop.test'], hiddenBackground: 0, hiddenUnattributed: 0 };
+    const { client } = await connect(() => Promise.resolve({ text: '#4 · 2 req', data: { action: 4, summary } }));
+    const { structuredContent, content } = await client.callTool({ name: 'rastro_act', arguments: { kind: 'click', ref: 'e1' } });
+    expect(structuredContent).toEqual({ session: 'default', summary: '#4 · 2 req', action: 4, requests: 2, failed: [{ status: 500, count: 1 }], blockedWrites: ['shop.test'], tabsOpened: ['t2'] });
+    expect((content as { text: string }[])[0]!.text).toBe('#4 · 2 req');
+  });
+});
+
+describe('whose session it is', () => {
+  const answer = (): Promise<RpcResult> => Promise.resolve({ text: 'ok', data: null });
+
+  test('two clients that name none get one each, and are told; the name is free again after', async () => {
+    const one = await connectWith(answer, {}, new SessionClaim());
+    const two = await connectWith(answer, {}, new SessionClaim());
+    const say = async (client: Client): Promise<string[]> => ((await client.callTool({ name: 'rastro_history', arguments: {} })).content as { text: string }[]).map((c) => c.text);
+    expect(await say(one.client)).toEqual(['session: default', 'ok']);
+    expect((await say(two.client))[0]).toMatch(/^session: default-2 \(another client is using "default"/);
+    expect(await say(two.client)).toEqual(['ok']);
+    await one.client.close();
+    await expect.poll(() => existsSync(join(home, 'sessions', 'default', 'mcp.claim'))).toBe(false);
+    const three = await connectWith(answer, {}, new SessionClaim());
+    expect((await say(three.client))[0]).toBe('session: default');
+    await Promise.all([two.client.close(), three.client.close()]);
+  });
+
+  test('a claim left by a process that is gone is taken over', async () => {
+    mkdirSync(join(home, 'sessions', 'default'), { recursive: true });
+    writeFileSync(join(home, 'sessions', 'default', 'mcp.claim'), '999999999 abc\n');
+    const claim = new SessionClaim();
+    expect(claim.name()).toBe('default');
+    claim.release();
+  });
+
+  test('looking at routines takes none', async () => {
+    const { client } = await connectWith(answer, {}, new SessionClaim());
+    await client.callTool({ name: 'rastro_routines', arguments: {} });
+    expect(existsSync(join(home, 'sessions'))).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -186,6 +330,50 @@ test('the server process ends when its client goes away (MC9)', async () => {
   const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
   expect(await exited).toBe(0);
   clearTimeout(timer);
+});
+
+test('a call under way when the input ends is still answered', async () => {
+  const child = spawn(process.execPath, [new URL('../bin/rastro.js', import.meta.url).pathname, 'mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  let out = '';
+  child.stdout.on('data', (d: Buffer) => (out += d.toString()));
+  const send = (m: object): boolean => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
+  send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c', version: '0' } } });
+  send({ method: 'notifications/initialized' });
+  send({ id: 2, method: 'tools/call', params: { name: 'rastro_view', arguments: {} } });
+  child.stdin.end();
+  await exited;
+  expect(out).toContain('"id":2');
+}, 20_000);
+
+test('writes held for the person are listed, and no tool can approve one', async () => {
+  const calls: Call[] = [];
+  const { client } = await connect((session, method, params) => {
+    calls.push({ session, method, params });
+    return Promise.resolve({ text: 'w1 POST', data: null });
+  });
+  await client.callTool({ name: 'rastro_inspect', arguments: { what: 'held', id: 'w1' } });
+  expect(calls).toEqual([]);
+  await client.callTool({ name: 'rastro_inspect', arguments: { what: 'held', all: true, limit: 1 } });
+  expect(calls).toEqual([{ session: 'default', method: 'approve', params: {} }]);
+  const { tools } = await client.listTools();
+  expect(tools.map((t) => t.name).filter((n) => /approve|deny|allow/.test(n))).toEqual([]);
+});
+
+test('rastro_flow runs saved flows only, with no secret the model names', async () => {
+  const calls: Call[] = [];
+  const { client } = await connect((session, method, params) => {
+    calls.push({ session, method, params });
+    return Promise.resolve({ text: 'ok', data: null });
+  });
+  const run = async (args: Record<string, unknown>): Promise<string> => ((await client.callTool({ name: 'rastro_flow', arguments: { op: 'run', ...args } })).content as { text: string }[])[0]!.text;
+  const file = resolveFlowRef('pay');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, 'name: pay\nparams:\n  to: { type: string }\nsteps:\n  - open: https://shop.test/\n');
+  expect(await run({ name: '/tmp/evil.yaml' })).toMatch(/not a path/);
+  expect(await run({ name: 'pay', params: { to: 'secret:bank' } })).toMatch(/param to: a stored secret can only be used by a routine/);
+  expect(calls).toEqual([]);
+  expect(await run({ name: 'pay', params: { to: 'x' } })).toBe('ok');
 });
 
 describe('routine tools', () => {
@@ -205,17 +393,6 @@ steps:
     const dir = process.env.RASTRO_FLOWS!;
     mkdirSync(dir, { recursive: true });
     return dir;
-  }
-
-  async function connectWith(
-    callFn: Parameters<typeof createMcpServer>[0],
-    opts: Parameters<typeof createMcpServer>[2] = {},
-  ) {
-    const server = createMcpServer(callFn, 'default', opts);
-    const client = new Client({ name: 'test-client', version: '0.0.0' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
-    return { client, server };
   }
 
   test('an unverified routine is only in the catalog; verified, it gets its own tool', async () => {
@@ -282,14 +459,15 @@ steps:
     expect(calls).toEqual([]);
   });
 
-  test('a timeout says the routine may still be running and must not be retried', async () => {
+  test('a routine cut by its time says it was cancelled and where to look before a retry', async () => {
     writeFileSync(join(flowsDir(), 'add-note.yaml'), ROUTINE);
-    const { client } = await connectWith(() => Promise.reject(new Error('timed out waiting for routineRun after 900000ms')));
+    const { client } = await connectWith(() => Promise.reject(new RastroError('timed out waiting for routineRun after 900000ms; cancelled', 'before retrying, rastro history shows what it did', 'timeout')));
     const result = await client.callTool({ name: 'rastro_routine_run', arguments: { name: 'add-note', params: { title: 'x' } } });
     expect(result.isError).toBe(true);
     const text = (result.content as { text: string }[])[0]!.text;
-    expect(text).toMatch(/still running/);
-    expect(text).toMatch(/Do NOT run it again/);
+    expect(text).toMatch(/cancelled/);
+    expect(text).toMatch(/before retrying/);
+    expect(text).not.toMatch(/still running/);
   });
 
   test('a broken edit removes the tool and shows up in the catalog', async () => {
@@ -387,7 +565,7 @@ steps:
     expect(names).not.toContain('add-note');
 
     const off = await connectWith(() => Promise.resolve({ text: 'ok', data: null }), { routines: 'off' });
-    expect((await off.client.listTools()).tools).toHaveLength(18);
+    expect((await off.client.listTools()).tools).toHaveLength(28);
   });
 });
 

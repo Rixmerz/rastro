@@ -172,6 +172,10 @@ const ELSEWHERE: Record<string, string> = {
   routineRun: 'read-engine.test.ts',
   flowLink: 'read-engine.test.ts',
   close: 'surface-behaviour.test.ts',
+  report: 'page-tools.test.ts',
+  pageTool: 'page-tools.test.ts',
+  stateExport: 'settings.test.ts',
+  stateImport: 'settings.test.ts',
   allow: 'guard.test.ts',
   approve: 'guard.test.ts',
 };
@@ -338,6 +342,9 @@ const METHODS: Record<string, () => Promise<void>> = {
     await e.flowImport({ file, out });
     expect(readFileSync(out, 'utf8')).toContain('/form');
   },
+  downloads: async () => {
+    expect((await e.downloads()).text).toMatch(/^no downloads$|bytes/);
+  },
   status: async () => {
     expect((await e.status()).text).toContain('session open');
   },
@@ -379,10 +386,6 @@ const COMMANDS: Record<string, string> = {
   kill: 'daemon.test.ts',
   secret: 'vault.test.ts',
   routine: 'routines.test.ts',
-  allow: 'allow',
-  approve: 'approve',
-  deny: 'approve',
-  'routine trust': 'trust.test.ts',
   'routine list': 'surface-cli.test.ts',
   'routine show': 'surface-cli.test.ts',
   'routine run': 'routineRun',
@@ -393,6 +396,11 @@ const COMMANDS: Record<string, string> = {
   'flood stop': 'surface-cli.test.ts',
   'flood rm': 'flood-life.test.ts',
   'flood list': 'surface-cli.test.ts',
+  'page-tool': 'page-tools.test.ts',
+  downloads: 'downloads',
+  report: 'page-tools.test.ts',
+  doctor: 'platform.test.ts',
+  session: 'settings.test.ts',
   profiles: 'profile-cli.test.ts',
   profile: 'profile-cli.test.ts',
   mcp: 'mcp.test.ts',

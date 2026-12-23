@@ -11,7 +11,7 @@ import { assertOpenAllowed } from '../src/mcp/limits.ts';
 import { dispatchRoutine } from '../src/routines/dispatch.ts';
 import { findRoutine, loadRoutines } from '../src/routines/registry.ts';
 import { reviewRoutine, revokeTrust } from '../src/routines/trust.ts';
-import { parsePolicy } from '../src/security/policy.ts';
+import { assertMethodAllowed, parsePolicy } from '../src/security/policy.ts';
 import type { RoutineResult } from '../src/routines/result.ts';
 import { html, startSite, type Site } from './fixtures/sites.ts';
 
@@ -191,6 +191,28 @@ describe('limits of an MCP client', () => {
     expect(() => assertOpenAllowed({ allowUpload: [own] }, 's', { allowUpload: [repo] })).toThrow(/uploading from/);
     expect(() => assertOpenAllowed({}, 's', { profile: 'rastro' })).not.toThrow();
   });
+
+  test('a proxy counts as a host, and a stored login needs a person', () => {
+    expect(() => assertOpenAllowed({}, 's', { settings: { proxy: 'http://10.0.0.1:3128' } })).not.toThrow();
+    expect(() => assertOpenAllowed({ allowHosts: ['shop.test'] }, 's', { settings: { proxy: 'http://evil.test:3128' } })).toThrow(/evil.test/);
+    expect(() => assertOpenAllowed({ allowHosts: ['shop.test'] }, 's', { settings: { proxy: 'none' } })).not.toThrow();
+    expect(() => assertOpenAllowed({}, 's', { settings: { httpAuth: 'ana:typed' } })).not.toThrow();
+    expect(() => assertOpenAllowed({}, 's', { settings: { httpAuth: 'ana:secret:bank' } })).toThrow(/needs a person/);
+  });
+
+  test('neither a saved session nor its export gets round the limits', async () => {
+    const file = join(home, 'state.json');
+    writeFileSync(file, '{"cookies":[],"origins":[]}');
+    await withEngine(async (engine) => {
+      await engine.open({});
+      await expect(engine.stateImport({ path: file })).rejects.toThrow(/a saved session/);
+    }, 'profiles: [brave]');
+    await withEngine(async (engine) => {
+      await engine.open({});
+      expect((await engine.stateImport({ path: file })).text).toContain('imported');
+    });
+    expect(() => assertMethodAllowed(parsePolicy('reveal: false', 'p'), 'stateExport', { path: file })).toThrow(/session export/);
+  }, 60_000);
 
   test("the person's own policy file still counts next to the flags", () => {
     mkdirSync(join(home, 'config', 'rastro'), { recursive: true });

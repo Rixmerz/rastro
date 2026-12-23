@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, 
 import { homedir, hostname } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import type { SessionPaths } from './paths.ts';
+import { commandLineOf, pidAlive } from './process.ts';
 import { RastroError } from './types.ts';
 
 /** A Chromium-family browser whose profiles Rastro knows how to find. */
@@ -17,7 +18,35 @@ export interface KnownBrowser {
   linuxDir: string;
   /** User-data dir relative to `~/Library/Application Support` (macOS). */
   macDir?: string;
+  /** Instead of both, for a browser that only sees its own part of the home
+   * directory (Linux). */
+  confined?: { by: 'snap' | 'flatpak'; dir: string };
   executables: string[];
+}
+
+/** The same browsers as Snap and Flatpak install them: elsewhere, and started
+ * by a launcher of their own. Taken from how both lay out their files. */
+const CONFINED: { of: string; snap?: { app: string; dir: string }; flatpak?: string }[] = [
+  { of: 'chromium', snap: { app: 'chromium', dir: 'common/chromium' }, flatpak: 'org.chromium.Chromium' },
+  { of: 'chrome', flatpak: 'com.google.Chrome' },
+  { of: 'brave', snap: { app: 'brave', dir: 'current/.config/BraveSoftware/Brave-Browser' }, flatpak: 'com.brave.Browser' },
+  { of: 'edge', flatpak: 'com.microsoft.Edge' },
+  { of: 'vivaldi', snap: { app: 'vivaldi', dir: 'current/.config/vivaldi' }, flatpak: 'com.vivaldi.Vivaldi' },
+];
+
+function confinedBrowsers(natives: KnownBrowser[]): KnownBrowser[] {
+  return CONFINED.flatMap(({ of, snap, flatpak }) => {
+    const { id, label, linuxDir } = natives.find((b) => b.id === of)!;
+    const out: KnownBrowser[] = [];
+    if (snap) {
+      out.push({ id: `${id}-snap`, label: `${label} (Snap)`, linuxDir, confined: { by: 'snap', dir: `snap/${snap.app}/${snap.dir}` }, executables: [`/snap/bin/${snap.app}`, `/var/lib/snapd/snap/bin/${snap.app}`] });
+    }
+    if (flatpak !== undefined) {
+      const bin = `flatpak/exports/bin/${flatpak}`;
+      out.push({ id: `${id}-flatpak`, label: `${label} (Flatpak)`, linuxDir, confined: { by: 'flatpak', dir: `.var/app/${flatpak}/config/${linuxDir}` }, executables: [`/var/lib/${bin}`, join(homedir(), '.local/share', bin)] });
+    }
+    return out;
+  });
 }
 
 /**
@@ -27,7 +56,7 @@ export interface KnownBrowser {
  * travel together here, and `RASTRO_CHROMIUM` never applies to a borrowed
  * profile.
  */
-export const KNOWN_BROWSERS: KnownBrowser[] = [
+const NATIVE_BROWSERS: KnownBrowser[] = [
   {
     id: 'chromium',
     label: 'Chromium',
@@ -70,6 +99,8 @@ export const KNOWN_BROWSERS: KnownBrowser[] = [
   },
 ];
 
+export const KNOWN_BROWSERS: KnownBrowser[] = [...NATIVE_BROWSERS, ...confinedBrowsers(NATIVE_BROWSERS)];
+
 /** The name that means "Rastro's own profile for this session". */
 export const OWN_PROFILE = 'rastro';
 
@@ -89,6 +120,9 @@ export interface ProfileBinding {
    * are part of the binding rather than something to repeat on every open.
    */
   allowWrite?: string[];
+  /** Work on a private copy, made at every open (core/profile-copy.ts). */
+  copy?: boolean;
+  confined?: 'snap' | 'flatpak';
 }
 
 export interface BrowserProfile {
@@ -102,6 +136,7 @@ export interface BrowserProfile {
 }
 
 export function userDataDirOf(browser: KnownBrowser, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (browser.confined !== undefined) return process.platform === 'linux' ? join(env.HOME ?? homedir(), browser.confined.dir) : undefined;
   if (process.platform === 'darwin') {
     return browser.macDir === undefined ? undefined : join(homedir(), 'Library', 'Application Support', browser.macDir);
   }
@@ -171,7 +206,9 @@ export function resolveProfileRef(ref: string, env: NodeJS.ProcessEnv = process.
   }
   const userDataDir = userDataDirOf(browser, env);
   if (userDataDir === undefined || !existsSync(userDataDir)) {
-    throw new RastroError(`${browser.label} has no profile on this machine`, `looked in ${userDataDir ?? `(no known location for ${browser.label} on this platform)`}`);
+    const other = KNOWN_BROWSERS.find((b) => b.confined !== undefined && b.id.startsWith(`${browser.id}-`) && existsSync(userDataDirOf(b, env) ?? ''));
+    const looked = `looked in ${userDataDir ?? `(no known location for ${browser.label} on this platform)`}`;
+    throw new RastroError(`${browser.label} has no profile on this machine`, other === undefined ? looked : `${looked}; there is one of ${other.id}`);
   }
   const profiles = readProfiles(userDataDir);
   let match: { directory: string; name?: string } | undefined;
@@ -196,6 +233,7 @@ export function resolveProfileRef(ref: string, env: NodeJS.ProcessEnv = process.
     profileDirectory: match.directory,
     ...(match.name !== undefined ? { profileName: match.name } : {}),
     executable,
+    ...(browser.confined !== undefined ? { confined: browser.confined.by } : {}),
   };
 }
 
@@ -234,25 +272,14 @@ export function sameProfile(a: ProfileBinding | null, b: ProfileBinding | null):
 export type LockState =
   | { state: 'free' }
   | { state: 'held'; pid: number; byRastro: boolean }
-  | { state: 'other-host'; host: string };
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+  | { state: 'other-host'; host: string }
+  /** There is a lock and no way to tell whether its owner is alive. */
+  | { state: 'unknown' };
 
 /** Rastro (through Playwright) always talks to its browser over a pipe; a
- * browser the user opened by hand never has that switch. Linux only. */
+ * browser the user opened by hand never has that switch. */
 function launchedByRastro(pid: number): boolean {
-  try {
-    return readFileSync(`/proc/${String(pid)}/cmdline`, 'utf8').includes('--remote-debugging-pipe');
-  } catch {
-    return false;
-  }
+  return commandLineOf(pid)?.includes('--remote-debugging-pipe') ?? false;
 }
 
 /**
@@ -261,19 +288,21 @@ function launchedByRastro(pid: number): boolean {
  * stale lock (dead pid) is Chromium's to clear on its next start, so it counts
  * as free.
  */
-export function inspectLock(userDataDir: string, host: string = hostname()): LockState {
+export function inspectLock(userDataDir: string, confined?: 'snap' | 'flatpak', host: string = hostname()): LockState {
   let target: string;
   try {
     target = readlinkSync(join(userDataDir, 'SingletonLock'));
   } catch {
     return { state: 'free' };
   }
+  // Flatpak gives a browser its own process numbers: that pid is not one here.
+  if (confined === 'flatpak') return { state: 'unknown' };
   const dash = target.lastIndexOf('-');
   const lockHost = dash === -1 ? '' : target.slice(0, dash);
   const pid = Number(target.slice(dash + 1));
   if (!Number.isInteger(pid) || pid <= 0) return { state: 'free' };
   if (lockHost !== host) return { state: 'other-host', host: lockHost };
-  if (!processAlive(pid)) return { state: 'free' };
+  if (!pidAlive(pid)) return { state: 'free' };
   return { state: 'held', pid, byRastro: launchedByRastro(pid) };
 }
 
@@ -284,9 +313,12 @@ export function inspectLock(userDataDir: string, host: string = hostname()): Loc
  * tab, and Playwright waits out its whole timeout for a browser that left.
  */
 export function assertProfileFree(binding: ProfileBinding): void {
-  const lock = inspectLock(binding.userDataDir);
+  const lock = inspectLock(binding.userDataDir, binding.confined);
   if (lock.state === 'free') return;
   const what = describeBinding(binding);
+  if (lock.state === 'unknown') {
+    throw new RastroError(`${what} is marked as in use, and from outside Flatpak there is no telling whether it still is`, `use a copy (--copy); or, once the user has closed ${binding.label}, delete ${join(binding.userDataDir, 'SingletonLock')} if it is still there`);
+  }
   if (lock.state === 'other-host') {
     throw new RastroError(
       `${what} is locked by another computer (${lock.host})`,
@@ -301,7 +333,7 @@ export function assertProfileFree(binding: ProfileBinding): void {
   }
   throw new RastroError(
     `${binding.label} is open (pid ${String(lock.pid)}) and holds this profile: ${what}`,
-    `the user has to close ${binding.label} completely first — every window, plus any process left running in the background — and then retry. Rastro never closes the user's browser for them`,
+    `the user has to close ${binding.label} completely first — every window, plus any process left running in the background — and then retry. Rastro never closes the user's browser for them. To leave it open, work on a copy of the profile: --copy`,
   );
 }
 
@@ -327,7 +359,7 @@ export function restoreSavedSession(binding: ProfileBinding, backupDir: string):
   // The user's browser may be running on the profile again by now (they
   // closed everything, which also killed Rastro's instance, then reopened
   // theirs). Its live Sessions/ is theirs: set the backup aside instead.
-  if (inspectLock(binding.userDataDir).state !== 'free') {
+  if (inspectLock(binding.userDataDir, binding.confined).state !== 'free') {
     rmSync(`${backupDir}.prev`, { recursive: true, force: true });
     renameSync(backupDir, `${backupDir}.prev`);
     return false;
@@ -378,15 +410,16 @@ export function formatProfiles(profiles: BrowserProfile[], bound: ProfileBinding
     if (p.executable === undefined) {
       state = 'browser not installed';
     } else {
-      const lock = inspectLock(p.userDataDir);
+      const lock = inspectLock(p.userDataDir, p.browser.confined?.by);
       if (lock.state === 'free') state = 'free';
+      else if (lock.state === 'unknown') state = 'marked as in use (Flatpak hides whether it still is): use a copy';
       else if (lock.state === 'other-host') state = `locked by ${lock.host}`;
       else if (lock.byRastro) state = `in use by a Rastro session (pid ${String(lock.pid)})`;
-      else state = `IN USE: ${p.browser.label} is open (pid ${String(lock.pid)}), it must be closed before Rastro can use this profile`;
+      else state = `IN USE: ${p.browser.label} is open (pid ${String(lock.pid)}), it must be closed before Rastro can use this profile, or use a copy`;
     }
     const mine =
       bound !== null && bound.userDataDir === p.userDataDir && bound.profileDirectory === p.profileDirectory
-        ? `  ← this session (${describeAllowWrite(bound.allowWrite)} by default)`
+        ? `  ← this session${bound.copy ? ', on a copy' : ''} (${describeAllowWrite(bound.allowWrite)} by default)`
         : '';
     lines.push(`${p.ref}  ${p.browser.label}${name} · ${state}${mine}`);
   }
