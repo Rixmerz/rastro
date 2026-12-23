@@ -340,11 +340,15 @@ test('a call under way when the input ends is still answered', async () => {
   const send = (m: object): boolean => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
   send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c', version: '0' } } });
   send({ method: 'notifications/initialized' });
-  send({ id: 2, method: 'tools/call', params: { name: 'rastro_view', arguments: {} } });
-  child.stdin.end();
+  // In two pieces, and with one that was cancelled: that one gets no answer.
+  send({ id: 3, method: 'tools/call', params: { name: 'rastro_history', arguments: {} } });
+  send({ method: 'notifications/cancelled', params: { requestId: 3 } });
+  const last = `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'rastro_view', arguments: {} } })}\n`;
+  child.stdin.write(last.slice(0, 40));
+  child.stdin.end(last.slice(40));
   await exited;
   expect(out).toContain('"id":2');
-}, 20_000);
+}, 40_000);
 
 test('writes held for the person are listed, and no tool can approve one', async () => {
   const calls: Call[] = [];

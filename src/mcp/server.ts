@@ -29,6 +29,7 @@ import { ACTION_OUTPUT, actionOutcome, buildContent, errorResult, imageContent }
 import { FloodTasks } from './flood-task.ts';
 import { ACTS, READS_LOCAL, READS_PAGE, strictInput, type Annotations, type Shape } from './schema.ts';
 import { SessionClaim } from './session-claim.ts';
+import { Unanswered } from './unanswered.ts';
 import { loadOpenDefaults } from '../core/config.ts';
 import { settingsShape } from '../engine/settings.ts';
 import { INLINE_CHARS } from '../format/bound.ts';
@@ -849,29 +850,31 @@ export async function runMcpServer(opts?: { session?: string; http?: HttpOptions
     return;
   }
   const claims: SessionClaim[] = [];
-  let running = 0;
   // The transport drops whatever is unanswered the moment its input ends, and
-  // `printf … | rastro mcp` ends it at once: a call under way gets a moment.
+  // `printf … | rastro mcp` ends it at once, so it reads from a stream that
+  // stays open until every request that was read has its answer.
   const input = new PassThrough();
-  process.stdin.on('data', (chunk: Buffer) => input.write(chunk));
   let leaving = false;
-  const counted: CallFn = async (...args) => {
-    running++;
-    try {
-      return await call(...args);
-    } finally {
-      running--;
-      // After the answer has been written.
-      if (leaving && running === 0) setTimeout(stop, 50);
-    }
+  const unanswered = new Unanswered(() => {
+    if (leaving) stop();
+  });
+  process.stdin.on('data', (chunk: Buffer) => {
+    unanswered.read(chunk);
+    input.write(chunk);
+  });
+  const transport = new StdioServerTransport(input);
+  const send = transport.send.bind(transport);
+  transport.send = async (message) => {
+    await send(message);
+    unanswered.sent(message);
   };
   const handle = serveStdio(() => {
     const mine = session();
     if (mine instanceof SessionClaim) claims.push(mine);
-    const server = createMcpServer(counted, mine, opts ?? {});
+    const server = createMcpServer(call, mine, opts ?? {});
     routineToolsOf(server)?.watch();
     return server;
-  }, { transport: new StdioServerTransport(input) });
+  }, { transport });
   const stop = (): void => {
     for (const claim of claims) claim.release();
     void handle.close().finally(() => process.exit(0));
@@ -879,10 +882,8 @@ export async function runMcpServer(opts?: { session?: string; http?: HttpOptions
   const goodbye = (): void => {
     if (leaving) return;
     leaving = true;
-    // What was just read has yet to become a call.
-    setImmediate(() => {
-      setTimeout(stop, running === 0 ? 50 : LAST_ANSWER_MS);
-    });
+    if (unanswered.size === 0) stop();
+    else setTimeout(stop, LAST_ANSWER_MS);
   };
   process.stdin.once('end', goodbye);
   process.stdin.once('close', goodbye);
@@ -890,7 +891,9 @@ export async function runMcpServer(opts?: { session?: string; http?: HttpOptions
   process.once('SIGTERM', stop);
 }
 
-const LAST_ANSWER_MS = 2000;
+/** Long enough to start a browser and answer. A client that is gone for good
+ * should not leave a routine running for minutes. */
+const LAST_ANSWER_MS = 20_000;
 
 async function runHttp(session: () => string | SessionClaim, http: HttpOptions, opts: McpServerOptions): Promise<void> {
   const { token, source, path } = resolveToken();
