@@ -4,7 +4,7 @@
 // mode 0600, since what it holds is a logged-in session.
 
 import { existsSync, readFileSync } from 'node:fs';
-import { writePrivateFile } from '../core/files.ts';
+import { replacePrivateFile } from '../core/private-file.ts';
 
 export interface JarCookie {
   name: string;
@@ -96,7 +96,7 @@ export class CookieJar {
   }
 
   save(file: string): void {
-    writePrivateFile(file, JSON.stringify(this.cookies.filter((c) => !c.transient)), { replace: true });
+    replacePrivateFile(file, JSON.stringify(this.cookies.filter((c) => !c.transient)));
   }
 
   private live(now: number): JarCookie[] {

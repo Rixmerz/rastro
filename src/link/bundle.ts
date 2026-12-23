@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 
 /** In dependency order. */
 const MODULES = [
-  '../flow/json-path', '../flow/request-pattern',
+  '../core/private-file', '../flow/json-path', '../flow/request-pattern',
   'runtime/types', 'runtime/text', 'runtime/template', 'runtime/checks', 'runtime/forms', 'runtime/extract', 'runtime/pages', 'runtime/lock', 'jar', 'runtime/replay', 'runtime/client',
 ];
 
@@ -35,7 +35,13 @@ export function assemble(read: (path: string) => string): Bundle {
   const node = new Map<string, Set<string>>();
   const parts = MODULES.map((path) => {
     const text = read(path).replace(/^import\s+(type\s+)?\{([^}]*)\}\s+from\s+["']([^"']+)["'];\n/gm, (_all, type: string | undefined, names: string, from: string) => {
-      if (type || !from.startsWith('node:')) return '';
+      if (type) return '';
+      if (!from.startsWith('node:')) {
+        // A module left out would only fail in the client, on the line that needs it.
+        const name = from.replace(/^.*\//, '').replace(/\.[jt]s$/, '');
+        if (!MODULES.some((m) => m.endsWith(`/${name}`) || m === name)) throw new Error(`${path} imports ${from}, which is not in the client's bundle`);
+        return '';
+      }
       const known = node.get(from) ?? new Set<string>();
       for (const name of names.split(',')) if (name.trim()) known.add(name.trim());
       node.set(from, known);

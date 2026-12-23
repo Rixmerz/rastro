@@ -12,7 +12,8 @@ not verified yet: needs a browser run with other values of title, section
 ```
 
 **Linking runs the flow once for real**, with its real effects, unless you give it
-an earlier run with `--from` and `--to`.
+an earlier run with `--from` and `--to`. That run has to be from the open session,
+because `close` takes the values out of the trace (`close --keep-raw` leaves them).
 
 ## When a recipe is trusted
 
