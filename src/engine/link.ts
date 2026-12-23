@@ -3,7 +3,7 @@
 // flow. Runs in the daemon, the only place that holds the raw trace and the
 // secret registry the credential check needs.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { RequestRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
@@ -14,6 +14,7 @@ import { recipeHosts, recipePathFor, stringifyRecipe, type RecipeOutput } from '
 import { resolveRunValues } from '../routines/params.ts';
 import { contentHash } from '../routines/state.ts';
 import type { EngineCore } from './engine.ts';
+import { keepPrevious } from './flows.ts';
 import { runRoutineInBrowser } from './routine-run.ts';
 
 export interface FlowLinkInput {
@@ -61,6 +62,17 @@ function hasStep(steps: FlowStep[], kind: 'read'): boolean {
   return allSteps(steps).some((s) => stepKind(s) === kind);
 }
 
+/** What the flow's text already rules out, so nobody has to publish something to find out. */
+function notLinkableByDesign(steps: FlowStep[], values: Record<string, string>): string | undefined {
+  const all = allSteps(steps);
+  if (all.some((s) => stepKind(s) === 'if')) return 'the flow has an if, and a replay would always take the branch of the recording';
+  if (all.some((s) => stepKind(s) === 'read')) return 'the flow reads page text (a read step), which needs a page';
+  if (all.some((s) => (s as unknown as { wait?: { ms?: number } }).wait?.ms !== undefined)) return 'the flow waits a fixed time between steps, which a replay would skip';
+  const files = all.filter((s) => stepKind(s) === 'upload').map((s) => /^\{\{\s*([A-Za-z0-9_]+)\s*\}\}$/.exec((s as unknown as { value: string }).value)?.[1]).filter((p): p is string => p !== undefined);
+  if (new Set(files.map((p) => basename(values[p] ?? p))).size < new Set(files).size) return 'two uploads use files with the same name, which the browser reports alike';
+  return undefined;
+}
+
 function captureSteps(steps: FlowStep[]): RecipeOutput[] {
   return allSteps(steps)
     .filter((s) => stepKind(s) === 'capture')
@@ -72,9 +84,12 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   const flow = parseFlow(text);
   const provided = input.params ?? {};
   const { values, secret } = resolveRunValues(flow, provided);
+  const why = notLinkableByDesign(flow.steps, values);
+  if (why) throw new RastroError(`not linkable: ${why}; nothing was run`, 'the flow keeps running in the browser');
 
   let first: number;
   let last: number;
+  let finished: number | undefined;
   if (input.from !== undefined) {
     first = input.from;
     last = input.to ?? core.store.lastAction()?.id ?? input.from;
@@ -84,6 +99,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
       throw new RastroError(`the run failed, nothing was linked: ${result.reason ?? 'unknown error'}`, 'fix the flow, or link an earlier good run with --from/--to');
     }
     ({ first, last } = result.attemptActions ?? result.actions);
+    finished = core.now();
   } else {
     first = (core.store.lastAction()?.id ?? 0) + 1;
     const result = await runFlow({ core }, flow, { params: Object.fromEntries(Object.entries(provided).map(([k, v]) => [k, String(v)])) });
@@ -98,8 +114,11 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   const actions = core.store.actions({ from: first, to: last });
   const start = actions[0]?.t0;
   if (start === undefined) throw new RastroError(`no actions #${first}-#${last} in this session`, 'check rastro history for the run to link');
-  const end = actions.at(-1)!.t1 ?? Number.MAX_SAFE_INTEGER;
-  const requests: RequestRecord[] = core.store.requests({ since: start, until: end }).filter((r) => r.bucket !== 'background');
+  // A run that just happened ends when it returned, not when its last action went quiet: an autosave comes in between.
+  const end = finished ?? actions.at(-1)!.t1 ?? Number.MAX_SAFE_INTEGER;
+  // Only the tabs the run used, plus any it opened: another tab saving a draft meanwhile is not part of it.
+  const tabs = new Set([...actions.map((a) => a.tabId), ...core.store.events({ since: start, until: end, types: ['tab_open'] }).map((e) => e.tabId)]);
+  const requests: RequestRecord[] = core.store.requests({ since: start, until: end }).filter((r) => r.bucket !== 'background' && tabs.has(r.tabId));
   for (const name of secret) core.secrets.add(values[name]!);
 
   const cookies = core.session ? (await core.session.context.cookies()).map((c) => ({ name: c.name, value: c.value })) : [];
@@ -119,6 +138,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
       secretParams: secret,
       uploads: uploadParams(flow.steps, values),
       cookies,
+      literals: allSteps(flow.steps).flatMap((s) => Object.values(s as unknown as Record<string, unknown>)).filter((v): v is string => typeof v === 'string' && !v.includes('{{')),
       containsSecret: (t) => core.secrets.mask(t) !== t,
       expected: expectedRequests(flow.steps),
       captures: captureSteps(flow.steps),
@@ -130,9 +150,11 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   }
 
   const out = recipePathFor(input.file);
+  const kept = keepPrevious(out, stringifyRecipe(recipe));
   writeFileSync(out, stringifyRecipe(recipe), { mode: 0o600 });
   await core.exportCookieJar(recipeHosts(recipe));
 
+  if (flow.tool && flow.tool.effect !== 'read' && !recipe.requests.some((r) => !['GET', 'HEAD', 'OPTIONS'].includes(r.method))) { rmSync(out, { force: true }); throw new RastroError('not linkable: the routine writes but its recipe would send no write', 'the flow keeps running in the browser'); }
   const writes = recipe.requests.filter((r) => !['GET', 'HEAD', 'OPTIONS'].includes(r.method)).length;
   const extracted = recipe.requests.flatMap((r) => Object.keys(r.extract ?? {}));
   const lines = [
@@ -140,6 +162,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
     extracted.length > 0 ? `extracted per run: ${extracted.join(', ')}` : 'nothing extracted per run',
     ...(recipe.warnings ?? []).map((w) => `warning: ${w}`),
     `saved to ${out}`,
+    ...(kept ? [kept] : []),
     `unverified until one http run succeeds: rastro routine run ${recipe.flow} --engine http`,
   ];
   return { text: lines.join('\n'), data: { file: out, requests: recipe.requests.length, writes, extracted, warnings: recipe.warnings ?? [] }, files: [out] };

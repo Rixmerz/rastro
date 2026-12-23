@@ -154,13 +154,13 @@ function hostOf(url: string): string | undefined {
 
 function isBackgroundRequest(req: RequestRecord, history: RequestRecord[], t0: number, clock?: ActionClock): boolean {
   if (BACKGROUND_RESOURCE_TYPES.has(req.resourceType)) return true;
-  if (req.initiator.stackHasInterval || req.initiator.selfScheduling) return true;
   const host = hostOf(req.url);
   if (host && isAnalyticsHost(host)) return true;
-  // Four «Add to cart» clicks in a row look like polling. A write is never
-  // hidden for repeating: the summary would say `no effects` and a routine
-  // would call the retry safe.
+  // Four «Add to cart» clicks in a row look like polling, and an editor saves
+  // from a timer. A write is never hidden for either: the summary would say
+  // `no effects` and a routine would call the retry safe.
   if (!READ_METHODS.has(req.method.toUpperCase())) return false;
+  if (req.initiator.stackHasInterval || req.initiator.selfScheduling) return true;
   return isPollingRecurrence(req, history, t0, clock);
 }
 

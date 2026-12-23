@@ -467,7 +467,7 @@ function emitFlow(args: string[], json: boolean): void {
   if (link.state === 'stale') throw new RastroError('the recipe is stale: the flow changed since it was linked', 'run flow link again, then emit');
   const recipe = link.recipe!;
   const out = str(values.out) === undefined ? join(dirname(link.file), clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
-  writeFileSync(out, emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified }), { mode: 0o644 });
+  writeFileSync(out, emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified }), { mode: 0o600 });
 
   const env = Object.values(envVars(recipe));
   const paginated = recipe.requests.filter((r) => r.paginate).map((r) => r.id);
@@ -855,8 +855,11 @@ async function main(): Promise<void> {
       target = dispatch(command, args);
     }
     const method: RpcMethod = target.method;
-    const result = await call(session, method, target.params);
+    // A whole flow is given the time a routine is: the daemon would go on writing after the caller gave up.
+    const wholeFlow = method === 'flowRun' || method === 'flowLink';
+    const result = await call(session, method, target.params, wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {});
     printResult(session, command, json, result);
+    if ((result.data as { ok?: boolean } | null)?.ok === false) process.exitCode = 1;
   } catch (err) {
     process.exitCode = printError(err, json);
   }

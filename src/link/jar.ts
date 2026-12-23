@@ -15,6 +15,10 @@ export interface JarCookie {
   secure: boolean;
   /** Seconds since the epoch; -1 for a session cookie. */
   expires: number;
+  httpOnly?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+  /** Set by an HTTP run and not in the browser yet. */
+  fresh?: true;
 }
 
 /** The shape Playwright's `context.cookies()` returns. */
@@ -71,6 +75,10 @@ export class CookieJar {
     return jar;
   }
 
+  forHosts(hosts: string[]): JarCookie[] {
+    return this.cookies.filter((c) => hosts.some((h) => domainMatches(h, c)));
+  }
+
   static load(file: string): CookieJar {
     if (!existsSync(file)) return new CookieJar();
     return new CookieJar(JSON.parse(readFileSync(file, 'utf8')) as JarCookie[]);
@@ -121,6 +129,7 @@ export class CookieJar {
         path: defaultPath(u),
         secure: false,
         expires: -1,
+        fresh: true,
       };
       let maxAge: number | undefined;
       for (const attr of attrs) {
@@ -137,6 +146,10 @@ export class CookieJar {
           cookie.path = value;
         } else if (key === 'secure') {
           cookie.secure = true;
+        } else if (key === 'httponly') {
+          cookie.httpOnly = true;
+        } else if (key === 'samesite' && /^(strict|lax|none)$/i.test(value)) {
+          cookie.sameSite = (value[0]!.toUpperCase() + value.slice(1).toLowerCase()) as 'Strict' | 'Lax' | 'None';
         } else if (key === 'max-age' && /^-?\d+$/.test(value)) {
           maxAge = Number(value);
         } else if (key === 'expires') {

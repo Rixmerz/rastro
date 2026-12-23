@@ -12,7 +12,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 export type ExtractRule =
   | { json: string }
   | { input: string }
-  | { regex: string; from: 'body' | 'url' | 'location' }
+  | { regex: string; from: 'body' | 'url' | 'location'; decode?: 'js' | 'html' }
   | { query: string };
 
 export interface RecipePart {
@@ -40,6 +40,10 @@ export interface RecipeRequest {
   expect?: string;
   /** Sent by page script, not by a form or a navigation. */
   xhr?: boolean;
+  /** Where the recorded run ended up: the path with ids as `*`, then the names of its query (`/notes/*?saved`). */
+  lands?: string;
+  /** What the recorded answer said about itself (`success: true`, `status: ok`, `code: 0`), and `null` for an error field it did not have. */
+  answer?: Record<string, string | number | boolean | null>;
   extract?: Record<string, ExtractRule>;
   /** Follow the next pages of a list response and merge their items. */
   paginate?: Paginate;
@@ -60,6 +64,61 @@ export interface Paginate {
   maxPages: number;
 }
 
+export type GeneratedKind = 'uuid' | 'iso' | 'ms' | 's';
+
+export function generated(kind: GeneratedKind): string {
+  const now = Date.now();
+  return kind === 'uuid' ? crypto.randomUUID() : kind === 'iso' ? new Date(now).toISOString() : String(kind === 's' ? Math.floor(now / 1000) : now);
+}
+
+/** A path with its query names. A new name (`error`, `pending`) is how many sites say no with a redirect. */
+export function landing(href: string): string {
+  const url = new URL(href);
+  const names = [...new Set(url.searchParams.keys())].map(encodeURIComponent).sort().join('&');
+  return url.pathname + (names ? `?${names}` : '');
+}
+
+export function landsOn(pattern: string, href: string): boolean {
+  const glob = pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/?]+');
+  return new RegExp(`^${glob}$`).test(landing(href));
+}
+
+/** Why a 200 is not a yes: an error field the recording did not have, or a flag that changed. */
+export function answerProblem(answer: Record<string, string | number | boolean | null>, body: string): string | undefined {
+  let got: unknown;
+  try {
+    got = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (got === null || typeof got !== 'object' || Array.isArray(got)) return undefined;
+  for (const [key, want] of Object.entries(answer)) {
+    const v = (got as Record<string, unknown>)[key];
+    const empty = v === undefined || v === null || v === false || v === '' || (Array.isArray(v) && v.length === 0);
+    if (want === null ? !empty : v !== want) return `${key}: ${(JSON.stringify(v) ?? 'missing').slice(0, 160)}`;
+  }
+  return undefined;
+}
+
+/** What a page wrote as `\/`, `\u002B` or `&#x2B;` inside a script or an attribute. */
+export function decodeText(text: string, kind: 'js' | 'html' | undefined): string {
+  if (kind === 'js') return text.replace(/\\(?:u([0-9a-f]{4})|x([0-9a-f]{2})|([^ux]))/gi, (_m, u?: string, x?: string, c?: string) => (c === undefined ? String.fromCharCode(parseInt((u ?? x)!, 16)) : ({ n: '\n', r: '\r', t: '\t' })[c] ?? c));
+  if (kind !== 'html') return text;
+  return text
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(?:x([0-9a-f]{1,6})|(\d{1,7}));/gi, (_m, h: string | undefined, d: string | undefined) => String.fromCodePoint(h ? parseInt(h, 16) : Number(d)))
+    .replace(/&amp;/g, '&');
+}
+
+/** A path segment a URL parser would swallow turns `DELETE /files/x` into `DELETE /`. */
+export function pathSegment(value: string): string {
+  if (value === '' || value === '.' || value === '..') throw new Error(`${JSON.stringify(value)} cannot be part of a path`);
+  return encodeURIComponent(value);
+}
+
 /** A flow's `capture` step, applied to the replayed responses. */
 export interface RecipeOutput {
   as: string;
@@ -74,6 +133,8 @@ export interface Recipe {
   flowHash: string;
   params: string[];
   requests: RecipeRequest[];
+  /** Values the page made up in the recording, made up again on every run. */
+  generate?: Record<string, GeneratedKind>;
   outputs?: RecipeOutput[];
   warnings?: string[];
 }
@@ -81,7 +142,7 @@ export interface Recipe {
 const ruleSchema = z.union([
   z.strictObject({ json: z.string() }),
   z.strictObject({ input: z.string() }),
-  z.strictObject({ regex: z.string(), from: z.enum(['body', 'url', 'location']) }),
+  z.strictObject({ regex: z.string(), from: z.enum(['body', 'url', 'location']), decode: z.enum(['js', 'html']).optional() }),
   z.strictObject({ query: z.string() }),
 ]);
 
@@ -120,6 +181,8 @@ const requestSchema = z.strictObject({
   raw: z.string().optional(),
   expect: z.string().regex(/^[1-5]xx$/).optional(),
   xhr: z.boolean().optional(),
+  lands: z.string().optional(),
+  answer: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
   extract: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), ruleSchema).optional(),
   paginate: paginateSchema.optional(),
 });
@@ -129,6 +192,7 @@ const recipeSchema = z.strictObject({
   flowHash: z.string().regex(/^[0-9a-f]{64}$/),
   params: z.array(z.string()),
   requests: z.array(requestSchema).min(1),
+  generate: z.record(z.string(), z.enum(['uuid', 'iso', 'ms', 's'])).optional(),
   outputs: z
     .array(
       z.strictObject({
@@ -195,12 +259,16 @@ export function fill(template: string, resolve: Resolve, encode: (v: string) => 
 export function fillDeep(value: unknown, resolve: Resolve): unknown {
   if (typeof value === 'string') {
     const whole = /^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\|number\s*\}\}$/.exec(value);
-    if (whole) return Number(lookup(resolve, whole[1]!));
+    if (whole) {
+      const text = lookup(resolve, whole[1]!);
+      if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(text)) throw new Error(`${whole[1]!} must be a number, got ${JSON.stringify(text)}`);
+      return Number(text);
+    }
     return fill(value, resolve);
   }
   if (Array.isArray(value)) return value.map((v) => fillDeep(v, resolve));
   if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fillDeep(v, resolve)]));
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [fill(k, resolve), fillDeep(v, resolve)]));
   }
   return value;
 }

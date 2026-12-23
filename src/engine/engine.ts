@@ -545,10 +545,12 @@ export class EngineCore implements Engine {
     }
 
     const page = await this.ensureAlive();
+    await this.importCookieJar();
     const result: RpcResult = params.url
       ? await this.runAction({
           kind: 'open',
           source: 'agent',
+          value: params.url,
           perform: async (page) => {
             await page.goto(params.url!, { timeout: this.config.timeoutMs, waitUntil: 'domcontentloaded' });
           },
@@ -571,6 +573,7 @@ export class EngineCore implements Engine {
     return this.runAction({
       kind: 'goto',
       source: 'agent',
+      value: params.url,
       perform: async (page) => {
         await page.goto(params.url!, { timeout: this.config.timeoutMs, waitUntil: 'domcontentloaded' });
       },
@@ -1057,7 +1060,24 @@ export class EngineCore implements Engine {
    * recipe's hosts: a plain-text jar is worth having only for what replays it. */
   async exportCookieJar(hosts: string[]): Promise<void> {
     if (!this.session || hosts.length === 0) return;
-    CookieJar.fromBrowser(await this.session.context.cookies(), hosts).save(this.paths.cookies);
+    // Other recipes of the session keep theirs: only what these hosts would receive is replaced.
+    const stored = CookieJar.load(this.paths.cookies);
+    const mine = new Set(stored.forHosts(hosts));
+    stored.cookies = [...stored.cookies.filter((c) => !mine.has(c)), ...CookieJar.fromBrowser(await this.session.context.cookies(), hosts).cookies];
+    stored.save(this.paths.cookies);
+  }
+
+  /** What an HTTP run rotated is newer than what the browser has: without it, the next page finds itself logged out. */
+  async importCookieJar(): Promise<void> {
+    if (!this.session) return;
+    const jar = CookieJar.load(this.paths.cookies);
+    const fresh = jar.cookies.filter((c) => c.fresh);
+    if (fresh.length === 0) return;
+    await this.session.context.addCookies(
+      fresh.map((c) => ({ name: c.name, value: c.value, domain: c.hostOnly ? c.domain : `.${c.domain}`, path: c.path, secure: c.secure, expires: c.expires, httpOnly: c.httpOnly ?? false, ...(c.sameSite ? { sameSite: c.sameSite } : {}) })),
+    );
+    for (const c of fresh) delete c.fresh;
+    jar.save(this.paths.cookies);
   }
 
   assertUploadAllowed(filePath: string): void {

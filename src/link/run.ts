@@ -14,7 +14,7 @@ import { extractInput, readJsonPath } from './compile.ts';
 import type { CookieJar } from './jar.ts';
 import { matchesRequestPattern } from '../flow/format.ts';
 import { project, selectJson } from '../flow/json-path.ts';
-import { fill, fillDeep, isWriteRequest, type ExtractRule, type Paginate, type Recipe, type RecipeRequest, type Resolve } from './recipe.ts';
+import { answerProblem, decodeText, type ExtractRule, fill, fillDeep, generated, isWriteRequest, landing as landing_, landsOn, type Paginate, pathSegment, type Recipe, type RecipeRequest, type Resolve } from './recipe.ts';
 import { nextPageUrl, pageItems, withItems } from './paginate.ts';
 
 export interface HttpRunOptions {
@@ -57,12 +57,13 @@ function applyRule(rule: ExtractRule, res: { body: string; url: string; location
   if ('input' in rule) return extractInput(res.body, rule.input);
   if ('query' in rule) return new URL(res.url).searchParams.get(rule.query) ?? undefined;
   const text = rule.from === 'body' ? res.body : rule.from === 'url' ? res.url : (res.location ?? '');
-  return new RegExp(rule.regex).exec(text)?.[1];
+  const raw = new RegExp(rule.regex).exec(text)?.[1];
+  return raw === undefined ? undefined : decodeText(raw, rule.decode);
 }
 
 function buildBody(req: RecipeRequest, resolve: Resolve, opts: HttpRunOptions): BodyInit | undefined {
   if (req.form) {
-    return new URLSearchParams(req.form.map((f) => [f.name, fill(f.value, resolve)]));
+    return new URLSearchParams(req.form.map((f) => [fill(f.name, resolve), fill(f.value, resolve)]));
   }
   if (req.json !== undefined) return JSON.stringify(fillDeep(req.json, resolve));
   if (req.raw !== undefined) return fill(req.raw, resolve);
@@ -75,7 +76,7 @@ function buildBody(req: RecipeRequest, resolve: Resolve, opts: HttpRunOptions): 
         const blob = new Blob([readFileSync(path)], part.contentType ? { type: part.contentType } : {});
         form.append(part.name, blob, part.filename ?? basename(path));
       } else {
-        form.append(part.name, fill(part.value ?? '', resolve));
+        form.append(fill(part.name, resolve), fill(part.value ?? '', resolve));
       }
     }
     return form;
@@ -84,8 +85,8 @@ function buildBody(req: RecipeRequest, resolve: Resolve, opts: HttpRunOptions): 
 }
 
 function buildUrl(req: RecipeRequest, resolve: Resolve): string {
-  const url = new URL(fill(req.url, resolve, encodeURIComponent));
-  for (const q of req.query ?? []) url.searchParams.append(q.name, fill(q.value, resolve));
+  const url = new URL(fill(req.url, resolve, pathSegment));
+  for (const q of req.query ?? []) url.searchParams.append(fill(q.name, resolve), fill(q.value, resolve));
   return url.href;
 }
 
@@ -126,10 +127,10 @@ async function send(doFetch: typeof fetch, opts: HttpRunOptions, out: Outgoing, 
       }
       // A 307/308 repeats the write wherever the server points: that host
       // needs the same permission the first one did.
-      if (crossed && method !== 'GET' && method !== 'HEAD' && opts.allowHost?.(next.hostname) !== true) {
+      if (crossed && isWriteRequest({ method }) && opts.allowHost?.(next.hostname) !== true) {
         throw new Mismatch(`${method} ${bareOf(url)} was redirected to ${next.hostname}, outside the allowed hosts; not followed`);
       }
-      if (crossed) for (const name of [...headers.keys()]) if (name === 'authorization' || name.startsWith('x-')) headers.delete(name);
+      if (crossed) for (const [name] of [...headers]) if (name === 'authorization' || name === 'origin' || name.startsWith('x-')) headers.delete(name);
       url = next.href;
       continue;
     }
@@ -171,9 +172,18 @@ async function followPages(id: string, p: Paginate, url: string, firstBody: stri
   return all.length === firstItems.length ? firstBody : JSON.stringify(withItems(root, p.items, all));
 }
 
+function safeDecode(v: string | undefined): string | undefined {
+  try {
+    return v === undefined ? v : decodeURIComponent(v);
+  } catch {
+    return v;
+  }
+}
+
 export async function runRecipe(recipe: Recipe, opts: HttpRunOptions): Promise<HttpRunResult> {
   const doFetch = opts.fetchImpl ?? fetch;
   const vars: Record<string, string> = { ...opts.params };
+  for (const [name, kind] of Object.entries(recipe.generate ?? {})) vars[name] = generated(kind);
   const writes: WriteRecord[] = [];
   let currentUrl = '';
   // Where the last navigation or form landed: what a person would be looking
@@ -183,10 +193,12 @@ export async function runRecipe(recipe: Recipe, opts: HttpRunOptions): Promise<H
 
   // Every replayed response, for the recipe's captures at the end.
   const responses: { method: string; url: string; status: number; body: string }[] = [];
-  const resolve: Resolve = (name) => (name.startsWith('cookie:') ? opts.jar.get(name.slice(7), currentUrl) : vars[name]);
+  const resolve: Resolve = (name) => (name.startsWith('cookie:') ? (name.endsWith('|decode') ? safeDecode(opts.jar.get(name.slice(7, -7), currentUrl)) : opts.jar.get(name.slice(7), currentUrl)) : vars[name]);
 
   for (const req of recipe.requests) {
+    let write: WriteRecord | undefined;
     try {
+      currentUrl = new URL(req.url.replace(/\{\{[^}]*\}\}/g, 'x')).href; // H7: las cookies del query son las de ESTA petición
       currentUrl = buildUrl(req, resolve);
       const requestUrl = currentUrl;
       const method = req.method;
@@ -196,14 +208,17 @@ export async function runRecipe(recipe: Recipe, opts: HttpRunOptions): Promise<H
 
       // Counted on the first hop, before any redirect: a write that went out
       // stays reported even when a later hop throws.
+      if (isWriteRequest(req)) {
+        write = { method: req.method, path: bareOf(requestUrl) };
+        if (req.xhr) write.xhr = true;
+        writes.push(write); // antes del fetch: si no llega respuesta, el servidor pudo procesarla
+      }
       const sent_ = await send(doFetch, opts, { method, url: currentUrl, headers, body }, (firstRes) => {
         sent += 1;
-        if (!isWriteRequest(req)) return;
-        const write: WriteRecord = { method: req.method, path: bareOf(requestUrl), status: firstRes.status };
-        if (req.xhr) write.xhr = true;
+        if (!write) return;
+        write.status = firstRes.status;
         const location = firstRes.headers.get('location');
         if (location) write.location = new URL(location, requestUrl).href;
-        writes.push(write);
       });
       const first = sent_.first;
       currentUrl = sent_.url;
@@ -215,6 +230,11 @@ export async function runRecipe(recipe: Recipe, opts: HttpRunOptions): Promise<H
         const where = first.headers.get('location');
         throw new Mismatch(`${req.id} ${req.method} ${bareOf(requestUrl)} answered ${first.status}${where ? ` → ${bareOf(new URL(where, requestUrl).href)}` : ''} where ${req.expect} was recorded`);
       }
+      if (!req.expect && write && first.status >= 400) throw new Mismatch(`${req.id} ${req.method} ${bareOf(requestUrl)} answered ${first.status}`);
+      if (res !== first && (res.status >= 400 || res.status < 200 || res.status >= 300)) throw new Mismatch(`${req.id} ${req.method} ${bareOf(requestUrl)} ended at ${bareOf(currentUrl)} with ${res.status}`);
+      if (req.lands && !landsOn(req.lands, currentUrl)) throw new Mismatch(`${req.id} ${req.method} ${bareOf(requestUrl)} landed on ${landing_(currentUrl)}, recorded ${req.lands}`);
+      const problem = req.answer && answerProblem(req.answer, text);
+      if (problem) throw new Mismatch(`${req.id} ${req.method} ${bareOf(requestUrl)} answered ${first.status} with ${problem}`);
       if (req.paginate) {
         text = await followPages(req.id, req.paginate, currentUrl, text, async (url) => {
           const page = await send(doFetch, opts, { method: 'GET', url, headers, body: undefined }, () => {
@@ -233,7 +253,10 @@ export async function runRecipe(recipe: Recipe, opts: HttpRunOptions): Promise<H
         vars[name] = value;
       }
     } catch (err) {
-      if (err instanceof RastroError) throw err;
+      if (err instanceof RastroError && writes.length === 0) throw err;
+      // Solo estos fallos ocurren con certeza antes de que salga un byte de la petición.
+      const code = (err as { cause?: { code?: string } }).cause?.code ?? '';
+      if (write && write.status === undefined && /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|CERT_|DEPTH_|ERR_TLS|ERR_INVALID)/.test(code)) writes.pop();
       const reason = err instanceof Error ? err.message : String(err);
       return { ok: false, requestsSent: sent, writes, finalUrl: landing ?? currentUrl, failedRequest: req.id, reason, beforeWrite: writes.length === 0 };
     }

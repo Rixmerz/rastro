@@ -36,7 +36,7 @@ function roundTrip(socketPath: string, method: RpcMethod, params: Record<string,
     let buffer = '';
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new Error(`timed out waiting for ${method} after ${timeoutMs}ms`));
+      reject(new RastroError(`timed out waiting for ${method} after ${timeoutMs}ms; the session is still working on it`, 'do not retry yet: rastro history shows what it did'));
     }, timeoutMs);
 
     socket.on('connect', () => {

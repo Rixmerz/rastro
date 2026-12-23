@@ -92,6 +92,15 @@ async function uniqueOrNull(locator: Locator): Promise<Locator | null> {
   return (await locator.count()) === 1 ? locator : null;
 }
 
+/** What an element can be called, without digits: a counter in the text ("Avisos (3)") is not a change of element. */
+function namesInPage(el: Element): string[] {
+  const labels = 'labels' in el ? Array.from((el as HTMLInputElement).labels ?? []).map((l) => l.textContent) : [];
+  const by = (el.getAttribute('aria-labelledby') ?? '').split(/\s+/).map((id) => (id ? document.getElementById(id)?.textContent : null)).join(' ');
+  return [el.textContent, el.getAttribute('aria-label'), by, ...labels, el.getAttribute('title'), el.getAttribute('alt'), el.getAttribute('placeholder'), (el as HTMLInputElement).value, el.querySelector('img')?.getAttribute('alt')].filter((t): t is string => typeof t === 'string');
+}
+
+const plain = (text: string): string => text.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+
 /** Resolves a stored bundle back into a Locator, trying the most specific
  * strategy first and accepting the first one that matches exactly one
  * element. */
@@ -104,14 +113,25 @@ export async function resolveBundle(page: Page, b: LocatorBundle): Promise<Locat
     attempts.push(() => scope.getByRole(role, b.name !== undefined ? { name: b.name, exact: true } : undefined));
   }
   if (b.testId) attempts.push(() => scope.getByTestId(b.testId!));
+  if (b.id) attempts.push(() => scope.locator(`[id=${JSON.stringify(b.id)}]`));
+  if (b.name !== undefined && !b.role) for (const role of ['button', 'link', 'textbox', 'combobox', 'checkbox', 'radio', 'menuitem', 'tab'] as const) attempts.push(() => scope.getByRole(role, { name: b.name!, exact: true }));
   if (b.label) attempts.push(() => scope.getByLabel(b.label!, { exact: true }));
   if (b.placeholder) attempts.push(() => scope.getByPlaceholder(b.placeholder!, { exact: true }));
   if (b.text) attempts.push(() => scope.getByText(b.text!, { exact: true }));
-  if (b.css) attempts.push(() => scope.locator(b.css!));
 
   for (const attempt of attempts) {
     const found = await uniqueOrNull(attempt());
     if (found) return found;
+  }
+  // A position says where, not what: with the page changed, it can be another
+  // element. It counts only if that element still goes by a recorded name.
+  const byPosition = b.css ? await uniqueOrNull(scope.locator(b.css)) : null;
+  const wanted = [b.name, b.label, b.text].filter((t): t is string => Boolean(t)).map(plain);
+  if (byPosition) {
+    if (wanted.length === 0) return byPosition;
+    const names = (await byPosition.evaluate(namesInPage)).map(plain);
+    if (names.some((n) => wanted.includes(n) || wanted.includes(plain(n.slice(0, 80))))) return byPosition;
+    throw new RastroError(`the element at ${b.css} is called ${JSON.stringify(names[0]?.slice(0, 60) ?? '')}, not ${JSON.stringify(b.name ?? b.label ?? b.text)}`, 'the page changed: run rastro view and record the step again');
   }
 
   throw new RastroError(`locator for ${JSON.stringify(b)} not found`, 'run rastro view');
