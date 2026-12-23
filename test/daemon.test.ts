@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,6 +103,22 @@ describe('daemon lifecycle', () => {
       said.mockRestore();
       await new Promise((resolve) => old.close(resolve));
     }
+  });
+
+  test('a daemon outlives the client that gave up waiting for it to start', async () => {
+    const session = track('impatient');
+    const child = spawn(process.execPath, [new URL('../src/daemon/main.ts', import.meta.url).pathname, session], { stdio: ['ignore', 'pipe', 'ignore'], detached: true, env: process.env });
+    child.stdout.destroy();
+    const end = Date.now() + 20_000;
+    while (!existsSync(socketPath(session))) {
+      if (Date.now() > end) throw new Error('it never listened');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    // Two calls: the first may still be answered by a process about to die.
+    await call(session, 'view', {}, { spawn: false });
+    expect((await call(session, 'view', {}, { spawn: false })).text).toContain('view');
+    expect(child.exitCode).toBeNull();
+    child.unref();
   });
 
   test('socket file is created with mode 0600', async () => {

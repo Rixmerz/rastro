@@ -170,13 +170,14 @@ export async function runDaemon(
             hooks.setCall?.({ signal, ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }) });
             const result = await fn.call(engine, request.params);
             // What happened meanwhile, whatever this call asked about.
-            const notice = hooks.takeNotice?.();
+            const notice = signal.aborted ? undefined : hooks.takeNotice?.();
             if (notice) result.text = `${notice}${result.text}`;
             response = toResponse(request.id, request.params?.['reveal'] === true ? result : scrub(engine, result));
           }
         } catch (err) {
           response = scrub(engine, errorResponse(request.id, err));
-          const notice = hooks.takeNotice?.();
+          // Kept for the next client when this one is not there to read it.
+          const notice = signal.aborted ? undefined : hooks.takeNotice?.();
           if (notice && !response.ok) response.error.message = `${notice}${response.error.message}`;
           logLine(logPath, scrub(engine, `error handling ${request.method}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`));
         } finally {

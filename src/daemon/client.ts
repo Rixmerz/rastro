@@ -99,7 +99,7 @@ function roundTrip(session: string, method: RpcMethod, params: Record<string, un
 function waitForReady(child: ChildProcess, logPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new RastroError('daemon did not become ready in time', `see ${logPath}`));
+      reject(new RastroError('daemon did not become ready in time', `on a busy machine it may still be starting: run the command again; or see ${logPath}`));
     }, 20_000);
     let buffer = '';
     child.stdout?.on('data', (chunk: Buffer) => {
