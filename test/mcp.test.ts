@@ -430,7 +430,7 @@ steps:
     });
     const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hola', count: 2 } });
     expect(result.isError).toBeFalsy();
-    expect(calls).toEqual([{ session: 'default', method: 'routineRun', params: { file, params: { title: 'Hola', count: 2 } } }]);
+    expect(calls).toEqual([{ session: 'default', method: 'routineRun', params: { file, params: { title: 'Hola', count: 2 }, limitMs: 900_000 } }]);
   });
 
   test('a first good run through rastro_routine_run promotes the routine', async () => {

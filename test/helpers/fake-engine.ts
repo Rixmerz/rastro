@@ -42,6 +42,7 @@ export async function createEngine(_session: string): Promise<Engine & { shutdow
     'recordStop',
     'flowSave',
     'flowRun',
+    'flowCheck',
     'routineRun',
     'flowLink',
     'read',

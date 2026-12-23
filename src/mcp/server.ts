@@ -9,7 +9,7 @@ import { McpServer, type CallToolResult, type RegisteredTool, type ServerContext
 import { declaresTasksExtension } from '@modelcontextprotocol/server/ext/tasks';
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { isLoopback, resolveToken, startHttpServer } from './http.ts';
-import { call } from '../daemon/client.ts';
+import { call, timedRun } from '../daemon/client.ts';
 import { RastroError } from '../core/types.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import { VERSION } from '../version.ts';
@@ -461,8 +461,8 @@ export function createMcpServer(
     },
     (a) => (a.op === 'save' ? 'flowSave' : 'flowRun'),
     {
-      timeoutMs: routineTimeoutMs(),
-      params: ({ op, name, from, to, params }) => ({ file: resolveFlowRef(name as string), from, ...(op === 'save' ? { to } : { params }) }),
+      ...timedRun(routineTimeoutMs()).opts,
+      params: ({ op, name, from, to, params }) => ({ file: resolveFlowRef(name as string), from, ...(op === 'save' ? { to } : { params, ...timedRun(routineTimeoutMs()).params }) }),
     },
   );
 
@@ -731,11 +731,11 @@ export class RoutineTools {
         engine: z.enum(['auto', 'browser', 'http']).optional().describe('auto: over http when the routine has a verified recipe'),
         session: sessionField,
       },
-      (args) => {
+      (args, ctx) => {
         const input = args as { name: string; params?: Record<string, unknown>; session?: string; engine?: EngineChoice };
         const catalog = this.catalog();
         const routine = catalog.routines.find((r) => r.name === input.name);
-        if (routine) return this.run(routine, input.params ?? {}, input.session, input.engine);
+        if (routine) return this.run(routine, input.params ?? {}, ctx.mcpReq.signal, input.session, input.engine);
         const problem = catalog.problems.find((p) => p.name === input.name);
         if (problem) throw new RastroError(`routine ${input.name} is unusable: ${problem.error}`);
         throw new RastroError(`no routine ${input.name}`, 'list them with rastro_routines');
@@ -743,7 +743,7 @@ export class RoutineTools {
     );
   }
 
-  private async run(routine: Routine, params: Record<string, unknown>, session?: string, engine: EngineChoice = 'auto'): Promise<CallToolResult> {
+  private async run(routine: Routine, params: Record<string, unknown>, signal: AbortSignal, session?: string, engine: EngineChoice = 'auto'): Promise<CallToolResult> {
     let target = session ?? routine.tool.session;
     try {
       // Validate here too, so a bad value fails before a daemon (and a
@@ -752,7 +752,7 @@ export class RoutineTools {
       const policy = limitsInForce(this.limits);
       assertWithin(policy, { allowWrite: writeHosts(routine.flow, values, policy) });
       target ??= this.tools.session({});
-      const result = await dispatchRoutine(routine, params, target, { engine, callFn: this.callFn, timeoutMs: routineTimeoutMs(), trustedOnly: this.trustedOnly() });
+      const result = await dispatchRoutine(routine, params, target, { engine, callFn: (s, m, p, o) => this.callFn(s, m, p, { ...o, signal }), timeoutMs: routineTimeoutMs(), trustedOnly: this.trustedOnly() });
       const data = result.data as { ok?: boolean } | null;
       return { content: buildContent(target, routine.name, result), isError: data?.ok === false };
     } catch (err) {
@@ -792,7 +792,7 @@ export class RoutineTools {
           // Re-read at call time: linking or verifying a recipe does not change
           // the flow's hash, so the routine captured here would never learn
           // about it and would run in the browser forever.
-          (args) => this.run(this.catalog().routines.find((r) => r.name === routine.name) ?? routine, args),
+          (args, ctx) => this.run(this.catalog().routines.find((r) => r.name === routine.name) ?? routine, args, ctx.mcpReq.signal),
         );
         this.live.set(routine.name, { tool, hash: routine.hash });
       } catch {

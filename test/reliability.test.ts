@@ -112,9 +112,12 @@ describe('recovery', () => {
   test('after a crash the session is back at its page and the next answer says so (FI9)', async () => {
     const { core } = await opened('/nothing');
     const page = core.session!.activePage();
-    const client = await page.context().newCDPSession(page);
     const crashed = new Promise((resolve) => page.once('crash', resolve));
-    void client.send('Page.crash').catch(() => undefined);
+    // Killed from outside, as the system does when memory runs out. `Page.crash`
+    // never gets reported by some builds of Chrome.
+    const client = await page.context().browser()!.newBrowserCDPSession();
+    const { processInfo } = (await client.send('SystemInfo.getProcessInfo')) as { processInfo: { type: string; id: number }[] };
+    for (const { type, id } of processInfo) if (type === 'renderer') process.kill(id, 'SIGKILL');
     await within(10_000, crashed, () => new Error('the browser did not report the crash'));
     const view = await within(15_000, core.view({}), () => new Error('no view after the crash'));
     expect(view.text).toContain('Nothing');

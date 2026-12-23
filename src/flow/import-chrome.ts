@@ -4,7 +4,8 @@
 
 import { z } from 'zod';
 import type { Expect, Flow, FlowStep, Target } from './format.ts';
-import { parseFlow, stringifyFlow } from './format.ts';
+import { ParamNames, addressWithParams, paramNameFrom, parseFlow, stringifyFlow } from './format.ts';
+import { isCredentialField } from './credentials.ts';
 
 const assertedEventSchema = z
   .object({
@@ -20,6 +21,8 @@ const chromeStepSchema = z
     selectors: z.array(z.array(z.string())).optional(),
     value: z.string().optional(),
     key: z.string().optional(),
+    frame: z.array(z.number()).optional(),
+    button: z.string().optional(),
     assertedEvents: z.array(assertedEventSchema).optional(),
   })
   .loose();
@@ -110,7 +113,18 @@ function applyAssertedUrl(raw: ChromeStep, steps: FlowStep[]): void {
   withExpect.expect = { ...withExpect.expect, url: pathname };
 }
 
-export function importChromeRecording(json: unknown, onSkipped?: (types: string[]) => void): Flow {
+/** A dropdown says so in its selector (`form > select`). A `combobox` role can also be a text field: there `fill` finds out when it runs. */
+function isDropdown(target: Target): boolean {
+  return /(?:^|[\s>])select(?![\w-])[^\s>]*$/i.test(target.css ?? '');
+}
+
+export interface ChromeImport {
+  flow: Flow;
+  /** Type of each recorded step that has no equivalent here. */
+  skipped: string[];
+}
+
+export function importChromeRecording(json: unknown): ChromeImport {
   const parsed = chromeRecordingSchema.safeParse(json);
   if (!parsed.success) {
     throw new Error(`invalid Chrome recording: ${parsed.error.issues[0]?.message ?? 'invalid'}`);
@@ -118,7 +132,7 @@ export function importChromeRecording(json: unknown, onSkipped?: (types: string[
   const recording = parsed.data;
 
   const steps: FlowStep[] = [];
-  const secrets: Record<string, { secret: true }> = {};
+  const names = new ParamNames();
   const skipped: string[] = [];
   let stepIndex = 0;
   let sawNavigate = false;
@@ -131,9 +145,19 @@ export function importChromeRecording(json: unknown, onSkipped?: (types: string[
   for (const raw of recording.steps) {
     const before = steps.length;
 
+    // A frame comes as a position among frames, and the button is not kept by any step: replaying without either would press something else.
+    const foreign = raw.frame !== undefined && raw.frame.length > 0 ? 'in a frame' : raw.button !== undefined && raw.button !== 'primary' ? `with the ${raw.button} button` : undefined;
+    if (foreign !== undefined) {
+      skipped.push(`${raw.type} ${foreign}`);
+      continue;
+    }
+
     switch (raw.type) {
       case 'navigate': {
-        if (raw.url) push(sawNavigate ? { goto: raw.url } : { open: raw.url });
+        if (raw.url) {
+          const url = addressWithParams(raw.url, names);
+          push(sawNavigate ? { goto: url } : { open: url });
+        }
         sawNavigate = true;
         break;
       }
@@ -150,22 +174,18 @@ export function importChromeRecording(json: unknown, onSkipped?: (types: string[
         if (raw.selectors && raw.value !== undefined) {
           const target = selectorsToTarget(raw.selectors);
           // DevTools exports a password in clear text: it becomes a parameter, never a value in the file.
-          const words = JSON.stringify(target).toLowerCase();
-          if (/passw|contrase|clave|passphrase|\bpin\b|\botp\b|2fa|token|secret|type=.{0,2}password/.test(words)) {
-            const name = `secreto${Object.keys(secrets).length || ''}`;
-            secrets[name] = { secret: true };
-            push({ fill: target, value: `{{${name}}}` });
-          } else push({ fill: target, value: raw.value });
+          const value = isCredentialField(target)
+            ? names.claim(paramNameFrom(target.label ?? target.name ?? target.id ?? /name=["']?([\w-]+)/.exec(target.css ?? '')?.[1]), 'secret', target.css ?? target.name ?? '', { secret: true })
+            : raw.value;
+          push(isDropdown(target) ? { select: target, value, by: 'value' } : { fill: target, value });
         }
         break;
       case 'keyDown':
         if (raw.key) push({ press: raw.key });
         break;
       case 'keyUp':
-      case 'scroll':
       case 'setViewport':
-      case 'close':
-        break; // ignored: no flow-step equivalent
+        break; // half of a key press, and the size of somebody's window
       case 'waitForElement': {
         // ponytail: skipped (no step emitted) when the selectors carry no
         // aria/text signal — a css-only waitForElement has nothing to wait on
@@ -175,16 +195,15 @@ export function importChromeRecording(json: unknown, onSkipped?: (types: string[
         break;
       }
       default:
-        skipped.push(raw.type);
         break;
     }
 
     if (steps.length > before) applyAssertedUrl(raw, steps);
+    else if (raw.type !== 'keyUp' && raw.type !== 'setViewport') skipped.push(raw.type);
   }
 
   const flow: Flow = { name: recording.title ?? 'imported flow', steps };
-  if (Object.keys(secrets).length > 0) flow.params = secrets;
-  onSkipped?.(skipped);
+  if (Object.keys(names.params).length > 0) flow.params = names.params;
   // Re-validate through the same schema parseFlow uses, via its public API.
-  return parseFlow(stringifyFlow(flow));
+  return { flow: parseFlow(stringifyFlow(flow)), skipped };
 }

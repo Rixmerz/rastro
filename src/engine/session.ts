@@ -9,7 +9,7 @@ import { chromium, type Browser, type BrowserContext, type CDPSession, type Page
 import type { SessionPaths } from '../core/paths.ts';
 import { assertProfileFree, backupSavedSession, loadBinding, restoreSavedSession, type ProfileBinding } from '../core/profiles.ts';
 import { copyNotes, createProfileCopy, currentProfileCopy, removeProfileCopy, sweepProfileCopies } from '../core/profile-copy.ts';
-import { resolveSettings, type Settings } from './settings.ts';
+import { resolveSettings, type HttpAuth, type Settings } from './settings.ts';
 import { connectAttached, leaveDialogsAlone, RequestOwner, type AttachTarget } from './attach.ts';
 import { writePrivateFile } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
@@ -247,7 +247,9 @@ export class Session {
   readonly held = new HeldWrites();
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
-  /** Set by a flood, asked before any request that is not a write goes out:
+  /** No write leaves, whatever the allowlist says: the caller of the run in progress is gone. */
+  writesHeld = false;
+  /** Set by a flood or a `flow check`, asked before any request that is not a write goes out:
    * `blocked` holds it as a write would be, `silent` holds it unrecorded. */
   refuse?: (request: { url: string; method: string; resourceType: string; mainFrame: boolean }) => 'blocked' | 'silent' | undefined;
   /** Overrides `dialogs` for the action in progress. */
@@ -452,7 +454,9 @@ export class Session {
       // escape away from a profile holding live logins. Keep the sandbox,
       // unless the user said otherwise for this machine (root in a container).
       chromiumSandbox: !sandboxDisabled(),
-      ...(proxy ? { proxy } : {}),
+      // Without its login: Playwright would answer it by intercepting requests
+      // itself, and two interceptors stop each other. The guard answers.
+      ...(proxy ? { proxy: { server: proxy.server, ...(proxy.bypass === undefined ? {} : { bypass: proxy.bypass }) } } : {}),
       env: browserEnv(),
       acceptDownloads: true,
       downloadsPath: paths.downloads,
@@ -577,7 +581,7 @@ export class Session {
 
   /** Whether a write may leave: the session's list says so and the policy does not object. */
   mayWrite(method: string, url: string): boolean {
-    return requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
+    return !this.writesHeld && requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
   }
 
   /** Whether a page may talk to `url` at all. */
@@ -594,14 +598,20 @@ export class Session {
     const { options } = resolveSettings(settings);
     if (options.permissions !== undefined) await this.context.grantPermissions(options.permissions);
     if (options.geolocation !== undefined) await this.context.setGeolocation(options.geolocation);
-    // Deprecated for tests, which can start another context; a session cannot.
-    if (options.httpCredentials !== undefined) {
-      // Playwright sets it on the pages first and then waits for every service
-      // worker, one of Chromium's own included, which when asleep never answers.
-      await within(1000, this.context.setHTTPCredentials(options.httpCredentials), () => new Error('no answer')).catch((err: unknown) => {
-        if (this.context.serviceWorkers().length === 0) throw err;
-      });
-    }
+  }
+
+  /** User and password for a site that asks for them before showing any page.
+   * Only that origin gets them: any other can answer 401 too. The guard answers
+   * for it, as Playwright would intercept requests a second time. */
+  private get httpAuth(): HttpAuth | undefined {
+    return resolveSettings(this.settings).httpAuth;
+  }
+
+  /** The login for `url` as a header, for a request sent outside any page. */
+  authHeader(url: string): Record<string, string> {
+    const login = this.httpAuth;
+    if (login === undefined || !URL.canParse(url) || new URL(url).origin !== login.origin) return {};
+    return { authorization: `Basic ${Buffer.from(`${login.username}:${login.password}`).toString('base64')}` };
   }
 
   /** Sets (or with null, clears) the screen-size emulation on every open tab. */
@@ -1005,6 +1015,21 @@ export class Session {
         // The request died with its page before we answered: nothing was sent.
       });
     });
+    const answered = new Set<string>();
+    client.on('Fetch.authRequired', (event) => {
+      const { requestId, authChallenge } = event as { requestId: string; authChallenge: { source?: string; origin: string } };
+      const proxy = loadProxy(this.paths);
+      const site = this.httpAuth;
+      const login =
+        authChallenge.source === 'Proxy' ? (proxy?.username === undefined ? undefined : { username: proxy.username, password: proxy.password ?? '' })
+        : site?.origin === authChallenge.origin ? { username: site.username, password: site.password }
+        : undefined;
+      // Once each: asked again for the same request, the login was wrong.
+      const go = login !== undefined && !answered.has(requestId);
+      answered.add(requestId);
+      const authChallengeResponse = go ? { response: 'ProvideCredentials' as const, ...login } : { response: login === undefined ? ('Default' as const) : ('CancelAuth' as const) };
+      void client.send('Fetch.continueWithAuth', { requestId, authChallengeResponse }).catch(() => undefined);
+    });
     const sockets: WebSocketGuard = {
       maySend: (url) => this.mayWrite('GET', url) || this.mayWrite('POST', url),
       mayConnect: (url) => this.mayReach(url),
@@ -1020,7 +1045,7 @@ export class Session {
     if (this.attached === undefined) await guardWebSockets(this.context, sockets);
     this.workers = new WorkerGuard(await browser.newBrowserCDPSession(), sockets);
     await this.workers.watch((url) => this.owner?.visited(url) ?? true);
-    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }], handleAuthRequests: true });
     // Workers already running (an extension's starts with the browser) keep the
     // unguarded loader they were born with: stop them, the next event starts
     // them again behind the guard.
@@ -1117,7 +1142,7 @@ export class Session {
       // Approving one write is a way past the session's list, never past the
       // policy's: a write beyond that one is blocked like any other.
       const navigation = resourceType === 'document' ? this.replayable(event) : undefined;
-      if (this.approveWrites && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
+      if (this.approveWrites && !this.writesHeld && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
         const write = this.held.add(
           { tabId, method: request.method, url: request.url, host, body, contentType, ...(navigation === undefined && event.networkId !== undefined ? { networkId: event.networkId } : {}) },
           async (go) => {

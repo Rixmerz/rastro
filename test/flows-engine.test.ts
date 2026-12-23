@@ -4,6 +4,7 @@ import { secretRemove, secretSet } from '../src/security/vault.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import type { Page } from 'playwright-core';
 import { createEngine, EngineCore } from '../src/engine/engine.ts';
 import { startFixtureServer } from './fixtures/server.ts';
 import type { FixtureServer } from './fixtures/server.ts';
@@ -69,6 +70,12 @@ async function waitForActionCount(
   }
 }
 
+/** What a person's keyboard does. Playwright's `selectOption` makes up its events, and a recording only takes real ones. */
+async function chooseByKeyboard(page: Page, selector: string, text: string): Promise<void> {
+  await page.focus(selector);
+  await page.keyboard.type(text);
+}
+
 // ---------------------------------------------------------------------------
 // Human capture: recordStart/recordStop driven by Playwright's own page API
 // (never real input injection) on the session's live page.
@@ -101,7 +108,7 @@ describe('human capture', () => {
         await page.fill('input[name="clave"]', 'hunter2');
         await page.locator('input[name="clave"]').blur();
         await waitForActionCount(engine, 3);
-        await page.selectOption('select[name="pais"]', { label: 'AR' });
+        await chooseByKeyboard(page, 'select[name="pais"]', 'AR');
         await waitForActionCount(engine, 4);
         await page.check('input[name="acepto"]');
         await waitForActionCount(engine, 5);
@@ -256,80 +263,62 @@ describe('human capture: popup gestures record against their own tab (R15)', () 
 });
 
 // ---------------------------------------------------------------------------
-// S9 (CWE-346): a forged capture call from a child frame is dropped, and
-// masking never trusts the page's own `isPassword` flag.
+// S9 (CWE-346): only what the browser saw a person do is recorded. A page has
+// no way to reach the recorder, and an event it makes up is not a gesture.
 // ---------------------------------------------------------------------------
 
 describe('capture trust boundary (S9)', () => {
-  test(
-    'a __rastroCapture call from a child frame is ignored',
-    async () => {
-      const engine = await EngineCore.create(nextSession('frame-forge'));
-      try {
-        await engine.recordStart({ url: `${server.origin}/captcha` });
-        const page = engine.session!.activePage();
-        await waitForActionCount(engine, 1); // just the open
+  /** Everything a hostile page can try. Runs in the page's own world. */
+  const forge = (): string[] => {
+    const event = { kind: 'click', bundle: { role: 'button', name: 'Forged' }, secret: false, ts: Date.now(), url: location.href };
+    const reachable: string[] = [];
+    for (const name of ['__rastroCapture', '__rastroGesture', '__rastroFlush', '__rastroCleanup']) {
+      const found = (window as unknown as Record<string, unknown>)[name];
+      if (found === undefined) continue;
+      reachable.push(name);
+      if (typeof found === 'function') (found as (e: unknown) => void)(JSON.stringify(event));
+    }
+    const button = document.createElement('button');
+    button.textContent = 'Forged';
+    const field = document.createElement('input');
+    field.setAttribute('aria-label', 'Forged');
+    document.body.append(button, field);
+    button.click();
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    button.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    field.value = 'forged';
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    return reachable;
+  };
 
-        // A frame the page can script is as good as the page: the hostile one is foreign, here by its sandbox.
-        await page.evaluate(() => {
-          const f = document.createElement('iframe');
-          f.setAttribute('sandbox', 'allow-scripts');
-          f.src = '/login';
-          return new Promise((r) => { f.onload = r; document.body.append(f); });
-        });
-        const child = page.frames().find((f) => f.url().endsWith('/login'));
-        expect(child).toBeDefined();
-        await child!.evaluate(() => {
-          (window as unknown as { __rastroCapture: (e: unknown) => void }).__rastroCapture({
-            kind: 'click',
-            bundle: { role: 'button', name: 'Forged' },
-            isPassword: false,
-            ts: Date.now(),
-          });
-        });
+  test('neither the page nor a foreign frame can write a step into the recording', async () => {
+    const engine = await EngineCore.create(nextSession('forge'));
+    const savePath = join(home, 'forged.yaml');
+    try {
+      await engine.recordStart({ url: `${server.origin}/record` });
+      const page = engine.session!.activePage();
+      await page.evaluate(() => {
+        const f = document.createElement('iframe');
+        f.setAttribute('sandbox', 'allow-scripts');
+        f.src = '/login';
+        return new Promise((r) => { f.onload = r; document.body.append(f); });
+      });
+      const child = page.frames().find((f) => f.url().endsWith('/login'))!;
+      expect(await page.evaluate(forge)).toEqual([]);
+      expect(await child.evaluate(forge)).toEqual([]);
 
-        // Give the (should-be-rejected) call a moment to land if it weren't filtered.
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        await engine.recordStop({});
-        const historyRes = await engine.history({});
-        const actions = historyRes.data as { targetName?: string }[];
-        expect(actions.some((a) => a.targetName === 'Forged')).toBe(false);
-      } finally {
-        await engine.shutdown();
-      }
-    },
-    30000,
-  );
-
-  test(
-    'secret masking is decided from the bundle inputType, not a forged isPassword flag',
-    async () => {
-      const engine = await EngineCore.create(nextSession('mask-trust'));
-      try {
-        await engine.recordStart({ url: `${server.origin}/record` });
-        const page = engine.session!.activePage();
-        await waitForActionCount(engine, 1);
-
-        await page.evaluate(() => {
-          (window as unknown as { __rastroCapture: (e: unknown) => void }).__rastroCapture({
-            kind: 'fill',
-            bundle: { role: 'textbox', name: 'Clave', inputType: 'password' },
-            value: 'realsecret123',
-            isPassword: false,
-            ts: Date.now(),
-          });
-        });
-        await waitForActionCount(engine, 2);
-
-        const historyRes = await engine.history({});
-        expect(historyRes.text).not.toContain('realsecret123');
-        expect(historyRes.text).toContain('•••');
-      } finally {
-        await engine.shutdown();
-      }
-    },
-    30000,
-  );
+      // A real gesture afterwards arrives alone: gestures are delivered in order.
+      await page.click('input[name="nombre"]');
+      await page.keyboard.type('Ana');
+      const stopped = await engine.recordStop({ save: savePath });
+      expect(stopped.text).toContain('recorded 2 steps');
+      expect(readFileSync(savePath, 'utf8')).not.toMatch(/forged/i);
+    } finally {
+      await engine.shutdown();
+    }
+  }, 30000);
 });
 
 // ---------------------------------------------------------------------------
@@ -512,7 +501,7 @@ describe('continue recording', () => {
         await waitForActionCount(engine, 2);
 
         const page = engine.session!.activePage();
-        await page.selectOption('select[name="pais"]', { label: 'CL' });
+        await chooseByKeyboard(page, 'select[name="pais"]', 'AR');
         await waitForActionCount(engine, 3);
         await page.click('[data-testid="guardar"]');
         await page.waitForURL('**/record/done');
@@ -581,7 +570,7 @@ describe('flow export/import', () => {
       const importRes = await engine.flowImport({ file: jsonFile, out });
       expect((importRes.data as { file: string }).file).toBe(out);
 
-      const runRes = await engine.flowRun({ file: out, params: { secreto: 'right' } });
+      const runRes = await engine.flowRun({ file: out, params: { password: 'right' } });
       const data = runRes.data as { ok: boolean; lines: string[] };
       expect(data.ok, data.lines.join('\n')).toBe(true);
     } finally {
@@ -712,10 +701,7 @@ describe('upload as a flow step', () => {
         expect((ok.data as { ok: boolean; lines: string[] }).ok, (ok.data as { lines: string[] }).lines.join('\n')).toBe(true);
 
         // The same flow pointed outside the sandbox must refuse, not attach.
-        const refused = await engine.flowRun({ file, params: { archivo: '/etc/hostname' } });
-        const data = refused.data as { ok: boolean; reason?: string };
-        expect(data.ok).toBe(false);
-        expect(data.reason).toMatch(/upload outside allowed dirs/);
+        await expect(engine.flowRun({ file, params: { archivo: '/etc/hostname' } })).rejects.toThrow(/upload outside allowed dirs/);
       } finally {
         await engine.shutdown();
       }

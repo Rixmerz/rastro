@@ -67,11 +67,18 @@ export function needsRestart(from: Settings, to: Settings): boolean {
 
 type ContextOptions = Pick<
   BrowserContextOptions,
-  'locale' | 'timezoneId' | 'geolocation' | 'permissions' | 'colorScheme' | 'userAgent' | 'extraHTTPHeaders' | 'httpCredentials'
+  'locale' | 'timezoneId' | 'geolocation' | 'permissions' | 'colorScheme' | 'userAgent' | 'extraHTTPHeaders'
 >;
+
+export interface HttpAuth {
+  username: string;
+  password: string;
+  origin: string;
+}
 
 export interface ResolvedSettings {
   options: ContextOptions;
+  httpAuth?: HttpAuth;
   /** Values that must never be printed again. */
   secrets: string[];
 }
@@ -111,6 +118,7 @@ function parseHttpAuth(value: string): { username: string; password: string } {
 export function resolveSettings(s: Settings): ResolvedSettings {
   const options: ContextOptions = {};
   const secrets: string[] = [];
+  let httpAuth: HttpAuth | undefined;
   if (s.locale !== undefined) {
     try {
       options.locale = Intl.getCanonicalLocales(s.locale)[0]!;
@@ -146,10 +154,10 @@ export function resolveSettings(s: Settings): ResolvedSettings {
   if (s.httpAuth !== undefined) {
     const login = parseHttpAuth(s.httpAuth);
     if (s.httpAuthOrigin === undefined) throw new RastroError('an HTTP login needs the site it is for', undefined, 'usage');
-    options.httpCredentials = { ...login, origin: s.httpAuthOrigin };
+    httpAuth = { ...login, origin: s.httpAuthOrigin };
     secrets.push(login.password);
   }
-  return { options, secrets };
+  return { options, secrets, ...(httpAuth ? { httpAuth } : {}) };
 }
 
 /** `locale es-CL · proxy http://10.0.0.1:3128`: values only where they say

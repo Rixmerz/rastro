@@ -11,11 +11,12 @@ import { boundJson, INLINE_CHARS, jsonLimit, previewOf } from '../format/bound.t
 import { spill } from '../store/spill.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import type { RpcMethod } from '../core/types.ts';
-import { call, listSessions, type CallOptions } from '../daemon/client.ts';
+import { call, listSessions, timedRun, type CallOptions } from '../daemon/client.ts';
 import { CONFIG_FILE, ensurePrivateDir, removeSocket, resolveFlowRef, sessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
 import type { OpenDefaults } from '../core/config.ts';
 import type { EmitLang } from '../link/emit.ts';
+import { runExitCode } from '../routines/result.ts';
 import type { EngineChoice } from '../routines/dispatch.ts';
 import type { McpLimits } from '../mcp/limits.ts';
 import { secretGet, secretList, secretRemove, secretSet } from '../security/vault.ts';
@@ -401,11 +402,18 @@ function dispatchRecord(sub_: string, argv: string[]): Dispatch {
     const { values, positionals } = sub(argv, {
       continue: { type: 'string' },
       at: { type: 'string' },
+      param: { type: 'string', multiple: true },
     });
+    const from = str(values.continue);
     atMost(positionals, 1, 'record start', 'one address');
     return {
       method: 'recordStart',
-      params: { url: positionals[0], continue: str(values.continue), at: toNumber(str(values.at), '--at') },
+      params: {
+        url: positionals[0],
+        continue: from === undefined ? undefined : resolvePath(resolveFlowRef(from)),
+        at: toNumber(str(values.at), '--at'),
+        params: parseKeyValues(list(values.param), '--param'),
+      },
     };
   }
   if (sub_ === 'stop') {
@@ -415,6 +423,11 @@ function dispatchRecord(sub_: string, argv: string[]): Dispatch {
     return { method: 'recordStop', params: { save: save === undefined ? undefined : resolveFlowRef(save) } };
   }
   throw new UsageError(`unknown "record ${sub_}"\nusage: ${USAGE['record start']}\n       ${USAGE['record stop']}`);
+}
+
+/** What a whole flow or routine may take. */
+function runLimitMs(): number {
+  return Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000;
 }
 
 function dispatchFlow(sub_: string, argv: string[]): Dispatch {
@@ -451,6 +464,11 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
         params: parseKeyValues(list(values.param), '--param'),
       },
     };
+  }
+  if (sub_ === 'check') {
+    const { values, positionals } = sub(argv, { param: { type: 'string', multiple: true } });
+    const file = flowFileFor(requirePositional(positionals, 0, 'file', USAGE['flow check'] ?? ''));
+    return { method: 'flowCheck', params: { file: resolvePath(file), params: parseKeyValues(list(values.param), '--param') } };
   }
   if (sub_ === 'link') {
     const { values, positionals } = sub(argv, {
@@ -1065,26 +1083,27 @@ async function main(): Promise<void> {
       const result = await routines.dispatchRoutine(routine, parseKeyValues(list(values.param), '--param') ?? {}, runSession, {
         engine: engine as EngineChoice,
         callFn: call,
-        timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000,
+        timeoutMs: runLimitMs(),
       });
       printResult(runSession, command, json, result);
-      if ((result.data as { ok?: boolean } | null)?.ok === false) process.exitCode = 1;
+      process.exitCode = runExitCode(result.data);
       return;
     } else {
       target = dispatch(command, args);
     }
     const method: RpcMethod = target.method;
-    // A whole flow is given the time a routine is: the daemon would go on writing after the caller gave up.
-    const wholeFlow = method === 'flowRun' || method === 'flowLink' || method === 'steps';
+    // A whole flow is given the time a routine is, and the daemon stops it when that runs out.
+    const run = timedRun(Number(process.env.RASTRO_CALL_TIMEOUT_MS) || runLimitMs());
+    if (method === 'flowRun' || method === 'flowCheck') Object.assign(target.params, run.params);
     if (method === 'wait' && actionTimeoutMs !== undefined) target.params.timeoutMs = actionTimeoutMs;
     // A wait may be longer than the time any other call is given.
     const waiting = method === 'wait' ? Number(target.params.timeoutMs ?? target.params.ms ?? 0) : 0;
-    const callOptions: CallOptions =
-      waiting > 60_000 ? { timeoutMs: waiting + 60_000 } : wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {};
+    const wholeFlow = method === 'flowRun' || method === 'flowCheck' || method === 'flowLink' || method === 'steps';
+    const callOptions: CallOptions = waiting > 60_000 ? { timeoutMs: waiting + 60_000 } : wholeFlow ? run.opts : {};
     if (actionTimeoutMs !== undefined) callOptions.actionTimeoutMs = actionTimeoutMs;
     const result = await call(session, method, target.params, callOptions);
     printResult(session, command, json, result);
-    if ((result.data as { ok?: boolean } | null)?.ok === false) process.exitCode = 1;
+    process.exitCode = runExitCode(result.data);
   } catch (err) {
     process.exitCode = printError(err, json);
   }

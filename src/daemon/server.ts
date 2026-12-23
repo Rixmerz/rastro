@@ -201,7 +201,7 @@ export async function runDaemon(
       } finally {
         hooks.setCall?.(undefined);
       }
-      socket.write(`${JSON.stringify(response)}\n`);
+      if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
     }
 
     function resetIdle(ms = borrowedIdleMs): void {
