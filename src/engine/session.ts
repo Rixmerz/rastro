@@ -171,6 +171,8 @@ export class Session {
   uploadDirs: string[];
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
+  /** No write leaves, whatever the allowlist says: the caller of the run in progress is gone. */
+  writesHeld = false;
   /** Set by a flood: why a GET must not be sent, or undefined. */
   denyGet?: (url: string) => string | undefined;
   /** Screen-size emulation every tab gets, new ones and relaunches included. */
@@ -688,7 +690,7 @@ export class Session {
     }
 
     const body = postDataOf(request);
-    if (!hostAllowed(host, this.allowWrite)) {
+    if (this.writesHeld || !hostAllowed(host, this.allowWrite)) {
       const contentType = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
       this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host, body, contentType));
       await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });

@@ -384,18 +384,18 @@ test('bundleToLocator prefers role+name', () => {
 });
 
 test('bundleToLocator falls back through label, testId, placeholder, text, css, id', () => {
-  expect(bundleToLocator({ label: 'Email' })).toBe(`page.getByLabel("Email")`);
+  expect(bundleToLocator({ label: 'Email' })).toBe(`page.getByLabel("Email", { exact: true })`);
   expect(bundleToLocator({ testId: 'submit' })).toBe(`page.getByTestId("submit")`);
-  expect(bundleToLocator({ placeholder: 'Search' })).toBe(`page.getByPlaceholder("Search")`);
+  expect(bundleToLocator({ placeholder: 'Search' })).toBe(`page.getByPlaceholder("Search", { exact: true })`);
   expect(bundleToLocator({ text: 'Hello' })).toBe(`page.getByText("Hello", { exact: true })`);
   expect(bundleToLocator({ css: '.btn' })).toBe(`page.locator(".btn")`);
-  expect(bundleToLocator({ id: 'submit' })).toBe(`page.locator("#submit")`);
+  expect(bundleToLocator({ id: 'submit' })).toBe(`page.locator("[id=\\"submit\\"]")`);
 });
 
-test('bundleToLocator wraps a frame target in frameLocator', () => {
+test('bundleToLocator looks a frame target up by the address the frame has', () => {
   const locator = bundleToLocator({ role: 'button', name: 'Pay', frame: 'https://pay.example.com/checkout' });
   expect(locator).toBe(
-    `page.frameLocator("iframe[src*=\\"pay.example.com/checkout\\"]").getByRole("button", { name: "Pay", exact: true })`,
+    `(await frameAt(page, "https://pay.example.com/checkout")).getByRole("button", { name: "Pay", exact: true })`,
   );
 });
 
@@ -450,7 +450,7 @@ test('flowToPlaywright exports if/else as a conditional block', () => {
     ],
   };
   const spec = flowToPlaywright(flow);
-  expect(spec).toContain(`if (await page.getByText("Aceptar cookies").first().isVisible()) {`);
+  expect(spec).toContain(`if ((await page.getByText("Aceptar cookies").filter({ visible: true }).first().waitFor({ timeout: 1000 }).then(() => true, () => false))) {`);
   expect(spec).toContain(`page.getByRole("button", { name: "Aceptar", exact: true })`);
   expect(spec).toContain('} else {');
   expect(spec).toContain(`page.getByRole("button", { name: "Rechazar", exact: true })`);
@@ -520,7 +520,7 @@ test('importChromeRecording converts navigate + change + click + keyDown', () =>
     ],
   };
 
-  const flow = importChromeRecording(recording);
+  const { flow } = importChromeRecording(recording);
   expect(flow.name).toBe('Login recording');
   expect(flow.steps[0]).toMatchObject({ open: 'https://app.test/login' });
   expect(flow.steps[1]).toMatchObject({ fill: { css: '#email' }, value: 'a@b.com' });
@@ -581,7 +581,7 @@ test('a recorded file pick becomes a parameter, never the browser placeholder pa
 
   const raw = flow.steps[0] as unknown as { upload: unknown; value: string };
   expect(stepKind(flow.steps[0]!)).toBe('upload');
-  expect(raw.value).toBe('{{archivo}}');
+  expect(raw.value).toBe('{{file}}');
   expect(stringifyFlow(flow)).not.toContain('fakepath');
-  expect(flow.params?.archivo?.description).toContain('Instrucciones.pdf');
+  expect(flow.params?.file?.description).toContain('Instrucciones.pdf');
 });

@@ -84,6 +84,10 @@ export async function runDaemon(
   let idleTimer: ReturnType<typeof setTimeout>;
   let queue = Promise.resolve();
   let shuttingDown = false;
+  /** The client whose request is being handled right now. */
+  let serving: Socket | undefined;
+  // Optional: only the real engine runs things long enough to need it.
+  const runs = engine as { stopRun?: (reason: string) => void; resumeRuns?: () => void };
 
   await new Promise<void>((resolveListen, rejectListen) => {
     const server: Server = createServer((socket: Socket) => {
@@ -101,6 +105,10 @@ export async function runDaemon(
           }
         }
       });
+      // The caller gave up on an answer: nothing more may be written in its name.
+      socket.on('close', () => {
+        if (serving === socket) runs.stopRun?.('the caller stopped waiting');
+      });
       socket.on('error', (err) => logLine(logPath, `socket error: ${String(err)}`));
     });
 
@@ -114,7 +122,13 @@ export async function runDaemon(
           logLine(logPath, `bad request: ${String(err)}`);
           return;
         }
+        if (socket.destroyed) {
+          logLine(logPath, `dropped ${request.method}: the caller left before its turn`);
+          return;
+        }
         let response: RpcResponse;
+        serving = socket;
+        runs.resumeRuns?.();
         try {
           if (request.method === 'close') {
             const result = await engine.close(request.params);
@@ -137,8 +151,10 @@ export async function runDaemon(
         } catch (err) {
           response = scrub(engine, errorResponse(request.id, err));
           logLine(logPath, scrub(engine, `error handling ${request.method}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`));
+        } finally {
+          serving = undefined;
         }
-        socket.write(`${JSON.stringify(response)}\n`);
+        if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
       });
     }
 

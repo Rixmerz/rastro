@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
+import { timedRun } from '../daemon/client.ts';
 import { navigationHosts } from '../flow/format.ts';
 import { CookieJar } from '../link/jar.ts';
 import { isWriteRequest, type Recipe } from '../link/recipe.ts';
@@ -34,6 +35,7 @@ export type CallFn = (
 export interface DispatchOptions {
   engine: EngineChoice;
   callFn: CallFn;
+  /** What the run itself may take; its caller waits a little longer. */
   timeoutMs: number;
   fetchImpl?: typeof fetch;
 }
@@ -179,7 +181,8 @@ export async function dispatchRoutine(
     fellBack = http.reason ?? 'unknown error';
   }
 
-  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params }, { timeoutMs: opts.timeoutMs });
+  const run = timedRun(opts.timeoutMs);
+  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params, ...run.params }, run.opts);
   if (fellBack === undefined) return browser;
   const data = browser.data as RoutineResult | null;
   if (!data) return browser;

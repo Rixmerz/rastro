@@ -6,27 +6,38 @@
 // `ref`.
 
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { ensurePrivateDir } from '../core/paths.ts';
-import { basename } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { z } from 'zod';
-import type { Frame, Page } from 'playwright-core';
-import type { ActionRecord, LocatorBundle, RequestRecord, RpcResult } from '../core/types.ts';
+import type { Page } from 'playwright-core';
+import type { ActionRecord, EventBucket, RequestRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import { actionsToFlow, parseFlow, stringifyFlow, type Flow, type FlowStep } from '../flow/format.ts';
-import { flowToPlaywright } from '../flow/export-playwright.ts';
+import { ensurePrivateDir } from '../core/paths.ts';
+import { toNavigableUrl } from '../core/target.ts';
+import { buildSummary } from '../format/summary.ts';
+import { quote } from '../format/text.ts';
+import { denyUrl } from '../flood/policy.ts';
+import { actionsToFlow, navigationHosts, parseFlow, stepKind, stringifyFlow, type Flow, type FlowStep } from '../flow/format.ts';
+import { CheckWalk, formatCheck, standInFor, type FlowCheck } from '../flow/check.ts';
+import { exportNotes, flowToPlaywright } from '../flow/export-playwright.ts';
+import { mergeGestures, type GestureNote } from '../flow/gestures.ts';
 import { importChromeRecording } from '../flow/import-chrome.ts';
-import { installRastroCapture } from '../flow/capture-script.ts';
-import { runFlow, type FlowRunnerCore } from '../flow/runner.ts';
+import type { CapturedEvent } from '../flow/capture-script.ts';
+import { evaluateCondition, runFlow, type FlowRunnerCore } from '../flow/runner.ts';
+import { isCallerParam, isRequired, validateFlowParams } from '../routines/params.ts';
 import { contentHash, markVerified } from '../routines/state.ts';
 import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
-import { formatOutputs } from '../routines/result.ts';
+import { formatOutputs, formatWrites } from '../routines/result.ts';
+import { GestureCapture } from './capture.ts';
+import { waitForPendingSave, withTimeLimit, writesSince } from './run-writes.ts';
 import type { EngineCore } from './engine.ts';
 
+const ParamsSchema = z.record(z.string(), z.string()).optional();
 const RecordStartSchema = z.object({
   url: z.string().optional(),
   continue: z.string().optional(),
   at: z.number().optional(),
+  params: ParamsSchema,
 });
 const RecordStopSchema = z.object({ save: z.string().optional() });
 const FlowSaveSchema = z.object({
@@ -38,8 +49,10 @@ const FlowSaveSchema = z.object({
 const FlowRunSchema = z.object({
   file: z.string(),
   from: z.number().optional(),
-  params: z.record(z.string(), z.string()).optional(),
+  params: ParamsSchema,
+  limitMs: z.number().positive().optional(),
 });
+const FlowCheckSchema = z.object({ file: z.string(), params: ParamsSchema, limitMs: z.number().positive().optional() });
 const FlowExportSchema = z.object({ file: z.string(), out: z.string().optional(), format: z.literal('playwright') });
 const FlowImportSchema = z.object({ file: z.string(), out: z.string() });
 
@@ -55,56 +68,10 @@ function renumberSteps(steps: FlowStep[]): FlowStep[] {
   return steps.map((step, i) => ({ ...step, id: `s${i + 1}` }));
 }
 
-function hostOf(url: string): string | undefined {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Depth-first search for the first `open`/`goto` step's host, used to size
- * the write-guard allowlist when auto-launching a session that has no
- * `url` of its own to go by (a `continue`d recording). */
-function firstNavigationHost(steps: FlowStep[]): string | undefined {
-  for (const step of steps) {
-    const raw = step as unknown as Record<string, unknown>;
-    if (typeof raw['open'] === 'string') return hostOf(raw['open']);
-    if (typeof raw['goto'] === 'string') return hostOf(raw['goto']);
-    for (const branch of ['then', 'else'] as const) {
-      if (Array.isArray(raw[branch])) {
-        const host = firstNavigationHost(raw[branch] as FlowStep[]);
-        if (host) return host;
-      }
-    }
-  }
-  return undefined;
-}
-
 function attributedByAction(core: FlowRunnerCore, actions: ActionRecord[]): Map<number, RequestRecord[]> {
   const map = new Map<number, RequestRecord[]>();
   for (const action of actions) map.set(action.id, core.store.requests({ actionId: action.id }));
   return map;
-}
-
-interface CapturedEvent {
-  kind: string;
-  bundle: LocatorBundle;
-  value?: string;
-  isPassword: boolean;
-  ts: number;
-}
-
-/** Whether the page can reach into this frame, asked from the page's side: a
- * frame it can script is as trustworthy as the page itself. A frame's own URL
- * proves nothing (a sandboxed one keeps it and is still foreign). */
-async function pageReaches(frame: Frame): Promise<boolean> {
-  try {
-    if (frame.parentFrame() !== frame.page().mainFrame()) return false;
-    return await (await frame.frameElement()).evaluate((el) => (el as HTMLIFrameElement).contentDocument !== null);
-  } catch {
-    return false;
-  }
 }
 
 /** Overwriting someone's edits leaves them no way back: the previous text stays next to the new one. */
@@ -114,28 +81,65 @@ export function keepPrevious(file: string, next: string): string | undefined {
   return `the previous version is in ${file}.bak`;
 }
 
-const CAPTURE_KIND_MAP: Record<string, ActionRecord['kind']> = {
-  click: 'click',
-  select: 'select',
-  check: 'check',
-  uncheck: 'uncheck',
-  fill: 'fill',
-  press: 'press',
-  submit: 'submit',
-  upload: 'upload',
-};
+/** Writes a flow without touching the permissions of a folder that was already there. */
+function writeFlowFile(file: string, text: string): string | undefined {
+  if (!existsSync(dirname(file))) ensurePrivateDir(dirname(file));
+  const kept = keepPrevious(file, text);
+  writeFileSync(file, text, { mode: 0o600 });
+  return kept;
+}
+
+function expandHome(path: string): string {
+  return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path;
+}
+
+/** `allowUpload` of a manifest as the absolute directories the session wants. */
+export function uploadDirsOf(dirs: string[] | undefined): string[] {
+  return (dirs ?? []).map((d) => resolve(expandHome(d)));
+}
+
+/**
+ * Runs `fn` under other write and upload lists and puts the session's own back
+ * whatever happens: `open` on a live session replaces them.
+ */
+export async function withLists<T>(core: EngineCore, lists: { allowWrite: string[]; allowUpload: string[] }, fn: () => Promise<T>): Promise<T> {
+  const session = core.session;
+  const previous = session ? { allowWrite: [...session.allowWrite], allowUpload: session.uploadDirs.slice(1) } : { allowWrite: [], allowUpload: [] };
+  await core.open(lists);
+  try {
+    return await fn();
+  } finally {
+    core.session?.applyOptions(previous);
+  }
+}
+
+type Gesture = Exclude<CapturedEvent, { kind: 'missed' }>;
+
+/** One recording, from its start until it is saved. */
+interface Recording {
+  name: string;
+  /** The flow being continued, the steps kept from it and where it lives. */
+  from?: { flow: Flow; steps: FlowStep[]; file: string };
+  /** The recorded actions in order, the initial `open` included. */
+  ids: number[];
+  notes: Map<number, GestureNote>;
+  gestures: number;
+  /** What a flow cannot carry, and how often it happened. */
+  missed: Map<string, number>;
+  capture: GestureCapture | undefined;
+}
+
+/** How long a stop waits for the answers its steps expect. */
+const PENDING_ANSWER_MS = 3000;
 
 export class FlowController {
   private readonly core: EngineCore;
-  private bindingInstalled = false;
-  private capturing = false;
-  private captureQueue: Promise<void> = Promise.resolve();
-  private recordedIds: number[] = [];
-  private framed = 0;
-  private continuedFlow: Flow | undefined;
-  private continuedSteps: FlowStep[] = [];
-
-  private lastHumanActionId: number | undefined;
+  private active: Recording | undefined;
+  /** Stopped, but not written anywhere yet. */
+  private unsaved: Recording | undefined;
+  private queue: Promise<void> = Promise.resolve();
+  private waiting = 0;
+  private last: { id: number; tabId: string } | undefined;
 
   constructor(core: EngineCore) {
     this.core = core;
@@ -146,22 +150,31 @@ export class FlowController {
   async recordStart(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(RecordStartSchema, rawParams);
     const headed = process.env.RASTRO_RECORD_HEADLESS !== '1';
-
-    this.continuedFlow = undefined;
-    this.continuedSteps = [];
-    if (params.continue) {
-      this.continuedFlow = parseFlow(readFileSync(params.continue, 'utf8'));
-      const at = params.at ?? this.continuedFlow.steps.length + 1;
-      this.continuedSteps = this.continuedFlow.steps.slice(0, Math.max(0, at - 1));
+    if (this.active && this.active.gestures > 0) {
+      throw new RastroError(`a recording with ${this.active.gestures} gestures is still going`, 'finish it first: rastro record stop --save <name>');
     }
+
+    const recording: Recording = { name: 'recorded', ids: [], notes: new Map(), gestures: 0, missed: new Map(), capture: undefined };
+    let values: Record<string, string> = {};
+    if (params.continue !== undefined) {
+      const flow = readFlow(params.continue);
+      const at = params.at ?? flow.steps.length + 1;
+      if (at < 1 || at > flow.steps.length + 1) throw new RastroError(`no step ${at}: the flow has ${flow.steps.length}`);
+      recording.name = flow.name;
+      recording.from = { flow, steps: flow.steps.slice(0, at - 1), file: params.continue };
+      values = validateFlowParams({ ...flow, tool: undefined }, params.params);
+    } else if (params.params && Object.keys(params.params).length > 0) {
+      throw new RastroError('--param only goes with --continue');
+    }
+    const url = params.url === undefined ? undefined : toNavigableUrl(params.url);
 
     if (!this.core.session) {
       // Recording is an intentional, human-driven session: allow writes to
       // the host being recorded, the same reasoning as the flow runner's
       // auto-launch (see runner.ts). The host comes from `url` when given,
-      // else from the continued flow's own first navigation.
-      const host = params.url ? hostOf(params.url) : firstNavigationHost(this.continuedSteps);
-      await this.core.open({ headed, allowWrite: host ? [host] : [] });
+      // else from the continued flow's own navigations.
+      const hosts = url !== undefined ? [new URL(url).hostname] : navigationHosts(recording.from?.steps ?? [], values).slice(0, 1);
+      await this.core.open({ headed, allowWrite: hosts });
     } else if (headed) {
       // A session opened earlier is headless, and a human cannot drive what
       // they cannot see. Switching costs a relaunch (headed is a property of
@@ -170,20 +183,21 @@ export class FlowController {
       await this.core.open({ headed });
     }
 
-    this.recordedIds = [];
-    this.framed = 0;
-    this.lastHumanActionId = undefined;
-    if (params.url) {
+    const dropped = this.unsaved;
+    await this.active?.capture?.stop();
+    this.active = undefined;
+    this.last = undefined;
+    if (url !== undefined) {
       // The initial navigation is "the first action recorded after start"
       // (recordStop's contract): a flow saved from this session needs it to
       // be able to open the page on its own when run standalone later.
-      const openRes = await this.core.open({ url: params.url });
+      const openRes = await this.core.open({ url });
       const openId = (openRes.data as { action: number } | null)?.action;
-      if (openId !== undefined) this.recordedIds.push(openId);
+      if (openId !== undefined) recording.ids.push(openId);
     }
 
-    if (this.continuedSteps.length > 0) {
-      const result = await runFlow({ core: this.core }, { ...this.continuedFlow!, steps: this.continuedSteps }, {});
+    if (recording.from && recording.from.steps.length > 0) {
+      const result = await runFlow({ core: this.core }, { ...recording.from.flow, steps: recording.from.steps }, { params: values });
       if (!result.ok) throw new RastroError(`continue failed: ${result.reason ?? 'unknown error'}`, 'fix the flow before continuing');
       // A prefix `fill` step leaves the field focused without blurring it;
       // left alone, that field fires its `change` event whenever the human
@@ -196,173 +210,199 @@ export class FlowController {
         .catch(() => {});
     }
 
-    await this.installCapture();
-    this.capturing = true;
-    return { text: 'recording started', data: null };
+    await this.core.ensureAlive();
+    recording.capture = new GestureCapture(this.core.session!.context, (event, page) => this.take(recording, event, page));
+    await recording.capture.start();
+    this.active = recording;
+    this.unsaved = undefined;
+    const lines = ['recording started'];
+    if (recording.from) lines.push(`continuing ${recording.from.file} after step ${recording.from.steps.length}`);
+    if (dropped) lines.push(`the previous recording (${dropped.gestures} gestures) was never saved and is gone`);
+    return { text: lines.join('\n'), data: null };
   }
 
   async recordStop(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(RecordStopSchema, rawParams);
-    // Drain first: gestures made before the stop are still queued behind a quiet-wait.
-    await this.captureQueue;
-    this.capturing = false;
+    const recording = this.active ?? this.unsaved;
+    if (!recording) throw new RastroError('nothing is being recorded', 'rastro record start <url>');
+    if (this.active) {
+      // The text still in a field and the gestures already made are part of
+      // the recording; what comes after this line is not.
+      await recording.capture?.stop();
+      await this.queue;
+      await this.answersOf(recording.ids);
+      this.active = undefined;
+      this.unsaved = recording;
+    }
 
-    const actions = this.recordedIds
-      .map((id) => this.core.store.getAction(id))
-      .filter((a): a is ActionRecord => a !== null);
-    const name = this.continuedFlow?.name ?? 'recorded';
-    const captured = actionsToFlow(name, actions, attributedByAction(this.core, actions));
+    const { flow, captured } = this.flowOf(recording);
+    const target = params.save ?? recording.from?.file;
+    const lines = [`recorded ${captured} steps`];
+    if (recording.gestures === 0) lines.push('warning: no gesture was recorded');
+    if (recording.missed.size > 0) {
+      const what = [...recording.missed].map(([name, n]) => (n > 1 ? `${name} (${n} times)` : name));
+      lines.push(`warning: the flow is incomplete, this has no step: ${what.join(', ')}`);
+    }
 
-    const steps = renumberSteps([...this.continuedSteps, ...captured.steps]);
-    const mergedParams = { ...(this.continuedFlow?.params ?? {}), ...(captured.params ?? {}) };
-    const flow: Flow = { name, steps };
-    // Continuing a routine must not strip the manifest that makes it one.
-    if (this.continuedFlow?.tool) flow.tool = this.continuedFlow.tool;
-    if (Object.keys(mergedParams).length > 0) flow.params = mergedParams;
-
+    // Overwriting a flow with less than it had is how a recording destroys one.
+    const nothingNew = flow.steps.length === 0 || (recording.from !== undefined && captured === 0);
     let savedPath: string | undefined;
-    if (params.save) {
-      ensurePrivateDir(dirname(params.save));
-      writeFileSync(params.save, stringifyFlow(flow), { mode: 0o600 });
-      savedPath = params.save;
+    if (target === undefined) {
+      if (flow.steps.length > 0) lines.push('not saved yet: rastro record stop --save <name>');
+    } else if (nothingNew) {
+      lines.push(`nothing to save${existsSync(target) ? `: ${target} is as it was` : ''}`);
+      this.unsaved = undefined;
+    } else {
+      const kept = writeFlowFile(target, stringifyFlow(flow));
+      savedPath = target;
+      lines.push(`saved to ${target}`, ...(kept ? [kept] : []));
+      const secrets = Object.entries(flow.params ?? {}).filter(([, def]) => def.secret && def.from === undefined).map(([n]) => n);
+      if (secrets.length > 0) lines.push(`secret params to pass at run time: ${secrets.join(', ')}`);
+      this.unsaved = undefined;
     }
-
-    const stepCount = captured.steps.length;
-    this.recordedIds = [];
-    this.continuedFlow = undefined;
-    this.continuedSteps = [];
-
-    const text = `recorded ${stepCount} steps` + (this.framed > 0 ? `\nwarning: ${this.framed} gestures inside an iframe were NOT recorded: the flow is incomplete` : '') + (savedPath ? `\nsaved to ${savedPath}` : '');
-    return { text, data: { steps: stepCount, file: savedPath ?? null } };
+    return { text: lines.join('\n'), data: { steps: captured, file: savedPath ?? null } };
   }
 
-  private async installCapture(): Promise<void> {
-    const session = this.core.session;
-    if (!session) return;
+  private flowOf(recording: Recording): { flow: Flow; captured: number } {
+    const actions = recording.ids.map((id) => this.core.store.getAction(id)).filter((a): a is ActionRecord => a !== null);
+    const merged = mergeGestures(actions, attributedByAction(this.core, actions), recording.notes);
+    const captured = actionsToFlow(recording.name, merged.actions, merged.attributed, { exposes: (t) => this.exposes(t) });
 
-    if (!this.bindingInstalled) {
-      // S9: a hostile cross-origin iframe can call an exposed binding too;
-      // only trust gestures reported from the page's own top-level frame.
-      await session.context.exposeBinding('__rastroCapture', (source, event: unknown) => {
-        const captured = event as CapturedEvent;
-        const inFrame = source.frame !== source.page.mainFrame();
-        const trusted = inFrame ? pageReaches(source.frame) : Promise.resolve(true);
-        if (inFrame) captured.bundle.frame = source.frame.url();
-        // When the gesture happened, on the session clock. The page's clock and
-        // this one are the same machine's; a lag that makes no sense (a remote
-        // browser) falls back to the arrival.
-        const lag = Date.now() - captured.ts;
-        const at = this.core.now() - (lag >= 0 && lag < 10_000 ? lag : 0);
-        // Capture events are serialized through this queue in arrival order
-        // (each `.then()` waits for the previous handler, including its full
-        // `runAction` call), so `handleCaptureEvent` sees them one at a time.
-        this.captureQueue = this.captureQueue.then(async () => {
-          if (await trusted) await this.handleCaptureEvent(captured, source.page, at);
-          else this.framed += 1;
-        }).catch(() => {});
-      });
-      await session.context.addInitScript(installRastroCapture);
-      // R15: `addInitScript` can lose the race with a popup's very first
-      // navigation (the same CDP-attach timing gap noted for the recorder),
-      // leaving a freshly opened tab without a working listener even though
-      // `installCapture`'s own per-tab loop below only ever covers tabs that
-      // already existed. Reapply on every navigation of every tab opened
-      // from here on — safe to repeat, since `installRastroCapture` re-arms
-      // (tears down and re-adds) rather than skipping when already run.
-      session.context.on('page', (page) => {
-        const install = (): void => {
-          void page.evaluate(installRastroCapture).catch(() => {});
-        };
-        install();
-        page.on('domcontentloaded', install);
-      });
-      this.bindingInstalled = true;
-    }
-
-    for (const tab of session.allTabs()) {
-      for (const frame of tab.page.frames()) await frame.evaluate(installRastroCapture).catch(() => {});
-    }
+    const steps = renumberSteps([...(recording.from?.steps ?? []), ...captured.steps]);
+    const params = { ...captured.params, ...recording.from?.flow.params };
+    const flow: Flow = { name: recording.name, steps };
+    // Continuing a routine must not strip the manifest that makes it one.
+    if (recording.from?.flow.tool) flow.tool = recording.from.flow.tool;
+    if (recording.from?.flow.onBlocked) flow.onBlocked = recording.from.flow.onBlocked;
+    if (Object.keys(params).length > 0) flow.params = params;
+    return { flow, captured: captured.steps.length };
   }
 
-  private async handleCaptureEvent(event: CapturedEvent, sourcePage: Page, at: number): Promise<void> {
-    if (!this.capturing) return;
-    const kind = CAPTURE_KIND_MAP[event.kind];
-    if (!kind) return;
+  /** Whether a text carries a secret typed in this session. Very short ones are left alone: they are in every text. */
+  private exposes(text: string): boolean {
+    return this.core.secrets.has(text) || (text.length >= 6 && this.core.secrets.mask(text) !== text);
+  }
 
-    const targetName =
-      event.bundle.label ?? event.bundle.name ?? event.bundle.text ?? event.bundle.placeholder ?? event.bundle.testId ?? '';
+  /** A step expects the answer of its requests, and the last ones can still be on their way. */
+  private async answersOf(ids: number[]): Promise<void> {
+    const deadline = Date.now() + PENDING_ANSWER_MS;
+    const pending = (): boolean => ids.some((id) => this.core.store.requests({ actionId: id }).some((r) => r.status === undefined && r.failed === undefined));
+    while (pending() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  }
 
-    // S9: never trust the page's own `isPassword` flag to decide masking —
-    // recheck against the resolved bundle's `inputType`, which the capture
-    // script derives from the element's actual `type` attribute.
-    const secret = event.bundle.inputType === 'password';
+  /** Runs as the gesture arrives; handling it can wait for the ones before it. */
+  private take(recording: Recording, event: CapturedEvent, page: Page): void {
+    if (event.kind === 'missed') {
+      recording.missed.set(event.what, (recording.missed.get(event.what) ?? 0) + 1);
+      return;
+    }
+    // When it happened, on the session clock. The page's clock and this one
+    // are the same machine's; a lag that makes no sense falls back to now.
+    const lag = Date.now() - event.ts;
+    const at = this.core.now() - (lag >= 0 && lag < 10_000 ? lag : 0);
+    recording.gestures += 1;
+    this.waiting += 1;
+    // One at a time and in order of arrival, each with its whole `runAction`.
+    this.queue = this.queue.then(async () => {
+      this.waiting -= 1;
+      try {
+        await this.handleGesture(recording, event, page, at);
+      } catch {
+        // Its tab closed or the browser went away: the gesture still happened.
+        this.noteGesture(recording, event, this.core.session?.tabIdForPage(page) ?? this.last?.tabId ?? this.core.session?.activeTabId ?? 't1', at);
+      }
+    });
+  }
 
+  private async handleGesture(recording: Recording, event: Gesture, page: Page, at: number): Promise<void> {
     // R15: record the gesture against the tab it actually came from, not
     // whatever tab happens to be "active" (e.g. a popup opened mid-flow).
     const session = this.core.session;
-    const tabId = session?.tabIdForPage(sourcePage);
-    const previousActiveTabId = session?.activeTabId;
-    if (session && tabId !== undefined && tabId !== session.activeTabId) session.activeTabId = tabId;
+    const tabId = session?.tabIdForPage(page);
+    if (!session || tabId === undefined) throw new Error('the tab is gone');
+    const previousActiveTabId = session.activeTabId;
+    session.activeTabId = tabId;
 
-    const prevActionId = this.lastHumanActionId;
     let result: RpcResult;
     try {
       result = await this.core.runAction({
-        kind,
+        kind: event.kind,
         source: 'human',
-        target: event.bundle,
-        targetName,
+        ...(event.bundle.css !== undefined ? { target: event.bundle } : {}),
+        targetName: targetNameOf(event),
         value: event.value,
-        secret,
+        secret: event.secret,
+        startedAt: at,
+        // R4: the next gesture closes this one's window, so a burst of clicks
+        // does not cost a quiet wait each.
+        cut: () => this.waiting > 0,
         perform: async () => {},
       });
     } finally {
-      if (session && previousActiveTabId !== undefined) session.activeTabId = previousActiveTabId;
+      if (session.tab(previousActiveTabId)) session.activeTabId = previousActiveTabId;
     }
-
     const id = (result.data as { action: number } | null)?.action;
-    if (id === undefined) return;
-    this.recordedIds.push(id);
-
-    // R4: a new capture event closes the previous human action's window
-    // immediately. `action.t0` reflects when this queue *got around* to
-    // starting the action's `runAction` call, which can be seconds after
-    // the gesture actually happened on the page if an earlier action's
-    // quiet-wait was still running (a fast fill-then-click lands both
-    // events' DOM notifications before the fill's own window closes). The
-    // page's own clock (`event.ts`) does not have that lag, so it's used
-    // to recover each event's real arrival order and reassign anything
-    // that happened at or after this event away from the previous action.
-    this.core.store.updateAction(id, { t0: at });
-    if (prevActionId !== undefined) this.closePreviousWindow(prevActionId, id, at);
-    this.lastHumanActionId = id;
+    if (id !== undefined) this.settle(recording, event, id, tabId, at);
   }
 
-  /** Reassigns anything still attributed to `fromId` that happened at or
-   * after `cutoff` to `toId` instead — the effect of ending `fromId`'s
-   * window right when the next human gesture arrived. */
-  private closePreviousWindow(fromId: number, toId: number, cutoff: number): void {
-    for (const req of this.core.store.requests({ actionId: fromId })) {
-      if (req.t >= cutoff) this.core.store.setRequestAttribution(req.id, toId, 'attributed');
-    }
-    for (const ev of this.core.store.events({ actionId: fromId })) {
-      if (ev.t >= cutoff) this.core.store.setEventAttribution([ev.id], toId, 'attributed');
-    }
+  /** A gesture whose page is gone, kept without looking at what it caused. */
+  private noteGesture(recording: Recording, event: Gesture, tabId: string, at: number): void {
+    const id = this.core.store.nextActionId();
+    this.core.store.addAction({
+      id, source: 'human', kind: event.kind, tabId, targetName: targetNameOf(event), secret: event.secret,
+      t0: at, t1: at, urlBefore: event.url, urlAfter: event.url,
+      ...(event.bundle.css !== undefined ? { target: event.bundle } : {}),
+      ...(event.value !== undefined ? { value: event.value } : {}),
+    });
+    this.settle(recording, event, id, tabId, at);
+  }
 
-    // A navigation is a fact recorded on the action itself (`urlAfter`), not
-    // an event in the store: `fromId`'s `runAction` call didn't read the
-    // page's URL until its own (overlapped) quiet-wait resolved, by which
-    // point the click had already navigated — so it wrongly carries that
-    // navigation as its own, while `toId` (whose "before" snapshot already
-    // saw the post-navigation URL, since it started even later) shows no
-    // change at all. Move the transition to the action that actually caused
-    // it.
-    const from = this.core.store.getAction(fromId);
-    const to = this.core.store.getAction(toId);
-    if (from?.urlAfter !== undefined && from.urlAfter !== from.urlBefore && to && to.urlBefore === to.urlAfter) {
-      this.core.store.updateAction(fromId, { urlAfter: from.urlBefore });
-      this.core.store.updateAction(toId, { urlBefore: from.urlBefore, urlAfter: from.urlAfter });
+  private settle(recording: Recording, event: Gesture, id: number, tabId: string, at: number): void {
+    recording.ids.push(id);
+    if (event.detail !== undefined) recording.notes.set(id, { detail: event.detail });
+    // `runAction` read the address when it got around to this gesture, which
+    // can be after the page moved on; the gesture carries the one it was made on.
+    const { store } = this.core;
+    store.updateAction(id, { urlBefore: event.url });
+    const previous = this.last;
+    this.last = { id, tabId };
+    if (previous) {
+      this.closeWindow(previous.id, id, at);
+      if (previous.tabId === tabId) store.updateAction(previous.id, { urlAfter: event.url });
+      this.resummarize(previous.id);
     }
+    this.resummarize(id);
+  }
+
+  /** R4: what happened at or after the next gesture is that gesture's, even if
+   * the previous one's window was still open. */
+  private closeWindow(fromId: number, toId: number, cutoff: number): void {
+    const { store } = this.core;
+    for (const req of store.requests({ actionId: fromId })) {
+      if (req.t >= cutoff) store.setRequestAttribution(req.id, toId, 'attributed');
+    }
+    const late = store.events({ actionId: fromId }).filter((ev) => ev.t >= cutoff && ev.type !== 'action_start' && ev.type !== 'action_end');
+    if (late.length > 0) store.setEventAttribution(late.map((ev) => ev.id), toId, 'attributed');
+  }
+
+  /** The line `history` prints, after the effects have moved. */
+  private resummarize(id: number): void {
+    const { store } = this.core;
+    const action = store.getAction(id);
+    if (!action?.summary) return;
+    const mine = <T extends { bucket: EventBucket | null }>(r: T): boolean => r.bucket === 'attributed';
+    const { hiddenBackground, hiddenUnattributed, newElements, blocked } = action.summary;
+    store.updateAction(id, {
+      summary: buildSummary({
+        action,
+        attributedRequests: store.requests({ actionId: id }).filter(mine),
+        attributedEvents: store.events({ actionId: id }).filter(mine),
+        hiddenBackground,
+        hiddenUnattributed,
+        newElements,
+        ...(blocked !== undefined ? { blocked } : {}),
+      }),
+    });
   }
 
   // --- flow file operations ------------------------------------------------
@@ -371,52 +411,167 @@ export class FlowController {
     const params = parse(FlowSaveSchema, rawParams);
     const actions = this.core.store.actions({ from: params.from, to: params.to });
     const name = params.name ?? basename(params.file).replace(/\.ya?ml$/i, '');
-    const flow = actionsToFlow(name, actions, attributedByAction(this.core, actions));
-    ensurePrivateDir(dirname(params.file));
-    const kept = keepPrevious(params.file, stringifyFlow(flow));
-    writeFileSync(params.file, stringifyFlow(flow), { mode: 0o600 });
+    const flow = actionsToFlow(name, actions, attributedByAction(this.core, actions), { exposes: (t) => this.exposes(t) });
+    if (flow.steps.length === 0) throw new RastroError('there is nothing to save: no action in that range makes a step', 'rastro history');
+    const kept = writeFlowFile(params.file, stringifyFlow(flow));
     return { text: `saved ${flow.steps.length} steps to ${params.file}${kept ? `\n${kept}` : ''}`, data: { file: params.file, steps: flow.steps.length } };
   }
 
   async flowRun(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(FlowRunSchema, rawParams);
-    const text = readFileSync(params.file, 'utf8');
+    const text = readText(params.file);
     const flow = parseFlow(text);
-    const opts: { from?: number; params?: Record<string, string> } = {};
+    const { core } = this;
+    // With `--from` a missing param can belong to a skipped step; the runner says which is needed.
+    const values = params.from === undefined ? validateFlowParams(flow, params.params) : validateFlowParams({ ...flow, tool: undefined }, params.params);
+    const opts: { from?: number; params: Record<string, string> } = { params: values };
     if (params.from !== undefined) opts.from = params.from;
-    if (params.params !== undefined) opts.params = params.params;
-    const result = await runFlow({ core: this.core }, flow, opts);
+
+    const { tool } = flow;
+    const start = core.now();
+    const firstAction = (core.store.lastAction()?.id ?? 0) + 1;
+    const run = async (): Promise<Awaited<ReturnType<typeof runFlow>>> => {
+      const result = await runFlow({ core }, flow, opts);
+      // Its lists end with the run, so a save still to come has to come first.
+      if (result.ok && tool && tool.effect !== 'read') await waitForPendingSave(core, firstAction);
+      return result;
+    };
+    // The lists a routine's file asks for hold whichever command runs it.
+    const result = await withTimeLimit(core, params.limitMs, () =>
+      tool && (tool.allowWrite !== undefined || tool.allowUpload !== undefined)
+        ? withLists(core, { allowWrite: tool.allowWrite ?? navigationHosts(flow.steps, values), allowUpload: uploadDirsOf(tool.allowUpload) }, run)
+        : run(),
+    );
+    if (!result.ok) result.lines.push(formatWrites(writesSince(core, start)));
+    if (result.blocked !== undefined) result.lines.push(`hint: ${blockedHint(result.failedStep)}`);
     // A whole run of these exact bytes is what a routine's probation waits
     // for; a partial one (`--from`) proves nothing about the start.
     if (result.ok && params.from === undefined) {
       markVerified(contentHash(text), params.file);
       const recipeFile = recipePathFor(params.file);
-      if (existsSync(recipeFile)) await this.core.exportCookieJar(recipeFileHosts(recipeFile));
+      if (existsSync(recipeFile)) await core.exportCookieJar(recipeFileHosts(recipeFile));
     }
     return { text: [...result.lines, ...formatOutputs(result.outputs)].join('\n'), data: result };
   }
 
+  /**
+   * Walks the flow with every write cut, in a tab of its own: a page that
+   * tries its save again a minute later has to be gone by the time the
+   * session's own allowlist is back.
+   */
+  async flowCheck(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const params = parse(FlowCheckSchema, rawParams);
+    const flow = readFlow(params.file);
+    const { core } = this;
+
+    const values = validateFlowParams({ ...flow, tool: undefined }, params.params);
+    for (const [name, def] of Object.entries(flow.params ?? {})) {
+      if (isCallerParam(def) && isRequired(def) && values[name] === undefined) values[name] = standInFor(def);
+    }
+    const steps = withoutMissingFiles(flow.steps, params.params ?? {}, flow.params ?? {});
+
+    if (!core.session) await core.open({ allowWrite: [] });
+    await core.ensureAlive();
+    const session = core.session!;
+    const previousTab = session.activeTabId;
+    const previousDeny = session.denyGet;
+    const page = await session.context.newPage();
+    const start = core.now();
+    const walk = new CheckWalk(() => core.store.events({ since: start, types: ['blocked_write'] }));
+    let check: FlowCheck;
+    try {
+      session.activeTabId = session.tabIdForPage(page)!;
+      await core.ensureAlive();
+      session.denyGet = denyUrl;
+      check = await withTimeLimit(core, params.limitMs, () => withLists(core, { allowWrite: [], allowUpload: uploadDirsOf(flow.tool?.allowUpload) }, async () => {
+        const run = await runFlow({ core }, { ...flow, steps }, { params: values, onStep: walk.onStep });
+        const done: FlowCheck = { ok: run.ok, checked: walk.checked, total: flow.steps.length, wouldSend: walk.wouldSend };
+        if (walk.uncheckedFrom !== undefined) done.uncheckedFrom = walk.uncheckedFrom;
+        if (!run.ok) {
+          const [, step, reason] = /^step (\S+) failed: ([\s\S]*)$/.exec(run.reason ?? '') ?? [];
+          done.failedStep = step ?? String(run.failedStep ?? '');
+          done.reason = reason ?? run.reason ?? 'unknown error';
+          if (run.blocked !== undefined) done.blocked = run.blocked;
+          else if (flow.tool?.loginWhen && (await evaluateCondition(core, flow.tool.loginWhen, []))) {
+            done.blocked = 'login';
+            done.reason = 'the site asks to log in: log in with this session first';
+          }
+        }
+        // Closed before the lists come back.
+        await page.close();
+        return done;
+      }));
+    } finally {
+      await page.close().catch(() => undefined);
+      session.denyGet = previousDeny;
+      if (session.tab(previousTab)) session.activeTabId = previousTab;
+    }
+    return { text: formatCheck(flow.name, check, walk.lines), data: check };
+  }
+
   async flowExport(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(FlowExportSchema, rawParams);
-    const flow = parseFlow(readFileSync(params.file, 'utf8'));
+    const flow = readFlow(params.file);
     const code = flowToPlaywright(flow);
+    const notes = exportNotes(flow);
     const out = params.out ?? `${params.file.replace(/\.ya?ml$/i, '')}.spec.ts`;
-    ensurePrivateDir(dirname(out));
-    writeFileSync(out, code, { mode: 0o600 });
-    return { text: out, data: { file: out }, files: [out] };
+    const kept = writeFlowFile(out, code);
+    return { text: [out, ...notes.map((n) => `warning: ${n}`), ...(kept ? [kept] : [])].join('\n'), data: { file: out, notes }, files: [out] };
   }
 
   async flowImport(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(FlowImportSchema, rawParams);
-    const json: unknown = JSON.parse(readFileSync(params.file, 'utf8'));
-    let skipped: string[] = [];
-    const flow = importChromeRecording(json, (types) => (skipped = types));
-    ensurePrivateDir(dirname(params.out));
-    writeFileSync(params.out, stringifyFlow(flow), { mode: 0o600 });
-    const notes = [
-      ...(skipped.length > 0 ? [`warning: ${skipped.length} steps have no equivalent and were left out: ${[...new Set(skipped)].join(', ')}`] : []),
-      ...(flow.params ? [`secret params to pass at run time: ${Object.keys(flow.params).join(', ')}`] : []),
+    let json: unknown;
+    try {
+      json = JSON.parse(readText(params.file));
+    } catch (err) {
+      if (err instanceof RastroError) throw err;
+      throw new RastroError(`${params.file} is not JSON: ${(err as Error).message}`, 'export the recording from DevTools as JSON');
+    }
+    const { flow, skipped } = importChromeRecording(json);
+    const kept = writeFlowFile(params.out, stringifyFlow(flow));
+    const secrets = Object.keys(flow.params ?? {});
+    const lines = [
+      `imported ${flow.steps.length} steps${skipped.length > 0 ? `, skipped ${skipped.length}: ${[...new Set(skipped)].map((t) => quote(t, 40)).join(', ')}` : ''}`,
+      `saved to ${params.out}`,
+      ...(kept ? [kept] : []),
+      ...(secrets.length > 0 ? [`secret params to pass at run time: ${secrets.join(', ')}`] : []),
     ];
-    return { text: [params.out, ...notes].join('\n'), data: { file: params.out }, files: [params.out] };
+    return { text: lines.join('\n'), data: { file: params.out, steps: flow.steps.length, skipped }, files: [params.out] };
   }
+}
+
+function readText(file: string): string {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new RastroError(`no such file: ${file}`);
+    throw err;
+  }
+}
+
+function readFlow(file: string): Flow {
+  return parseFlow(readText(file));
+}
+
+function targetNameOf(event: Gesture): string {
+  const { label, name, text, placeholder, testId } = event.bundle;
+  return label ?? name ?? text ?? placeholder ?? testId ?? '';
+}
+
+export function blockedHint(step: number | string | undefined): string {
+  return `answer it in a visible browser (rastro open --headed), then go on from there (flow run --from ${step ?? 'n'}); a flow that deals with it itself says onBlocked: continue`;
+}
+
+/** Without a file to attach, an upload step is checked as far as its field: hovering finds it and sends nothing. */
+function withoutMissingFiles(steps: FlowStep[], given: Record<string, string>, declared: NonNullable<Flow['params']>): FlowStep[] {
+  return steps.map((step) => {
+    const raw = step as unknown as { upload?: object; value?: string; then?: FlowStep[]; else?: FlowStep[] };
+    if (stepKind(step) === 'if') {
+      return { ...step, then: withoutMissingFiles(raw.then!, given, declared), ...(raw.else ? { else: withoutMissingFiles(raw.else, given, declared) } : {}) } as FlowStep;
+    }
+    const param = raw.upload === undefined ? undefined : /^\{\{\s*(\w+)\s*\}\}$/.exec(raw.value ?? '')?.[1];
+    if (param === undefined || given[param] !== undefined || declared[param]?.default !== undefined) return step;
+    return { hover: raw.upload } as unknown as FlowStep;
+  });
 }

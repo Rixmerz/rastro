@@ -37,8 +37,18 @@ export interface RoutineResult {
   outputs?: Record<string, unknown>;
   /** Ok, but a routine meant to write sent no write that the trace can see. */
   wroteNothing?: boolean;
+  /** Ok and it wrote, but nothing left after this last edit. */
+  unsaved?: string;
+  /** Stopped at something only a person can answer: `captcha`, `2fa`, `bot-block`. */
+  blocked?: string;
   /** This exact file is now (or already was) verified. */
   verified: boolean;
+}
+
+/** Exit code of a command that runs a flow: 3 when only a person can go on. */
+export function runExitCode(data: unknown): 0 | 1 | 3 {
+  const { ok, blocked } = (data ?? {}) as { ok?: boolean; blocked?: string };
+  return ok !== false ? 0 : blocked !== undefined ? 3 : 1;
 }
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -66,9 +76,22 @@ export function bareOf(url: string): string {
 }
 
 function formatWrite(w: WriteRecord): string {
-  const status = w.status === undefined ? '' : ` ${w.status}`;
+  // Without an answer nobody knows whether the server acted on it.
+  const status = w.status !== undefined ? ` ${w.status}` : w.method === 'WEBSOCKET' ? '' : ' (no answer: it may have been processed)';
   const location = w.location ? ` → ${pathOf(w.location)}` : '';
   return `${w.method} ${w.path}${status}${location}`;
+}
+
+/** Every write of a run on one line. */
+export function formatWrites(writes: WriteRecord[]): string {
+  if (writes.length === 0) return 'writes sent: none';
+  // Script writes are the only ones an app has: list them too, folding only a crowd of them. One that failed always shows.
+  const scripted = writes.filter((w) => w.xhr);
+  const folded = new Set(scripted.length > 3 ? scripted.filter((w) => w.status !== undefined && w.status < 400) : []);
+  const listed = writes.filter((w) => !folded.has(w));
+  const parts = listed.map(formatWrite);
+  if (folded.size > 0) parts.push(`${listed.length > 0 ? '+ ' : ''}${folded.size} xhr POST${folded.size === 1 ? '' : 's'} from page scripts`);
+  return `writes: ${parts.join(' · ')}`;
 }
 
 /** Outputs as text: a string as its own block, a list one JSON line per
@@ -110,20 +133,12 @@ export function formatRoutineResult(result: RoutineResult): string {
   if (result.loginRefreshed) lines.push('login refreshed and retried once');
   if (result.fellBack) lines.push(`http replay gave way to the browser before any write: ${result.fellBack}`);
 
-  // Script writes are the only ones an app has: list them too, folding only a crowd of them. One that failed always shows.
-  const scripted = result.writes.filter((w) => w.xhr);
-  const folded = new Set(scripted.length > 3 ? scripted.filter((w) => w.status !== undefined && w.status < 400) : []);
-  const listed = result.writes.filter((w) => !folded.has(w));
-  const chatter = folded.size;
-  if (result.writes.length > 0) {
-    const parts = listed.map(formatWrite);
-    if (chatter > 0) parts.push(`${listed.length > 0 ? '+ ' : ''}${chatter} xhr POST${chatter === 1 ? '' : 's'} from page scripts`);
-    lines.push(`writes: ${parts.join(' · ')}`);
-  } else if (result.wroteNothing) {
+  if (result.wroteNothing) {
     lines.push('writes sent: none. The steps passed, but nothing shows that anything was saved: check it before reporting it done');
-  } else if (!result.ok) {
-    lines.push('writes sent: none');
+  } else if (result.writes.length > 0 || !result.ok) {
+    lines.push(formatWrites(result.writes));
   }
+  if (result.unsaved !== undefined) lines.push(`nothing was sent after ${result.unsaved}: if the page saves on its own, that part is not saved`);
 
   if (!result.ok) {
     lines.push(result.retrySafe ? 'retry is safe' : 'a write was sent: do NOT retry before checking what it did');

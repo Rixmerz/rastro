@@ -6,6 +6,9 @@
 import { z } from 'zod';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type { ActionKind, ActionRecord, LocatorBundle, RequestRecord } from '../core/types.ts';
+import { toNavigableUrl } from '../core/target.ts';
+import { isSensitiveFieldName } from '../security/redact.ts';
+import { isCredentialField, plainWords } from './credentials.ts';
 
 export type Target = LocatorBundle;
 
@@ -103,6 +106,9 @@ export interface Flow {
   name: string;
   tool?: ToolManifest;
   params?: Record<string, FlowParam>;
+  /** What a captcha, a one-time code or a bot wall does to a run. Stops it
+   * unless the flow says it deals with the page itself. */
+  onBlocked?: 'stop' | 'continue';
   steps: FlowStep[];
 }
 
@@ -128,7 +134,7 @@ export type StepKind =
   | 'read'
   | 'capture';
 
-const STEP_KINDS: readonly StepKind[] = [
+export const STEP_KINDS: readonly StepKind[] = [
   'open', 'goto', 'back', 'forward', 'reload', 'click', 'dblclick', 'hover', 'check',
   'uncheck', 'fill', 'type', 'select', 'upload', 'press', 'wait', 'assert', 'if', 'read', 'capture',
 ];
@@ -153,6 +159,7 @@ const targetSchema = z.strictObject({
   text: z.string().optional(),
   testId: z.string().optional(),
   id: z.string().optional(),
+  row: z.string().optional(),
   label: z.string().optional(),
   placeholder: z.string().optional(),
   css: z.string().optional(),
@@ -282,6 +289,13 @@ function parseCondition(raw: unknown, path: string): Condition {
   const { text, url, request } = parsed.data;
   if (text === undefined && url === undefined && request === undefined) {
     throw new Error(`${path}: condition needs text, url or request`);
+  }
+  if (request !== undefined) {
+    try {
+      parseRequestPattern(request);
+    } catch (err) {
+      throw new Error(`${path}.request: ${(err as Error).message}`, { cause: err });
+    }
   }
   return parsed.data;
 }
@@ -471,6 +485,9 @@ export function parseFlow(text: string): Flow {
     params = parsed.data;
   }
 
+  const onBlocked = obj['onBlocked'];
+  if (onBlocked !== undefined && onBlocked !== 'stop' && onBlocked !== 'continue') throw new Error('onBlocked: expected stop or continue');
+
   const tool = obj['tool'] !== undefined ? parseTool(obj['tool']) : undefined;
 
   const stepsRaw = obj['steps'];
@@ -497,6 +514,7 @@ export function parseFlow(text: string): Flow {
   const flow: Flow = { name: obj['name'], steps };
   if (tool) flow.tool = tool;
   if (params) flow.params = params;
+  if (onBlocked !== undefined) flow.onBlocked = onBlocked;
   return flow;
 }
 
@@ -523,6 +541,7 @@ export function stringifyFlow(flow: Flow): string {
   const doc: Record<string, unknown> = { name: flow.name };
   if (flow.tool) doc['tool'] = flow.tool;
   if (flow.params) doc['params'] = flow.params;
+  if (flow.onBlocked) doc['onBlocked'] = flow.onBlocked;
   doc['steps'] = flow.steps.map(orderStep);
   return stringifyYaml(doc);
 }
@@ -538,6 +557,22 @@ export function substitute(value: string, params: Record<string, string>): strin
     if (!Object.hasOwn(params, name)) throw new Error(`unknown param ${name}`);
     return params[name]!;
   });
+}
+
+/** Names of the params a text refers to. */
+export function referencedParams(text: string): string[] {
+  return [...text.matchAll(PARAM_PLACEHOLDER)].map((m) => m[1]!);
+}
+
+/** Calls `visit` with every text a step acts on; `note` and `id` are for the reader. */
+export function visitStepTexts(step: FlowStep, visit: (text: string) => void): void {
+  const walk = (node: unknown): void => {
+    if (typeof node === 'string') visit(node);
+    else if (node !== null && typeof node === 'object') Object.values(node).forEach(walk);
+  };
+  const { then, else: otherwise } = step as { then?: FlowStep[]; else?: FlowStep[] };
+  walk(Object.entries(step).filter(([key]) => !['id', 'note', 'then', 'else'].includes(key)).map(([, v]) => v as unknown));
+  for (const inner of [...(then ?? []), ...(otherwise ?? [])]) visitStepTexts(inner, visit);
 }
 
 // ---------------------------------------------------------------------------
@@ -687,23 +722,77 @@ function withPress(key: string, target: Target | undefined, expect: Expect | und
   return step as unknown as FlowStep;
 }
 
-function slugify(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
+/** A param name from a field's label: without accents, and never starting with a digit ("2FA code"). */
+export function paramNameFrom(label: string | undefined): string {
+  const slug = plainWords(label ?? '').replace(/ /g, '_').slice(0, 40).replace(/_+$/, '');
+  return slug === '' || !/^[0-9]/.test(slug) ? slug : `p_${slug}`;
+}
+
+/** Hands out one param per field, under the field's own name. */
+export class ParamNames {
+  readonly params: Record<string, FlowParam> = {};
+  private readonly owner = new Map<string, string>();
+
+  /** `owner` tells two fields with the same label apart. */
+  claim(wanted: string, fallback: string, owner: string, def: FlowParam): string {
+    const base = wanted || fallback;
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? base : `${base}${/\d$/.test(base) ? '_' : ''}${n}`;
+      if (this.owner.has(name) && this.owner.get(name) !== owner) continue;
+      this.owner.set(name, owner);
+      this.params[name] ??= def;
+      return `{{${name}}}`;
+    }
+  }
+}
+
+/** A one-use ticket or a token in an address is a param, not part of the flow. */
+export function addressWithParams(url: string, names: ParamNames): string {
+  const [, head = url, query = '', hash = ''] = /^([^?#]*)(\?[^#]*)?(#.*)?$/.exec(url) ?? [];
+  const hide = (part: string): string =>
+    part.replace(/([?&#])([^=&#]+)=([^&#]+)/g, (all, sep: string, key: string) => {
+      const name = safeDecode(key);
+      if (!isSensitiveFieldName(name) && !/^(?:ticket|code|sig|signature|jwt|auth|key|nonce)$/i.test(name)) return all;
+      return `${sep}${key}=${names.claim(paramNameFrom(name), 'secret', `url:${name}`, { secret: true, description: `the ${name} of the address` })}`;
+    });
+  return head + hide(query) + hide(hash);
+}
+
+function safeDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Text the page wrote with braces of its own ("{{title}}") would read as a param. */
+function withoutBraces(target: Target): Target {
+  const kept = Object.fromEntries(Object.entries(target).filter(([, v]) => !String(v).includes('{{'))) as Target;
+  return LOCATOR_FIELDS.some((f) => kept[f] !== undefined) ? kept : target;
+}
+
+export interface ToFlowOptions {
+  /** Whether a text carries a secret this session knows about. */
+  exposes?: (text: string) => boolean;
 }
 
 export function actionsToFlow(
   name: string,
   actions: ActionRecord[],
   attributedByAction: Map<number, RequestRecord[]>,
+  opts: ToFlowOptions = {},
 ): Flow {
-  const params: Record<string, FlowParam> = {};
+  const names = new ParamNames();
+  const exposes = opts.exposes ?? ((): boolean => false);
   const steps: FlowStep[] = [];
-  let secretCounter = 0;
-  let uploadCounter = 0;
   let stepIndex = 0;
+
+  const targetOf = (action: ActionRecord): Target => {
+    const target = withoutBraces(action.target!);
+    const clean = Object.fromEntries(Object.entries(target).filter(([, v]) => !exposes(String(v)))) as Target;
+    return LOCATOR_FIELDS.some((f) => clean[f] !== undefined) ? clean : target;
+  };
 
   for (const action of actions) {
     if (action.error !== undefined) continue;
@@ -716,13 +805,16 @@ export function actionsToFlow(
 
     switch (action.kind) {
       case 'open':
-        step = { open: action.value ?? action.urlAfter ?? action.urlBefore };
+        step = { open: addressWithParams(action.value ?? action.urlAfter ?? action.urlBefore, names) };
         break;
       case 'goto':
-        step = { goto: action.value ?? action.urlAfter ?? action.urlBefore };
+        step = { goto: addressWithParams(action.value ?? action.urlAfter ?? action.urlBefore, names) };
         break;
       case 'back':
         step = { back: true };
+        break;
+      case 'forward':
+        step = { forward: true };
         break;
       case 'reload':
         step = { reload: true };
@@ -732,44 +824,40 @@ export function actionsToFlow(
       case 'hover':
       case 'check':
       case 'uncheck':
-        if (action.target) step = withTarget(action.kind, action.target, expect);
+        if (action.target) step = withTarget(action.kind, targetOf(action), expect);
         break;
       case 'fill':
       case 'type':
       case 'select': {
         if (!action.target) break;
+        const target = targetOf(action);
+        const label = paramNameFrom(target.label ?? target.name ?? target.placeholder);
+        const owner = target.css ?? label;
         let value = action.value ?? '';
-        if (action.secret) {
-          const base = action.target.label ?? action.target.name;
-          const slug = base ? slugify(base) : '';
-          // A slug can start with a digit (a label like "2FA code"), which
-          // isn't a valid identifier — parseFlow's PARAM_NAME_RE would then
-          // reject the very flow this just generated.
-          const paramName = (slug && !/^[0-9]/.test(slug) ? slug : slug ? `p_${slug}` : '') || `secret${++secretCounter}`;
-          params[paramName] = { secret: true };
-          value = `{{${paramName}}}`;
-        }
-        step = withValue(action.kind, action.target, value, expect);
+        const typed = action.kind !== 'select';
+        if (action.secret || exposes(value) || (typed && value !== '' && isCredentialField(target))) value = names.claim(label, 'secret', owner, { secret: true });
+        // Braces somebody typed are text, and only a param can carry them as text.
+        else if (value.includes('{{')) value = names.claim(label, 'text', owner, { default: value });
+        step = withValue(action.kind, target, value, expect);
         break;
       }
       case 'upload': {
         if (!action.target) break;
-        // The recording holds the file's *name*, never its path — a page is
-        // only ever shown `C:\fakepath\<name>`. So the path becomes a
-        // parameter the caller supplies, and the recorded name survives as the
-        // parameter's description so they know what was originally attached.
-        const paramName = `archivo${uploadCounter === 0 ? '' : String(uploadCounter + 1)}`;
-        uploadCounter += 1;
-        const recorded = action.value ?? '';
-        params[paramName] = recorded ? { description: `recorded as ${recorded}` } : {};
-        step = withValue('upload', action.target, `{{${paramName}}}`, expect);
+        // A recording holds the file's *name* — a page is only ever shown
+        // `C:\fakepath\<name>` — and an agent's upload the path on this
+        // machine, which is nobody else's business. Either way the path becomes
+        // a parameter the caller supplies, and the name survives as its
+        // description so they know what was originally attached.
+        const recorded = (action.value ?? '').split(/[\\/]/).at(-1)!;
+        const value = names.claim('file', 'file', `upload:${action.id}`, recorded ? { type: 'path', description: `recorded as ${recorded}` } : { type: 'path' });
+        step = withValue('upload', targetOf(action), value, expect);
         break;
       }
       case 'press':
-        step = withPress(action.value ?? '', action.target, expect);
+        step = withPress(action.value ?? '', action.target ? targetOf(action) : undefined, expect);
         break;
       default:
-        // forward, scroll, submit and replay have no flow-step equivalent.
+        // scroll, submit and replay have no flow-step equivalent.
         break;
     }
 
@@ -778,7 +866,7 @@ export function actionsToFlow(
     steps.push(step);
   }
 
-  return Object.keys(params).length > 0 ? { name, params, steps } : { name, steps };
+  return Object.keys(names.params).length > 0 ? { name, params: names.params, steps } : { name, steps };
 }
 
 /** Hosts of a flow's own navigations: the default write allowlist of a
@@ -792,7 +880,7 @@ export function navigationHosts(steps: FlowStep[], values: Record<string, string
       const kind = stepKind(step);
       if (kind === 'open' || kind === 'goto') {
         try {
-          hosts.add(new URL(substitute(raw[kind] as string, values)).hostname);
+          hosts.add(new URL(toNavigableUrl(substitute(raw[kind] as string, values))).hostname);
         } catch {
           // an unsubstitutable or malformed URL fails on the step itself.
         }

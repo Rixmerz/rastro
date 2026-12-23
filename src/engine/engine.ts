@@ -128,6 +128,7 @@ const ExportParamsSchema = z.object({
 const ActionIdSchema = z.object({ action: z.union([z.number(), z.string()]).transform((v) => Number(v)) });
 const RoutineRunParamsSchema = z.object({
   file: z.string(),
+  limitMs: z.number().positive().optional(),
   params: z.record(z.string(), z.unknown()).optional(),
 });
 const FlowLinkParamsSchema = z.object({
@@ -135,6 +136,7 @@ const FlowLinkParamsSchema = z.object({
   params: z.record(z.string(), z.unknown()).optional(),
   from: z.number().optional(),
   to: z.number().optional(),
+  limitMs: z.number().positive().optional(),
 });
 const ReadParamsSchema = z.object({
   region: z.string().optional(),
@@ -235,6 +237,10 @@ export interface RunActionInput {
   value?: string;
   secret?: boolean;
   targetName?: string;
+  /** Session time the gesture was made, when that is before this call: a recorded one waits its turn. */
+  startedAt?: number;
+  /** Ends the wait for quiet: the next gesture is already here. */
+  cut?: () => boolean;
   perform: (page: Page, ctx: RunActionCtx) => Promise<void>;
 }
 
@@ -734,10 +740,10 @@ export class EngineCore implements Engine {
     // own window closed; catch it up before this action starts its own
     // classification so a stale null-actionId event doesn't linger forever.
     this.reattributeLateNetworkEvents();
-    const lateNote = this.adoptLateRequests(tabId);
+    const lateNote = this.adoptLateRequests(tabId, input.startedAt);
 
     const id = this.store.nextActionId();
-    const t0 = this.now();
+    const t0 = input.startedAt ?? this.now();
     const urlBefore = page.url();
 
     const beforeTree = (await page.ariaSnapshotJSON({ mode: 'ai' })) as unknown as AriaNode[];
@@ -779,7 +785,7 @@ export class EngineCore implements Engine {
     let error: string | undefined;
     let hint: string | undefined;
     try {
-      this.performStarts.set(id, this.now());
+      this.performStarts.set(id, input.startedAt ?? this.now());
       await input.perform(page, ctx);
     } catch (err) {
       if (err instanceof RastroError) {
@@ -804,8 +810,8 @@ export class EngineCore implements Engine {
     if (error === undefined) {
       const currentPage = session.tab(tabId)?.page ?? page;
       ({ timedOut } = await waitForQuiet({
-        pending: () => this.recorder.pending(t0),
-        lastActivity: () => this.recorder.lastActivity(),
+        pending: () => (input.cut?.() ? 0 : this.recorder.pending(t0)),
+        lastActivity: () => (input.cut?.() ? -Infinity : this.recorder.lastActivity()),
         now: () => this.now(),
         quietMs: this.config.quietMs,
         maxWindowMs: this.config.maxWindowMs,
@@ -972,17 +978,17 @@ export class EngineCore implements Engine {
   /** Requests that started after the last action's window closed and before this action: one-shot ones are its late effects. */
   private readonly performStarts = new Map<number, number>();
 
-  private adoptLateRequests(tabId: string): string {
+  private adoptLateRequests(tabId: string, before = Infinity): string {
     const last = this.store.actions().at(-1);
     if (!last?.t1 || last.tabId !== tabId) return '';
-    const late = this.store.requests({ since: last.t1 }).filter((r) => r.bucket === null);
+    const late = this.store.requests({ since: last.t1 }).filter((r) => r.bucket === null && r.t < before);
     if (late.length === 0) return '';
-    const before = this.store.requests({ since: Math.max(0, last.t0 - 30_000), until: last.t1 });
+    const earlier = this.store.requests({ since: Math.max(0, last.t0 - 30_000), until: last.t1 });
     const buckets = new Map<string, EventBucket>();
     for (const r of late) {
-      const verdict = attributeRequests({ id: last.id, t0: r.t, t1: this.now(), tabId, navigated: false, openedTabIds: [] }, [r], before, { starts: this.performStarts, inWindow: [r] }).get(r.id)!;
+      const verdict = attributeRequests({ id: last.id, t0: r.t, t1: this.now(), tabId, navigated: false, openedTabIds: [] }, [r], earlier, { starts: this.performStarts, inWindow: [r] }).get(r.id)!;
       buckets.set(r.id, verdict);
-      before.push({ ...r, actionId: verdict === 'attributed' ? last.id : null });
+      earlier.push({ ...r, actionId: verdict === 'attributed' ? last.id : null });
     }
     const mine = late.filter((r) => buckets.get(r.id) === 'attributed');
     for (const r of late) this.store.setRequestAttribution(r.id, buckets.get(r.id) === 'attributed' ? last.id : null, buckets.get(r.id)!);
@@ -1093,6 +1099,21 @@ export class EngineCore implements Engine {
     );
     for (const c of fresh) delete c.fresh;
     jar.save(this.paths.cookies);
+  }
+
+  /** Why the run in progress has to stop, if somebody asked: checked before every flow step. */
+  stopReason: string | undefined;
+
+  /** The caller gave up, or its time ran out: from here on nothing it asked for is sent. */
+  stopRun(reason: string): void {
+    this.stopReason ??= reason;
+    if (this.session) this.session.writesHeld = true;
+  }
+
+  /** A new request starts clean. */
+  resumeRuns(): void {
+    this.stopReason = undefined;
+    if (this.session) this.session.writesHeld = false;
   }
 
   assertUploadAllowed(filePath: string): void {
@@ -1490,10 +1511,14 @@ export class EngineCore implements Engine {
   async flowRun(rawParams: Record<string, unknown>): Promise<RpcResult> {
     return this.flows.flowRun(rawParams);
   }
+  async flowCheck(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    return this.flows.flowCheck(rawParams);
+  }
   async routineRun(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(RoutineRunParamsSchema, rawParams);
     const input: RoutineRunInput = { file: params.file };
     if (params.params !== undefined) input.params = params.params;
+    if (params.limitMs !== undefined) input.limitMs = params.limitMs;
     const result = await runRoutineInBrowser(this, input);
     return { text: formatRoutineResult(result), data: result };
   }

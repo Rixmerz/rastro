@@ -112,12 +112,13 @@ export const USAGE: Record<string, string> = {
   eval: 'rastro eval <expr> [--ref e5]',
   replay: 'rastro replay <requestId> [--yes]',
   export: 'rastro export <har|perfetto|pw-trace> [path] [--bodies] [--reveal]',
-  'record start': 'rastro record start [url] [--continue flow.yaml --at n]',
+  'record start': 'rastro record start [url] [--continue <name|file> [--at n] [--param k=v ...]]',
   'record stop': 'rastro record stop [--save name|file]',
   kill: 'rastro [-s name] kill [--force]',
   secret: 'rastro secret set <name> | rastro secret list | rastro secret rm <name>',
   'flow save': 'rastro flow save <name|file> [--from id] [--to id] [--name n]',
   'flow run': 'rastro flow run <name|file> [--from n] [--param k=v ...]',
+  'flow check': 'rastro flow check <name|file> [--param k=v ...]',
   'flow export': 'rastro flow export <name|file> [--out path] [--playwright]',
   'flow link': 'rastro flow link <name|file> [--param k=v ...] [--from id --to id]',
   'flow emit': 'rastro flow emit <name|file> [--lang ts|py] [--out path]',
@@ -149,7 +150,7 @@ commands:
   view, read, act (click, fill, type, press, select, check, uncheck, hover, dblclick, scroll, upload)
   detail, history, effects, trace, request, snapshot, screenshot
   console, cookies, storage, tabs, viewport, eval, replay, export
-  record start|stop, flow save|run|link|emit|export|import
+  record start|stop, flow save|run|check|link|emit|export|import
   routine list|show|run
   flood <url>, flood status|show|resume|stop|list
   secret set|list|rm
@@ -162,6 +163,7 @@ global flags:
   -h, --help             show this help, or "rastro <command> --help"
   --version              print the version
 
-exit codes: 0 success, 1 runtime error, 2 usage error.
+exit codes: 0 success, 1 runtime error or failed flow, 2 usage error,
+3 a flow stopped at something only a person can answer (captcha, one-time code, login).
 
 run "rastro <command> --help" for a command's usage line.`;

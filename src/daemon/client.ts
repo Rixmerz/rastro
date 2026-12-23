@@ -19,6 +19,14 @@ export interface CallOptions {
 let nextId = 1;
 
 
+/** How long a caller outwaits the limit it gave a run, so the run's own account of where it stopped arrives. */
+const RUN_GRACE_MS = 60_000;
+
+/** The params and the wait of a call that runs a whole flow: the daemon stops it at `limitMs`, and says so. */
+export function timedRun(limitMs: number): { params: { limitMs: number }; opts: { timeoutMs: number } } {
+  return { params: { limitMs }, opts: { timeoutMs: limitMs + RUN_GRACE_MS } };
+}
+
 function defaultCallTimeoutMs(): number {
   return Number(process.env.RASTRO_CALL_TIMEOUT_MS) || 120_000;
 }
@@ -36,7 +44,7 @@ function roundTrip(socketPath: string, method: RpcMethod, params: Record<string,
     let buffer = '';
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new RastroError(`timed out waiting for ${method} after ${timeoutMs}ms; the session is still working on it`, 'do not retry yet: rastro history shows what it did'));
+      reject(new RastroError(`timed out waiting for ${method} after ${timeoutMs}ms; the session sends no more writes for it`, 'before retrying, rastro history shows what it did'));
     }, timeoutMs);
 
     socket.on('connect', () => {

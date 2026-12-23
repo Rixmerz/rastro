@@ -7,7 +7,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, normalize } from 'node:path';
 import { RastroError } from '../core/types.ts';
-import type { Flow, FlowParam } from '../flow/format.ts';
+import { referencedParams, visitStepTexts, type Flow, type FlowParam } from '../flow/format.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
 
 /** A parameter the caller supplies: not sourced from the keyring. */
@@ -70,6 +70,41 @@ function coerce(name: string, def: FlowParam, raw: unknown): string {
   return value;
 }
 
+/** Every supplied value checked against its declaration; an unknown name is a typo, never something to ignore. */
+function coerceProvided(declared: Record<string, FlowParam>, provided: Record<string, unknown> | undefined, what: 'routine' | 'flow'): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, raw] of Object.entries(provided ?? {})) {
+    if (!Object.hasOwn(declared, name)) {
+      const known = Object.keys(declared).filter((k) => isCallerParam(declared[k]!));
+      throw new RastroError(`unknown param ${name}`, known.length > 0 ? `this ${what} takes: ${known.join(', ')}` : `this ${what} takes no params`);
+    }
+    const def = declared[name]!;
+    if (!isCallerParam(def)) {
+      throw new RastroError(`param ${name} comes from the keyring and cannot be supplied`);
+    }
+    if (raw === undefined) continue;
+    // Its value is only known once the daemon has read the keyring.
+    out[name] = typeof raw === 'string' && parseSecretRef(raw) !== null ? raw : coerce(name, def, raw);
+  }
+  return out;
+}
+
+/**
+ * The same check for a plain flow, which may use a param it never declared.
+ * What is missing is the runner's to say: a run that starts half-way
+ * (`--from`) does not need the params of the steps it skips.
+ */
+export function validateFlowParams(flow: Flow, provided: Record<string, unknown> | undefined): Record<string, string> {
+  if (flow.tool) return validateRoutineParams(flow, provided);
+  const declared: Record<string, FlowParam> = { ...flow.params };
+  for (const step of flow.steps) {
+    visitStepTexts(step, (text) => {
+      for (const name of referencedParams(text)) if (!Object.hasOwn(declared, name)) declared[name] = {};
+    });
+  }
+  return coerceProvided(declared, provided, 'flow');
+}
+
 /**
  * Checks `provided` against `flow.params` and returns the values to hand the
  * runner. Refuses unknown names, keyring-sourced names (the caller must not be
@@ -78,21 +113,7 @@ function coerce(name: string, def: FlowParam, raw: unknown): string {
  */
 export function validateRoutineParams(flow: Flow, provided: Record<string, unknown> | undefined): Record<string, string> {
   const declared = flow.params ?? {};
-  const out: Record<string, string> = {};
-
-  for (const [name, raw] of Object.entries(provided ?? {})) {
-    const def = declared[name];
-    if (def === undefined) {
-      const known = Object.keys(declared).filter((k) => isCallerParam(declared[k]!));
-      throw new RastroError(`unknown param ${name}`, known.length > 0 ? `this routine takes: ${known.join(', ')}` : 'this routine takes no params');
-    }
-    if (!isCallerParam(def)) {
-      throw new RastroError(`param ${name} comes from the keyring and cannot be supplied`);
-    }
-    if (raw === undefined) continue;
-    out[name] = coerce(name, def, raw);
-  }
-
+  const out = coerceProvided(declared, provided, 'routine');
   const missing = Object.entries(declared)
     .filter(([name, def]) => isRequired(def) && out[name] === undefined)
     .map(([name]) => name);
@@ -117,9 +138,7 @@ function fromKeyring(param: string, ref: string): string {
  * the link compiler, which needs the values to bind them back.
  */
 export function resolveRunValues(flow: Flow, provided: Record<string, unknown>): { values: Record<string, string>; secret: string[] } {
-  const values: Record<string, string> = flow.tool
-    ? validateRoutineParams(flow, provided)
-    : Object.fromEntries(Object.entries(provided).map(([k, v]) => [k, String(v)]));
+  const values = validateFlowParams(flow, provided);
   const secret = new Set<string>();
   for (const [name, def] of Object.entries(flow.params ?? {})) {
     if (def.from !== undefined) values[name] = fromKeyring(name, def.from);
