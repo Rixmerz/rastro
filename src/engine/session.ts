@@ -171,8 +171,9 @@ export class Session {
   uploadDirs: string[];
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
-  /** Set by a flood: why a GET must not be sent, or undefined. */
-  denyGet?: (url: string) => string | undefined;
+  /** Set by a flood, asked before any request that is not a write goes out:
+   * `blocked` holds it as a write would be, `silent` holds it unrecorded. */
+  refuse?: (request: { url: string; method: string; resourceType: string; mainFrame: boolean }) => 'blocked' | 'silent' | undefined;
   /** Screen-size emulation every tab gets, new ones and relaunches included. */
   emulation: Emulation | null = null;
 
@@ -564,9 +565,10 @@ export class Session {
     });
 
     page.on('dialog', (dialog) => {
-      const accept = this.dialogs !== 'dismiss';
-      const handled = accept ? 'accepted' : 'dismissed';
       const kind = dialog.type();
+      // Dismissing «leave this page?» would undo a navigation already asked for.
+      const accept = this.dialogs !== 'dismiss' || kind === 'beforeunload';
+      const handled = accept ? 'accepted' : 'dismissed';
       const message = dialog.message();
       void (accept ? dialog.accept() : dialog.dismiss())
         .then(() => {
@@ -675,11 +677,10 @@ export class Session {
 
     const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
     if (IDEMPOTENT_METHODS.has(request.method.toUpperCase())) {
-      // A flood presses things nobody chose: a GET whose URL says it logs
-      // out, deletes or buys is held like a write would be.
-      const denied = !/^(?:script|stylesheet|image|font|media)$/.test(resourceType) && this.denyGet?.(request.url) !== undefined;
-      if (denied) {
-        this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host));
+      const mainFrame = event.frameId !== undefined && this.tabByTarget.has(event.frameId);
+      const refused = this.refuse?.({ url: request.url, method: request.method, resourceType, mainFrame });
+      if (refused !== undefined) {
+        if (refused === 'blocked') this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host));
         await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
         return;
       }

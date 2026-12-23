@@ -2,6 +2,8 @@
 // RPC. Kept apart from both sides so neither imports the other.
 
 import type { FloodElement } from './state.ts';
+import type { SiteHosts } from './hosts.ts';
+import type { RobotsRule } from './robots.ts';
 
 export interface StepParams {
   /** URL the state is reached from. */
@@ -16,6 +18,26 @@ export interface StepParams {
   fill?: boolean;
   /** Per-action timeout, short: a flood moves on rather than wait. */
   timeoutMs?: number;
+  /** The user asked for this element by name (`--include`), or for this page
+   * (the start): it goes ahead whatever it looks like. */
+  allow?: boolean;
+  /** The user asked for a control on the way there. */
+  allowPath?: boolean;
+  /** Rules of origins met since the worker was opened. */
+  robots?: Record<string, RobotsRule[]>;
+  /** Press `key` with the network cut, to learn what it would send. */
+  dry?: boolean;
+  /** No step at all: say the coordinator lives, and hand over late requests. */
+  keep?: boolean;
+}
+
+/** What a worker needs to know once, before its first step. */
+export interface WorkerRules {
+  hosts: SiteHosts;
+  /** robots.txt per origin; an origin that is not here has no rules. */
+  robots: Record<string, RobotsRule[]>;
+  /** The page the user asked for: visited whatever its address says. */
+  startUrl: string;
 }
 
 export type StateElement = Omit<FloodElement, 'ref'>;
@@ -29,6 +51,12 @@ export interface StateView {
   heading?: string;
   /** Links of menus nobody has opened (hover, `<details>`, off-canvas). */
   hidden?: { name: string; url: string }[];
+  /** Links hidden outside any menu, not followed: they may be a trap. */
+  concealed?: string[];
+  /** The page has a visible password field. */
+  login?: boolean;
+  /** HTTP status of the document, when this step loaded it. */
+  status?: number;
   /** Fragments that are plain anchors of this page (`#section-2`). */
   anchors?: string[];
   /** Structure alone, without the URL. */
@@ -77,6 +105,12 @@ export interface StepResult {
   popups?: string[];
   tabsOpened: number;
   downloads: string[];
+  /** Navigations and calls the worker did not let out, and why. */
+  refused?: { url: string; why: 'external' | 'robots' | 'danger'; detail?: string }[];
+  /** `confirm()` was among the dialogs: the page itself calls this serious. */
+  confirmed?: boolean;
+  /** Requests of earlier actions that arrived after their step had answered. */
+  late?: StepRequest[];
   /** Every action the step recorded, reach included. */
   actions: number[];
 }
@@ -94,4 +128,6 @@ export interface SeedState {
     sameSite: 'Strict' | 'Lax' | 'None';
   }[];
   origins: { origin: string; localStorage: { name: string; value: string }[]; sessionStorage?: { name: string; value: string }[]; indexedDB?: unknown[] }[];
+  /** What the person's own page of this site looked like, to compare. */
+  page?: { url: string; login: boolean };
 }
