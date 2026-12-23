@@ -12,7 +12,7 @@ import { replay } from './runtime/replay.ts';
 
 export interface HttpRunOptions {
   /** Whether a write may go to `host`; none may when omitted, except to the hosts the recipe names. */
-  allowHost?: (host: string) => boolean;
+  allowHost?: (host: string, method: string, url: string) => boolean;
   /** Parameter values, keyring ones already resolved. */
   params: Record<string, string>;
   jar: CookieJar;

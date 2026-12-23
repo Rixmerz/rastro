@@ -4,12 +4,13 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createConnection } from 'node:net';
-import { existsSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResponse, RpcResult } from '../core/types.ts';
 import { VERSION } from '../version.ts';
 import { assertSocketPathFits, ensurePrivateDir, runtimeDir, sessionPaths } from '../core/paths.ts';
+import { openPrivateLog } from '../core/files.ts';
 
 export interface CallOptions {
   /** Set to false to fail instead of spawning a daemon (used by `close`, `status`). */
@@ -131,7 +132,7 @@ function waitForReady(child: ChildProcess, logPath: string): Promise<void> {
 async function spawnDaemon(session: string): Promise<void> {
   const paths = sessionPaths(session);
   ensurePrivateDir(paths.root);
-  const logFd = openSync(`${paths.root}/daemon.log`, 'a');
+  const logFd = openPrivateLog(`${paths.root}/daemon.log`);
   const child = spawn(process.execPath, [daemonMainPath(), session], {
     stdio: ['ignore', 'pipe', logFd],
     detached: true,

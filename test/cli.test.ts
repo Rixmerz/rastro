@@ -36,7 +36,7 @@ afterAll(async () => {
   delete process.env.RASTRO_HOME;
   delete process.env.XDG_RUNTIME_DIR;
   delete process.env.RASTRO_ENGINE_MODULE;
-  rmSync(home, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   rmSync(runtime, { recursive: true, force: true });
 });
 

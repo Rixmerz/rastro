@@ -343,16 +343,23 @@ export class Recorder {
     this.bodyStreams = new BodyStreams(MAX_BODY_BYTES, (cdpId, body, complete) => this.keepBody(cdpId, body, complete));
   }
 
+  private readonly held = new Set<string>();
+  /** A request the guard is holding for a person: no action waits for it. */
+  noteHeld(networkId: string): void {
+    this.held.add(networkId);
+    this.markActivity();
+  }
+
   /** Requests started at or after `since` that have no answer yet. */
   pending(since = 0): number {
     let n = 0;
-    for (const { start } of this.inFlight.values()) if (start >= since) n++;
+    for (const [id, { start }] of this.inFlight) if (start >= since && !this.held.has(id)) n++;
     return n;
   }
 
   /** `GET /slow.png`: the oldest of them, to say what a wait was cut on. */
   oldestPending(since = 0): string | undefined {
-    for (const { start, label } of this.inFlight.values()) if (start >= since) return label;
+    for (const [id, { start, label }] of this.inFlight) if (start >= since && !this.held.has(id)) return label;
     return undefined;
   }
 

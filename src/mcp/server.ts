@@ -18,6 +18,9 @@ import { discoverProfiles, formatProfiles, loadBinding } from '../core/profiles.
 import type { FlowParam, ToolManifest } from '../flow/format.ts';
 import { describeLink, loadRoutines, type Routine, type RoutineCatalog } from '../routines/registry.ts';
 import { dispatchRoutine, type EngineChoice } from '../routines/dispatch.ts';
+import { assertOpenAllowed, checkLimits, limitsInForce, type McpLimits, type OpenRequest } from './limits.ts';
+import { assertWithin } from '../security/policy.ts';
+import { writeHosts } from '../routines/trust.ts';
 import { isCallerParam, isRequired, validateRoutineParams } from '../routines/params.ts';
 import { claimFloodName, defaultFloodName, detachFlood, floodStatus, listFloods, showFlood, stopFlood } from '../flood/commands.ts';
 import { readMap } from '../flood/coordinator.ts';
@@ -38,6 +41,8 @@ export interface McpServerOptions {
   routines?: RoutineExposure;
   /** Expose nothing but the routine tools: an agent that may only run vetted routines. */
   routinesOnly?: boolean;
+  /** How far this client may go, from the flags that started the server. */
+  limits?: McpLimits;
   /** Routine directories; `routineDirs()` by default. */
   dirs?: string[];
 }
@@ -158,9 +163,10 @@ export function createMcpServer(
   opts: McpServerOptions = {},
 ): McpServer {
   const exposure: RoutineExposure = opts.routinesOnly && opts.routines === 'off' ? 'catalog' : (opts.routines ?? 'tools');
+  const limits = opts.limits ?? {};
   const server = new McpServer({ name: 'rastro', version: VERSION }, { instructions: serverInstructions(exposure, opts.routinesOnly === true) });
   if (exposure !== 'off') {
-    controllers.set(server, new RoutineTools(server, callFn, defaultSession, exposure, opts.dirs));
+    controllers.set(server, new RoutineTools(server, callFn, defaultSession, exposure, opts));
   }
   if (opts.routinesOnly) return server;
 
@@ -174,6 +180,7 @@ export function createMcpServer(
       const session = resolveSession(args as { session?: string }, defaultSession);
       try {
         const { method, params } = toDispatch(args as Record<string, unknown>);
+        if (method === 'open') assertOpenAllowed(limits, session, params as OpenRequest);
         const result = await callFn(session, method, params, { signal: extra.signal });
         return { content: buildContent(session, name, result) };
       } catch (err) {
@@ -189,6 +196,7 @@ export function createMcpServer(
       url: urlField.optional(),
       allowWrite: z.array(z.string()).optional(),
       allowUpload: z.array(z.string()).optional(),
+      allowFiles: z.array(z.string()).optional().describe('Directories whose files may be opened as pages.'),
       headed: z.boolean().optional(),
       profile: z
         .string()
@@ -207,6 +215,7 @@ export function createMcpServer(
         url: a.url === undefined ? undefined : toNavigableUrl(a.url as string, process.cwd()),
         allowWrite: dropEmpty(a.allowWrite as string[] | undefined),
         allowUpload: dropEmpty(a.allowUpload as string[] | undefined),
+        allowFiles: dropEmpty(a.allowFiles as string[] | undefined),
         headed: a.headed,
         profile: a.profile,
         viewport: a.viewport,
@@ -531,10 +540,13 @@ export function routineInputShape(routine: Routine): Record<string, z.ZodTypeAny
 }
 
 function annotationsFor(tool: ToolManifest): { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean } {
+  // A client may run a read-only tool without asking, so the word in the file
+  // is not enough: with no allowWrite the guard holds the routine to it.
+  const reads = tool.effect === 'read' && (tool.allowWrite ?? []).length === 0;
   return {
-    readOnlyHint: tool.effect === 'read',
+    readOnlyHint: reads,
     destructiveHint: tool.effect === 'destructive',
-    idempotentHint: tool.effect === 'read',
+    idempotentHint: reads,
     openWorldHint: true,
   };
 }
@@ -556,6 +568,7 @@ export function formatCatalog(catalog: RoutineCatalog): string {
     for (const w of r.warnings) lines.push(`  warning: ${w}`);
   }
   if (catalog.routines.length === 0) lines.push('no routines (a flow becomes one with a tool: block)');
+  if (catalog.untrusted.length > 0) lines.push(`not approved by a person yet: ${catalog.untrusted.join(', ')} (they can run: rastro routine trust <name>)`);
   for (const p of catalog.problems) lines.push(`problem: ${p.name} (${p.file}): ${p.error}`);
   for (const s of catalog.shadowed) lines.push(`shadowed: ${s.file} by ${s.by}`);
   return lines.join('\n');
@@ -577,22 +590,31 @@ export class RoutineTools {
   private readonly defaultSession: string;
   private readonly exposure: RoutineExposure;
   private readonly dirs: string[] | undefined;
+  private readonly limits: McpLimits;
+  private readonly routinesOnly: boolean;
   private readonly live = new Map<string, { tool: RegisteredTool; hash: string }>();
   private watchers: FSWatcher[] = [];
   private timer: NodeJS.Timeout | undefined;
 
-  constructor(server: McpServer, callFn: CallFn, defaultSession: string, exposure: RoutineExposure, dirs?: string[]) {
+  constructor(server: McpServer, callFn: CallFn, defaultSession: string, exposure: RoutineExposure, opts: McpServerOptions = {}) {
     this.server = server;
     this.callFn = callFn;
     this.defaultSession = defaultSession;
     this.exposure = exposure;
-    this.dirs = dirs;
+    this.dirs = opts.dirs;
+    this.limits = opts.limits ?? {};
+    this.routinesOnly = opts.routinesOnly === true;
     this.registerStable();
     this.reload();
   }
 
   private catalog(): RoutineCatalog {
-    return loadRoutines(this.dirs ?? routineDirs());
+    return loadRoutines(this.dirs ?? routineDirs(), { trustedOnly: this.trustedOnly() });
+  }
+
+  /** An agent that may only run routines gets the ones a person approved. */
+  private trustedOnly(): boolean {
+    return this.routinesOnly || limitsInForce(this.limits).routines === 'trusted';
   }
 
   private registerStable(): void {
@@ -644,8 +666,10 @@ export class RoutineTools {
     try {
       // Validate here too, so a bad value fails before a daemon (and a
       // browser) is started for nothing.
-      validateRoutineParams(routine.flow, params);
-      const result = await dispatchRoutine(routine, params, target, { engine, callFn: this.callFn, timeoutMs: routineTimeoutMs() });
+      const values = validateRoutineParams(routine.flow, params, { declaredSecretsOnly: true });
+      const policy = limitsInForce(this.limits);
+      assertWithin(policy, { allowWrite: writeHosts(routine.flow, values, policy) });
+      const result = await dispatchRoutine(routine, params, target, { engine, callFn: this.callFn, timeoutMs: routineTimeoutMs(), trustedOnly: this.trustedOnly() });
       const data = result.data as { ok?: boolean } | null;
       return { content: buildContent(target, routine.name, result), isError: data?.ok === false };
     } catch (err) {
@@ -709,9 +733,9 @@ export class RoutineTools {
 
   /** Watches the routine directories and the verification markers. */
   watch(): void {
-    const verified = join(routinesStateDir(), 'verified');
-    ensurePrivateDir(verified);
-    for (const dir of [...(this.dirs ?? routineDirs()), verified]) {
+    const markers = ['verified', 'trusted'].map((kind) => join(routinesStateDir(), kind));
+    markers.forEach(ensurePrivateDir);
+    for (const dir of [...(this.dirs ?? routineDirs()), ...markers]) {
       try {
         this.watchers.push(watch(dir, () => this.schedule()));
       } catch {
@@ -739,6 +763,7 @@ export interface HttpOptions {
 
 export async function runMcpServer(opts?: { session?: string; http?: HttpOptions } & McpServerOptions): Promise<void> {
   const session = opts?.session ?? process.env.RASTRO_SESSION ?? 'default';
+  checkLimits(opts?.limits ?? {});
   if (opts?.http) {
     await runHttp(session, opts.http, opts);
     return;

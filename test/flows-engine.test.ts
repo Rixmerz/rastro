@@ -701,10 +701,7 @@ describe('upload as a flow step', () => {
         expect((ok.data as { ok: boolean; lines: string[] }).ok, (ok.data as { lines: string[] }).lines.join('\n')).toBe(true);
 
         // The same flow pointed outside the sandbox must refuse, not attach.
-        const refused = await engine.flowRun({ file, params: { archivo: '/etc/hostname' } });
-        const data = refused.data as { ok: boolean; reason?: string };
-        expect(data.ok).toBe(false);
-        expect(data.reason).toMatch(/upload outside allowed dirs/);
+        await expect(engine.flowRun({ file, params: { archivo: '/etc/hostname' } })).rejects.toThrow(/upload outside allowed dirs/);
       } finally {
         await engine.shutdown();
       }

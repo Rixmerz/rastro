@@ -1,53 +1,25 @@
-# Flood: a scripted map of a whole site
+# Map a whole site
 
-Use it when the goal is to *understand a site*: every screen, every button,
-and the API calls behind them. For one task on a known site, browse or use a
-routine instead. Flood costs browser time, not tokens: it runs without you,
-and you read the result.
-
-## Run
+For understanding a site: its screens, controls and API calls. For one task on it,
+browse or use a routine. It runs without you and costs time, not tokens.
 
 ```bash
-rastro -s <session> flood <url> [--name n] [--workers 2] [--depth 3] [--budget 300] [--time 10m]
-rastro flood <url> --detach         # background; then rastro flood status <name>
+rastro flood https://shop.test --detach -s shop    # starts with the login of session shop
+rastro flood status shop-test
+rastro flood show shop-test                        # about 4k tokens
+rastro flood show shop-test E7                     # one endpoint: who calls it, samples
+rastro flood show shop-test S4                     # one screen: each control, where it leads
+rastro flood resume shop-test --from S4 --depth +2
 ```
 
-- Log in first in `<session>`: workers copy its cookies. Without a running
-  session they start logged out.
-- Writes stay blocked. Do not try to widen it: flood maps what a form would
-  send, it does not send it.
-- Logout/delete/pay-like elements are skipped. Add names with `--skip a,b`.
-  Only pass `--include` when the user asked for that element.
-- Never pass `--ignore-robots` unless the user owns the site or said so.
-- A `blocked` host in the map (CAPTCHA, bot wall) is the end of the road for
-  this flood. Report it. There is no way around it, and you should not try one.
+- Read `Not in this map` first. `done` means nothing failed or was left; any other
+  status names what is missing, and your answer should too.
+- Writes are never sent, and dangerous controls (delete, pay, send, log out) are
+  pressed with the network cut, so their endpoints appear as `not sent`.
+- It stays on the host of the address. Add others with `--hosts api.shop.test`.
+- Use `--include` and `--ignore-robots` only when the user asked for them.
+- A host marked `blocked` ends there: report it.
 
-## Read
-
-```bash
-rastro flood show <name>            # overview: writes, reads, state tree, blocks (~4k tokens)
-rastro flood show <name> E7         # one endpoint: triggers, samples, drill-in commands
-rastro flood show <name> S4         # one state: each element, outcome, where it led
-```
-
-Element outcomes: `done` (led to another state), `same` (stayed, maybe
-called something), `blocked-write` (a form post the guard stopped), `error`, `blocked:<reason>`, `external`, `unreachable`,
-`skipped:denylist|skip|robots|duplicate-link|repeat|seen|disabled`, `pending`
-(left unexplored).
-
-## Dig in
-
-Every sample names its worker session and ids. Those are ordinary traces:
-
-```bash
-rastro -s flood-<name>-w2 request r311 --curl
-rastro -s flood-<name>-w2 effects 88
-rastro -s flood-<name>-w2 snapshot 88 --after
-```
-
-Over MCP, pass `session: "flood-<name>-w2"` to `rastro_request` /
-`rastro_effects`.
-
-To go deeper where it matters: `rastro flood resume <name> --from S4 --depth +2`.
-To turn an endpoint into something repeatable, make a routine that reaches it,
-then `flow link` it.
+Each sample names its worker session, and its traces stay after the flood:
+`rastro request r311 --curl -s flood-shop-test-w2`. `rastro flood rm shop-test`
+removes everything.

@@ -61,6 +61,24 @@ export function promptInTerminal(argv: string[]): never {
   process.exit(res.status ?? 1);
 }
 
+/**
+ * For what only a person may decide: asks at the controlling terminal, which
+ * a program driving this command with pipes does not have. It keeps an agent
+ * from doing it by itself; it does not stop one that can open terminals.
+ */
+export function requirePerson(what: string, details: string[] = []): void {
+  if (!hasTty()) throw new RastroError(`${what} needs a person at a terminal`, 'run the command yourself in a terminal');
+  const fd = openSync('/dev/tty', 'r+');
+  try {
+    writeSync(fd, `${[...details, `${what}? [y/N] `].join('\n')}`);
+    const buf = Buffer.alloc(256);
+    const answer = buf.subarray(0, readSync(fd, buf, 0, 256, null)).toString('utf8').trim().toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') throw new RastroError(`${what}: not confirmed`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function readSecretInteractively(label: string, argv: string[]): string {
   if (!hasTty()) promptInTerminal(argv);
   return promptSecret(label);

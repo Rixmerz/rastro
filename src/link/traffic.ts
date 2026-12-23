@@ -2,7 +2,7 @@
 // made (its redirects folded in), with the body parsed into fields.
 
 import type { RequestRecord } from '../core/types.ts';
-import { charsetOf } from './runtime/text.ts';
+import { charsetOf, decodeIn } from './runtime/text.ts';
 import { isWrite } from './runtime/template.ts';
 import type { Field } from './runtime/types.ts';
 
@@ -85,11 +85,10 @@ export function parseMultipart(body: string, boundary: string): MultipartPart[] 
 /** Form fields of a body or query sent by a page in `charset`. */
 export function parsePairs(text: string, charset: string): Field[] {
   if (charset === 'utf-8') return [...new URLSearchParams(text)].map(([name, value]) => ({ name, value }));
-  const decoder = new TextDecoder(charset);
   const decode = (s: string): string => {
     const bytes: number[] = [];
     for (const m of s.replace(/\+/g, ' ').matchAll(/%([0-9A-Fa-f]{2})|([^])/g)) bytes.push(m[1] !== undefined ? parseInt(m[1], 16) : m[2]!.charCodeAt(0) & 0xff);
-    return decoder.decode(Uint8Array.from(bytes));
+    return decodeIn(Uint8Array.from(bytes), charset);
   };
   return text.split('&').filter(Boolean).map((pair) => {
     const eq = pair.indexOf('=');

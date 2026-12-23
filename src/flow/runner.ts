@@ -21,7 +21,8 @@ import { project, selectJson } from './json-path.ts';
 import { captureMorePages } from './pages.ts';
 import { quote, sanitize } from '../format/text.ts';
 import type { Session } from '../engine/session.ts';
-import type { SecretRegistry } from '../security/redact.ts';
+import { maskDeep, type SecretRegistry } from '../security/redact.ts';
+import { playwrightError } from '../perception/pw-error.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
 import type { RunActionInput } from '../engine/engine.ts';
 
@@ -42,6 +43,8 @@ export interface FlowRunnerCore {
   now(): number;
   readBody(hash: string): Buffer | null;
   open(params: Record<string, unknown>): Promise<RpcResult>;
+  /** The address, checked: a flow may not open what `goto` would refuse. */
+  navigable(url: string): string;
   runAction(input: RunActionInput): Promise<RpcResult>;
   /** `rastro wait`, for what only the engine sees. */
   wait(params: Record<string, unknown>): Promise<RpcResult>;
@@ -164,8 +167,8 @@ function checkReferences(steps: FlowStep[], values: Record<string, string>, firs
   });
 }
 
-/** Every file has to be one the run may read, before anything is sent. Returns what is wrong, by step. */
-function checkUploads(core: FlowRunnerCore, steps: FlowStep[], values: Record<string, string>, first: number): { step: number; message: string } | undefined {
+/** Every file has to be one the run may read, before anything is sent: found half-way, a write has already gone out. */
+function checkUploads(core: FlowRunnerCore, steps: FlowStep[], values: Record<string, string>, first: number): void {
   const problem = (step: FlowStep): string | undefined => {
     const raw = step as unknown as Record<string, unknown>;
     const files = 'upload' in raw ? ((raw['values'] as string[] | undefined) ?? [raw['value'] as string]) : [];
@@ -174,7 +177,7 @@ function checkUploads(core: FlowRunnerCore, steps: FlowStep[], values: Record<st
       try {
         core.assertUploadAllowed(file);
       } catch (err) {
-        return `${(err as Error).message}: ${quote(file, 120)}; nothing was run`;
+        return `${(err as Error).message}: ${quote(file, 120)}`;
       }
     }
     for (const branch of [raw['then'], raw['else']]) {
@@ -187,9 +190,8 @@ function checkUploads(core: FlowRunnerCore, steps: FlowStep[], values: Record<st
   };
   for (let i = first; i < steps.length; i++) {
     const message = problem(steps[i]!);
-    if (message !== undefined) return { step: i + 1, message };
+    if (message !== undefined) throw new RastroError(`step ${i + 1}: ${message}; nothing was run`);
   }
-  return undefined;
 }
 
 /**
@@ -310,12 +312,7 @@ interface RunCtx {
 
 /** A value leaves the run masked, whatever its shape. */
 function maskValue(core: FlowRunnerCore, value: unknown): unknown {
-  // Value by value: masking the JSON text breaks it when a secret is a number, and misses one that JSON escapes.
-  if (typeof value === 'string') return core.secrets.mask(value);
-  if (typeof value === 'number') return core.secrets.mask(String(value)) === String(value) ? value : core.secrets.mask(String(value));
-  if (Array.isArray(value)) return value.map((v) => maskValue(core, v));
-  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [core.secrets.mask(k), maskValue(core, v)]));
-  return value;
+  return maskDeep(value, (t) => core.secrets.mask(t), { keys: true });
 }
 
 async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<StepOutcome> {
@@ -334,7 +331,7 @@ async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
     ctx.lines.push(`[${label}] read ${step.as!} · ${result.chars} chars from ${result.region}`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -398,7 +395,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
       case 'open':
       case 'goto': {
         const { value, secret } = resolveValue(raw[kind] as string, flow, paramValues, core.secrets);
-        const url = toNavigableUrl(value);
+        const url = core.navigable(value);
         result = await act({
           kind,
           source: 'flow',
@@ -470,13 +467,12 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     if (expect) {
       const outcome = await checkExpect(core, expect, reqRef.current);
       const held = [...new Set(summary?.blockedWrites ?? [])];
-      if (!outcome.ok && held.length > 0) outcome.message += `. Its write was blocked: rastro open --allow-write ${held.map((h) => sanitize(h, 80)).join(',')}`;
+      if (!outcome.ok && held.length > 0) outcome.message += `. Its write was blocked; if the person agrees: rastro allow --write ${held.map((h) => sanitize(h, 80)).join(',')}`;
       return outcome;
     }
     return { ok: true };
   } catch (err) {
-    const message = err instanceof RastroError ? err.message : err instanceof Error ? err.message : String(err);
-    return { ok: false, message };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -595,7 +591,7 @@ async function runWait(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
     ctx.lines.push(`[${label}] wait`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -623,7 +619,7 @@ async function runAssert(ctx: RunCtx, step: FlowStep, label: string): Promise<St
     ctx.lines.push(`[${label}] assert`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -721,7 +717,7 @@ export async function runFlow(
     // unfamiliar site: allow writes to the host it opens, the same way
     // `rastro open --allow-write` would for an interactive session.
     const host = firstNavigationHost(flow.steps.slice(startIndex), paramValues);
-    if (host !== undefined) await core.open({ allowWrite: [host] });
+    if (host !== undefined) await core.open({ allowWrite: [host].filter(Boolean), implied: true });
   }
   const ctx: RunCtx = {
     core,
@@ -736,17 +732,15 @@ export async function runFlow(
     ...(opts.onStep ? { onStep: opts.onStep } : {}),
   };
 
-  const badFile = core.session ? checkUploads(core, flow.steps, paramValues, startIndex) : undefined;
-  const outcome: StepsOutcome = badFile
-    ? { ok: false, failLabel: String(badFile.step), message: badFile.message }
-    : await runSteps(ctx, flow.steps, undefined, startIndex);
+  if (core.session) checkUploads(core, flow.steps, paramValues, startIndex);
+  const outcome = await runSteps(ctx, flow.steps, undefined, startIndex);
   const outputs = Object.keys(ctx.outputs).length > 0 ? { outputs: ctx.outputs } : {};
 
   if (!outcome.ok) {
     const message = core.secrets.mask(`step ${outcome.failLabel} failed: ${outcome.message}`);
     ctx.lines.push(message);
     const numericStep = Number(outcome.failLabel.split('.')[0]);
-    if (numericStep < flow.steps.length && !badFile) ctx.lines.push(`not run: ${numericStep + 1 === flow.steps.length ? `step ${flow.steps.length}` : `steps ${numericStep + 1}-${flow.steps.length}`}`);
+    if (numericStep < flow.steps.length) ctx.lines.push(`not run: ${numericStep + 1 === flow.steps.length ? `step ${flow.steps.length}` : `steps ${numericStep + 1}-${flow.steps.length}`}`);
     return { ok: false, stepsRun: ctx.countRef.count, failedStep: numericStep, reason: message, lines: ctx.lines, ...(outcome.blocked !== undefined ? { blocked: outcome.blocked } : {}), ...outputs };
   }
 

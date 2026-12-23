@@ -2,6 +2,8 @@
 // daemon (browser runs), the HTTP runner and the MCP server, so an agent reads
 // the same thing whichever engine ran.
 
+import { sanitize } from '../format/text.ts';
+
 export interface WriteRecord {
   method: string;
   /** Path without the query: a query can carry a session key (Moodle's sesskey). */
@@ -41,6 +43,8 @@ export interface RoutineResult {
   unsaved?: string;
   /** Stopped at something only a person can answer: `captcha`, `2fa`, `bot-block`. */
   blocked?: string;
+  /** Hosts the write guard stopped during the run. */
+  blockedHosts?: string[];
   /** What a caller should know about a result that is not wrong, such as a list cut short. */
   notes?: string[];
   /** What this browser run said about the routine's HTTP recipe. */
@@ -55,11 +59,7 @@ export function runExitCode(data: unknown): 0 | 1 | 3 {
   return ok !== false ? 0 : blocked !== undefined ? 3 : 1;
 }
 
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-
-export function isWriteMethod(method: string): boolean {
-  return !READ_METHODS.has(method.toUpperCase());
-}
+export { isWriteMethod } from '../security/rules.ts';
 
 export function pathOf(url: string): string {
   try {
@@ -144,6 +144,10 @@ export function formatRoutineResult(result: RoutineResult): string {
     lines.push(formatWrites(result.writes));
   }
   if (result.unsaved !== undefined) lines.push(`nothing was sent after ${result.unsaved}: if the page saves on its own, that part is not saved`);
+
+  if (result.blockedHosts) {
+    lines.push(`writes blocked to ${result.blockedHosts.map((h) => sanitize(h, 80)).join(', ')}: outside the routine's allowWrite${result.ok ? '' : ' (a page that loads its data by POST needs its host there, a read routine too)'}`);
+  }
 
   if (!result.ok) {
     lines.push(result.retrySafe ? 'retry is safe' : 'a write was sent: do NOT retry before checking what it did');

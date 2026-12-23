@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { call, listSessions } from '../src/daemon/client.ts';
 import { runDaemon } from '../src/daemon/server.ts';
 import { RastroError } from '../src/core/types.ts';
+import { parsePolicy } from '../src/security/policy.ts';
 import { createEngine as createFakeEngine } from './helpers/fake-engine.ts';
 import type { Engine } from '../src/core/types.ts';
 
@@ -234,6 +235,26 @@ describe('daemon lifecycle', () => {
     // The third idle check reports "closed" — now it shuts down for real.
     await done;
     expect(existsSync(sock)).toBe(false);
+  });
+
+  test('the policy is checked before any method runs, every reveal included', async () => {
+    const session = track('policy-gate');
+    let ran = 0;
+    const engine = {
+      policy: parsePolicy('reveal: false', 'policy.yaml'),
+      cookies: async () => ({ text: `ran ${String(++ran)}`, data: null }),
+      close: async () => ({ text: 'closed', data: null }),
+      shutdown: async () => undefined,
+    } as unknown as Engine & { shutdown(): Promise<void> };
+    let listening = (): void => undefined;
+    const ready = new Promise<void>((resolve) => (listening = resolve));
+    const done = runDaemon(session, engine, { idleMs: 60_000, onListening: () => listening() });
+    await ready;
+    await expect(call(session, 'cookies', { reveal: true }, { spawn: false })).rejects.toThrow(/not allowed by the policy/);
+    expect(ran).toBe(0);
+    expect((await call(session, 'cookies', {}, { spawn: false })).text).toBe('ran 1');
+    await call(session, 'close', {}, { spawn: false });
+    await done;
   });
 
   // R17: engine.close() (the RPC method) already shuts the engine down; the

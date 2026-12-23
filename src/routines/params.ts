@@ -4,8 +4,8 @@
 // generated input schema. Values leave here as strings: that is all a flow
 // substitutes.
 
-import { homedir } from 'node:os';
-import { isAbsolute, join, normalize } from 'node:path';
+import { isAbsolute, normalize } from 'node:path';
+import { expandHome } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
 import { referencedParams, visitStepTexts, type Flow, type FlowParam } from '../flow/format.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
@@ -18,12 +18,6 @@ export function isCallerParam(def: FlowParam): boolean {
 /** A caller parameter with neither a value source nor a default. */
 export function isRequired(def: FlowParam): boolean {
   return isCallerParam(def) && def.default === undefined;
-}
-
-function expandHome(path: string): string {
-  if (path === '~') return homedir();
-  if (path.startsWith('~/')) return join(homedir(), path.slice(2));
-  return path;
 }
 
 function coerce(name: string, def: FlowParam, raw: unknown): string {
@@ -71,7 +65,7 @@ function coerce(name: string, def: FlowParam, raw: unknown): string {
 }
 
 /** Every supplied value checked against its declaration; an unknown name is a typo, never something to ignore. */
-function coerceProvided(declared: Record<string, FlowParam>, provided: Record<string, unknown> | undefined, what: 'routine' | 'flow'): Record<string, string> {
+function coerceProvided(declared: Record<string, FlowParam>, provided: Record<string, unknown> | undefined, what: 'routine' | 'flow', opts: { declaredSecretsOnly?: boolean } = {}): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, raw] of Object.entries(provided ?? {})) {
     if (!Object.hasOwn(declared, name)) {
@@ -83,8 +77,12 @@ function coerceProvided(declared: Record<string, FlowParam>, provided: Record<st
       throw new RastroError(`param ${name} comes from the keyring and cannot be supplied`);
     }
     if (raw === undefined) continue;
-    // Its value is only known once the daemon has read the keyring.
-    out[name] = typeof raw === 'string' && parseSecretRef(raw) !== null ? raw : coerce(name, def, raw);
+    // The value of a stored secret is only known once the daemon has read the keyring.
+    const stored = typeof raw === 'string' && parseSecretRef(raw) !== null;
+    if (stored && opts.declaredSecretsOnly && def.secret !== true) {
+      throw new RastroError(`param ${name} does not take a stored secret`, 'only a param the routine declares with secret: true does');
+    }
+    out[name] = stored ? raw : coerce(name, def, raw);
   }
   return out;
 }
@@ -115,9 +113,14 @@ export function paramsOfFlow(flow: Flow): Record<string, FlowParam> {
  * able to override a secret the routine resolves itself), invalid values and
  * missing required ones — all before the first step, never half-way through.
  */
-export function validateRoutineParams(flow: Flow, provided: Record<string, unknown> | undefined): Record<string, string> {
+export function validateRoutineParams(
+  flow: Flow,
+  provided: Record<string, unknown> | undefined,
+  /** For a model calling a routine: it may name a stored secret only where the routine says one goes. */
+  opts: { declaredSecretsOnly?: boolean } = {},
+): Record<string, string> {
   const declared = flow.params ?? {};
-  const out = coerceProvided(declared, provided, 'routine');
+  const out = coerceProvided(declared, provided, 'routine', opts);
   const missing = Object.entries(declared)
     .filter(([name, def]) => isRequired(def) && out[name] === undefined)
     .map(([name]) => name);

@@ -5,13 +5,13 @@
 // pre-resolved locator bundle from the in-page capture script instead of a
 // `ref`.
 
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { copyFileSync, existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Page } from 'playwright-core';
 import type { ActionRecord, EventBucket, RequestRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
+import { expandHome, writePrivateFile } from '../core/files.ts';
 import { ensurePrivateDir } from '../core/paths.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import { buildSummary } from '../format/summary.ts';
@@ -30,7 +30,11 @@ import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
 import { formatOutputs, formatWrites } from '../routines/result.ts';
 import { GestureCapture } from './capture.ts';
 import { waitForPendingSave, withTimeLimit, writesSince } from './run-writes.ts';
+import { assertTrustedText, resolveLoginFile, writeHosts } from '../routines/trust.ts';
+import { assertWithin } from '../security/policy.ts';
 import type { EngineCore } from './engine.ts';
+import { setPermissions } from './permissions.ts';
+import type { Permissions } from './session.ts';
 import { checkRecipe } from './link-run.ts';
 
 const ParamsSchema = z.record(z.string(), z.string()).optional();
@@ -86,12 +90,8 @@ export function keepPrevious(file: string, next: string): string | undefined {
 function writeFlowFile(file: string, text: string): string | undefined {
   if (!existsSync(dirname(file))) ensurePrivateDir(dirname(file));
   const kept = keepPrevious(file, text);
-  writeFileSync(file, text, { mode: 0o600 });
+  writePrivateFile(file, text, { replace: true });
   return kept;
-}
-
-function expandHome(path: string): string {
-  return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path;
 }
 
 /** `allowUpload` of a manifest as the absolute directories the session wants. */
@@ -100,18 +100,26 @@ export function uploadDirsOf(dirs: string[] | undefined): string[] {
 }
 
 /**
- * Runs `fn` under other write and upload lists and puts the session's own back
- * whatever happens: `open` on a live session replaces them.
+ * Runs `fn` with these permissions and nothing of the session's, which come
+ * back whatever happens. `by` is who asked, for the trace.
  */
-export async function withLists<T>(core: EngineCore, lists: { allowWrite: string[]; allowUpload: string[] }, fn: () => Promise<T>): Promise<T> {
-  const session = core.session;
-  const previous = session ? { allowWrite: [...session.allowWrite], allowUpload: session.uploadDirs.slice(1) } : { allowWrite: [], allowUpload: [] };
-  await core.open(lists);
+export async function withPermissions<T>(core: EngineCore, next: Partial<Permissions>, by: string, fn: () => Promise<T>): Promise<T> {
+  if (!core.session || core.openedToCheck) await core.open({});
+  const previous = core.requireSession().permissions();
+  setPermissions(core, next, by);
   try {
     return await fn();
   } finally {
-    core.session?.applyOptions(previous);
+    if (core.session !== undefined) setPermissions(core, previous, `end of ${by}`);
   }
+}
+
+/** What a routine's file asks for, if the policy lets it: the same for `routine run` and `flow run`. */
+export function permissionsOf(core: EngineCore, flow: Flow, values: Record<string, string>): Partial<Permissions> {
+  const allowUpload = uploadDirsOf(flow.tool?.allowUpload);
+  // What the file declares has to fit the policy; what is only read off its steps is trimmed to it.
+  assertWithin(core.policy, { allowWrite: flow.tool?.allowWrite, allowUpload });
+  return { allowWrite: writeHosts(flow, values, core.policy), allowUpload, approveWrites: core.policy.approveWrites };
 }
 
 type Gesture = Exclude<CapturedEvent, { kind: 'missed' }>;
@@ -169,13 +177,13 @@ export class FlowController {
     }
     const url = params.url === undefined ? undefined : toNavigableUrl(params.url);
 
-    if (!this.core.session) {
+    if (!this.core.session || this.core.openedToCheck) {
       // Recording is an intentional, human-driven session: allow writes to
       // the host being recorded, the same reasoning as the flow runner's
       // auto-launch (see runner.ts). The host comes from `url` when given,
       // else from the continued flow's own navigations.
       const hosts = url !== undefined ? [new URL(url).hostname] : navigationHosts(recording.from?.steps ?? [], values).slice(0, 1);
-      await this.core.open({ headed, allowWrite: hosts });
+      await this.core.open({ headed, allowWrite: hosts.filter(Boolean), implied: true });
     } else if (headed) {
       // A session opened earlier is headless, and a human cannot drive what
       // they cannot see. Switching costs a relaunch (headed is a property of
@@ -441,12 +449,12 @@ export class FlowController {
       if (result.ok && tool && tool.effect !== 'read') await waitForPendingSave(core, firstAction);
       return result;
     };
-    // The lists a routine's file asks for hold whichever command runs it.
-    const result = await withTimeLimit(core, params.limitMs, () =>
-      tool && (tool.allowWrite !== undefined || tool.allowUpload !== undefined)
-        ? withLists(core, { allowWrite: tool.allowWrite ?? navigationHosts(flow.steps, values), allowUpload: uploadDirsOf(tool.allowUpload) }, run)
-        : run(),
-    );
+    // The lists a routine's file asks for hold whichever command runs it, and need the same trust.
+    const lists = tool && (tool.allowWrite !== undefined || tool.allowUpload !== undefined) ? permissionsOf(core, flow, values) : undefined;
+    if (lists && core.policy.routines === 'trusted') {
+      assertTrustedText(flow.name, text, tool!.login === undefined ? undefined : readText(resolveLoginFile(tool!.login, params.file)));
+    }
+    const result = await withTimeLimit(core, params.limitMs, () => (lists ? withPermissions(core, lists, `flow ${flow.name}`, run) : run()));
     const finished = core.now();
     if (!result.ok) result.lines.push(formatWrites(writesSince(core, start)));
     if (result.blocked !== undefined) result.lines.push(`hint: ${blockedHint(result.failedStep)}`);
@@ -481,10 +489,12 @@ export class FlowController {
     }
     const steps = withoutMissingFiles(flow.steps, params.params ?? {}, flow.params ?? {});
 
-    if (!core.session) {
-      await core.open({ allowWrite: [] });
-      core.openedToCheck = true;
-    }
+    const uploads = uploadDirsOf(flow.tool?.allowUpload);
+    assertWithin(core.policy, { allowUpload: uploads });
+    const unchosen = !core.session || core.openedToCheck;
+    if (!core.session) await core.open({ allowWrite: [] });
+    // Off during the walk, whose first step would otherwise open it for real.
+    core.openedToCheck = false;
     await core.ensureAlive();
     const session = core.session!;
     const previousTab = session.activeTabId;
@@ -497,7 +507,7 @@ export class FlowController {
       session.activeTabId = session.tabIdForPage(page)!;
       await core.ensureAlive();
       session.refuse = ({ url, resourceType }) => (/^(?:script|stylesheet|font)$/i.test(resourceType) || dangerInUrl(url) === undefined ? undefined : 'blocked');
-      check = await withTimeLimit(core, params.limitMs, () => withLists(core, { allowWrite: [], allowUpload: [...session.uploadDirs.slice(1), ...uploadDirsOf(flow.tool?.allowUpload)] }, async () => {
+      check = await withTimeLimit(core, params.limitMs, () => withPermissions(core, { allowWrite: [], approveWrites: false, allowUpload: [...session.uploadDirs.slice(1), ...uploads] }, `flow check ${flow.name}`, async () => {
         const run = await runFlow({ core }, { ...flow, steps }, { params: values, onStep: walk.onStep });
         const done: FlowCheck = { ok: run.ok, checked: walk.checked, total: flow.steps.length, wouldSend: walk.wouldSend };
         if (walk.uncheckedFrom !== undefined) done.uncheckedFrom = walk.uncheckedFrom;
@@ -519,6 +529,7 @@ export class FlowController {
     } finally {
       await page.close().catch(() => undefined);
       session.refuse = previousRefuse;
+      core.openedToCheck = unchosen;
       if (session.tab(previousTab)) session.activeTabId = previousTab;
     }
     return { text: formatCheck(flow.name, check, walk.lines), data: check };

@@ -10,12 +10,13 @@ import { RastroError } from '../core/types.ts';
 import { parseFlow, stepKind, substitute, type CaptureSpec, type Condition, type Expect, type Flow, type FlowStep } from '../flow/format.ts';
 import { runFlow } from '../flow/runner.ts';
 import { compileRecipe, NotLinkable } from '../link/compile.ts';
-import { isWriteRequest, recipeHosts, recipePathFor, stringifyRecipe, type Recipe, type RecipeOutput } from '../link/recipe.ts';
+import { recipeHosts, recipePathFor, stringifyRecipe, type Recipe, type RecipeOutput } from '../link/recipe.ts';
 import { readTraffic } from '../link/traffic.ts';
 import { recipeDifference } from '../link/verify.ts';
 import { linkStatus, recordLinkRun } from '../routines/link-state.ts';
 import { isCallerParam, resolveRunValues } from '../routines/params.ts';
 import { contentHash } from '../routines/state.ts';
+import { isWriteMethod } from '../security/rules.ts';
 import type { EngineCore } from './engine.ts';
 import { keepPrevious } from './flows.ts';
 import { bodyReader, runTraffic, sessionCookies, type RunRange } from './link-run.ts';
@@ -150,7 +151,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
       says,
       waits,
     });
-    if (flow.tool && flow.tool.effect !== 'read' && !recipe.requests.some(isWriteRequest)) throw new NotLinkable('the routine writes but its recipe would send no write');
+    if (flow.tool && flow.tool.effect !== 'read' && !recipe.requests.some((r) => isWriteMethod(r.method))) throw new NotLinkable('the routine writes but its recipe would send no write');
     // A recipe that does not even give back the run it was made from is wrong already.
     const traffic = readTraffic(run.requests, body);
     traffic.unsupported.push(...run.otherWrites);
@@ -170,7 +171,7 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   await core.exportCookieJar(recipeHosts(recipe));
 
   const { verified, missing } = linkStatus(hash, callerParams);
-  const writes = recipe.requests.filter(isWriteRequest).length;
+  const writes = recipe.requests.filter((r) => isWriteMethod(r.method)).length;
   const extracted = recipe.requests.flatMap((r) => Object.keys(r.extract ?? {}));
   const forms = recipe.requests.filter((r) => r.submit).map((r) => `${r.id} from ${r.submit!.page}`);
   const lines = [

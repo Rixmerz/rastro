@@ -10,6 +10,7 @@ import { parseFlow, stepKind, type Flow, type FlowStep, type ToolManifest } from
 import { parseRecipe, recipePathFor, type Recipe } from '../link/recipe.ts';
 import { linkStatus } from './link-state.ts';
 import { contentHash, isVerified } from './state.ts';
+import { isTrusted } from './trust.ts';
 
 /** Also the MCP tool-name rule, minus the length the client adds as a prefix. */
 const ROUTINE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -38,6 +39,8 @@ export interface Routine {
   tool: ToolManifest;
   hash: string;
   verified: boolean;
+  /** A person approved these exact bytes (`routine trust`). */
+  trusted: boolean;
   warnings: string[];
   link?: RoutineLink;
 }
@@ -81,6 +84,8 @@ export interface RoutineCatalog {
   problems: RoutineProblem[];
   /** Same name in a later directory; the earlier one won. */
   shadowed: { name: string; file: string; by: string }[];
+  /** Left out by `trustedOnly`: they wait for a person's approval. */
+  untrusted: string[];
 }
 
 function isFlowFile(file: string): boolean {
@@ -150,9 +155,10 @@ export function readRoutine(file: string): Routine | RoutineProblem | null {
   }
 
   const hash = contentHash(text);
-  const routine: Routine = { name, file, flow, tool: flow.tool, hash, verified: isVerified(hash), warnings: lintRoutine(flow) };
+  const routine: Routine = { name, file, flow, tool: flow.tool, hash, verified: isVerified(hash), trusted: false, warnings: lintRoutine(flow) };
   const link = readLink(file, hash);
   if (link) routine.link = link;
+  routine.trusted = isTrusted(routine);
   return routine;
 }
 
@@ -160,8 +166,10 @@ export function isRoutine(entry: Routine | RoutineProblem | null): entry is Rout
   return entry !== null && 'flow' in entry;
 }
 
-export function loadRoutines(dirs: string[] = routineDirs()): RoutineCatalog {
-  const catalog: RoutineCatalog = { routines: [], problems: [], shadowed: [] };
+/** With `trustedOnly`, a file nobody approved does not even take its name: one
+ * that comes with a repository must not hide the person's own. */
+export function loadRoutines(dirs: string[] = routineDirs(), opts: { trustedOnly?: boolean } = {}): RoutineCatalog {
+  const catalog: RoutineCatalog = { routines: [], problems: [], shadowed: [], untrusted: [] };
   const seen = new Map<string, string>();
 
   for (const dir of dirs) {
@@ -174,6 +182,10 @@ export function loadRoutines(dirs: string[] = routineDirs()): RoutineCatalog {
     for (const fileName of files) {
       const entry = readRoutine(join(dir, fileName));
       if (entry === null) continue;
+      if (opts.trustedOnly && !(isRoutine(entry) && entry.trusted)) {
+        catalog.untrusted.push(entry.name);
+        continue;
+      }
       const winner = seen.get(entry.name);
       if (winner !== undefined) {
         catalog.shadowed.push({ name: entry.name, file: entry.file, by: winner });
@@ -187,10 +199,11 @@ export function loadRoutines(dirs: string[] = routineDirs()): RoutineCatalog {
   return catalog;
 }
 
-export function findRoutine(name: string, dirs?: string[]): Routine {
-  const catalog = loadRoutines(dirs);
+export function findRoutine(name: string, dirs?: string[], opts: { trustedOnly?: boolean } = {}): Routine {
+  const catalog = loadRoutines(dirs, opts);
   const routine = catalog.routines.find((r) => r.name === name);
   if (routine) return routine;
+  if (catalog.untrusted.includes(name)) throw new RastroError(`routine ${name} is not trusted: nobody has approved this version of it`, `the person can review and approve it: rastro routine trust ${name}`);
   const problem = catalog.problems.find((p) => p.name === name);
   if (problem) throw new RastroError(`routine ${name} is unusable: ${problem.error}`);
   const known = catalog.routines.map((r) => r.name);

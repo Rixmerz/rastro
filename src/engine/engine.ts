@@ -2,7 +2,7 @@
 // issue against a session. Orchestrates session.ts (browser lifecycle),
 // recorder.ts (trace capture) and the pure attribution/format modules.
 
-import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { request as playwrightRequest, type Locator, type Page } from 'playwright-core';
@@ -20,14 +20,17 @@ import type {
   RpcResult,
 } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import { hostAllowed, toNavigableUrl } from '../core/target.ts';
 import { loadProxy, parseProxy, proxyFor, saveProxy, type ProxySettings } from '../core/proxy.ts';
 import { ensureSessionDirs, sessionPaths, type SessionPaths } from '../core/paths.ts';
-import { describeAllowWrite, describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
+import { describeBinding, loadBinding, OWN_PROFILE, resolveProfileRef, sameProfile, saveBinding } from '../core/profiles.ts';
 import { TraceStore } from '../store/db.ts';
 import { BodyStore } from '../store/bodies.ts';
-import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskHeaders, maskUrlSecrets } from '../security/redact.ts';
-import { quote, sanitize } from '../format/text.ts';
+import { SecretRegistry, MASK, isSensitiveFieldName, maskBody, maskDeep, maskHeaders, maskText, maskUrlSecrets } from '../security/redact.ts';
+import { playwrightError } from '../perception/pw-error.ts';
+import { writePrivateFile } from '../core/files.ts';
+import { secretValues } from '../perception/secret-fields.ts';
+import { assertMethodAllowed, assertProfileAllowed, loadPolicy, type Policy } from '../security/policy.ts';
+import { fence, quote, sanitize } from '../format/text.ts';
 import { buildView, findRef, formatView, interactiveItems, nameOf, newInteractiveCount } from '../perception/view.ts';
 import { ExtraRefs, findExtraControls, hintFor, type ExtraControls } from '../perception/controls.ts';
 import { maskPasswords } from '../perception/passwords.ts';
@@ -53,10 +56,11 @@ import { toHar } from '../export/har.ts';
 import { toPerfetto } from '../export/perfetto.ts';
 import { Session, type DialogAnswer, type SeenDialog, type TabRecord } from './session.ts';
 import { ActParamsSchema, checkActParams, locateByText, performAct, targetLabel, type ActParams } from './act.ts';
-import { explainActionError, playwrightError } from './action-error.ts';
+import { explainActionError } from './action-error.ts';
 import { formatSize, reserveFile } from './downloads.ts';
 import { fillForm, FillFormSchema, runSteps, StepsSchema, type ActOutcome } from './form.ts';
 import { WaitParamsSchema, waitFor } from './wait.ts';
+import { allow, approve, describeHeld, describePermissions, initialPermissions, narrowPermissions, navigableUrl, notePermissions, setPermissions } from './permissions.ts';
 import { describeViewport, parseViewport } from './viewport.ts';
 import { Recorder } from './recorder.ts';
 import { SANDBOX_WARNING, sandboxDisabled } from './launch.ts';
@@ -87,6 +91,10 @@ const OpenParamsSchema = z.object({
   headed: z.boolean().optional(),
   allowWrite: z.array(z.string()).optional(),
   allowUpload: z.array(z.string()).optional(),
+  allowHosts: z.array(z.string()).optional(),
+  allowFiles: z.array(z.string()).optional(),
+  approveWrites: z.boolean().optional(),
+  implied: z.boolean().optional(),
   dialogs: z.enum(['accept', 'dismiss']).optional(),
   pwTrace: z.boolean().optional(),
   /** `http://user:password@host:port`, `socks5://…`, or `none`. */
@@ -142,11 +150,13 @@ const ExportParamsSchema = z.object({
   path: z.string().optional(),
   bodies: z.boolean().optional(),
   reveal: z.boolean().optional(),
+  force: z.boolean().optional(),
 });
 const ActionIdSchema = z.object({ action: z.union([z.number(), z.string()]).transform((v) => Number(v)) });
 const RoutineRunParamsSchema = z.object({
   file: z.string(),
   limitMs: z.number().positive().optional(),
+  trustedOnly: z.boolean().optional(),
   params: z.record(z.string(), z.unknown()).optional(),
 });
 const FlowLinkParamsSchema = z.object({
@@ -259,7 +269,7 @@ export function withWindowCutNote(text: string, timedOut: boolean, maxWindowMs: 
 
 /** Silence that closes an action's window. Short, because what arrives after
  * it is not lost: the next command adopts it (`adoptLate`). */
-const QUIET_MS = 200;
+const QUIET_MS = Number(process.env.RASTRO_QUIET_MS) || 200;
 /** A click or a fill on an element that is not ready. Navigations and flow
  * steps keep the longer `timeoutMs`. */
 const ACTION_TIMEOUT_MS = 5000;
@@ -343,6 +353,8 @@ export class EngineCore implements Engine {
   readonly store: TraceStore;
   readonly secrets = new SecretRegistry();
   session: Session | undefined;
+  /** The person's limits, read once: editing the file takes a new session, on purpose. */
+  readonly policy: Policy;
 
   private readonly bodies: BodyStore;
   private readonly paths: SessionPaths;
@@ -373,8 +385,9 @@ export class EngineCore implements Engine {
   private fellBack: { tabId: string; backTo: string }[] = [];
   private readonly secretsFile: string;
 
-  private constructor(paths: SessionPaths) {
+  private constructor(paths: SessionPaths, policy: Policy) {
     this.paths = paths;
+    this.policy = policy;
     this.store = TraceStore.open(paths.db);
     const existing = this.store.getSession();
     if (existing) {
@@ -446,11 +459,9 @@ export class EngineCore implements Engine {
 
   private maskData<T>(value: T, reveal = false): T {
     if (reveal) return value;
-    const walk = (node: unknown): unknown => {
-      if (typeof node === 'string') return this.secrets.mask(node);
-      if (Array.isArray(node)) return node.map(walk);
-      if (node !== null && typeof node === 'object') {
-        const obj = { ...(node as Record<string, unknown>) };
+    return maskDeep(value, (text) => this.secrets.mask(text), {
+      object: (node) => {
+        const obj = { ...node };
         if (isRequestRecordLike(obj)) {
           const headers = obj.requestHeaders;
           obj.requestHeaders = maskHeaders(headers, false);
@@ -460,13 +471,9 @@ export class EngineCore implements Engine {
           }
         }
         if (isCookieRecordLike(obj)) obj.value = MASK;
-        const out: Record<string, unknown> = {};
-        for (const [key, val] of Object.entries(obj)) out[key] = walk(val);
-        return out;
-      }
-      return node;
-    };
-    return walk(value) as T;
+        return obj;
+      },
+    });
   }
 
   /** The daemon announces each call before making it, and `undefined` after. */
@@ -498,10 +505,10 @@ export class EngineCore implements Engine {
     return this.call?.signal.aborted === true;
   }
 
-  static async create(sessionName: string): Promise<EngineCore> {
+  static async create(sessionName: string, policy: Policy = loadPolicy()): Promise<EngineCore> {
     const paths = sessionPaths(sessionName);
     ensureSessionDirs(paths);
-    return new EngineCore(paths);
+    return new EngineCore(paths, policy);
   }
 
   now(): number {
@@ -520,7 +527,7 @@ export class EngineCore implements Engine {
 
   // --- session lifecycle -------------------------------------------------
 
-  private requireSession(): Session {
+  requireSession(): Session {
     if (!this.session) throw new RastroError('no browser open', 'run rastro open <url>');
     return this.session;
   }
@@ -583,12 +590,15 @@ export class EngineCore implements Engine {
   openedToCheck = false;
 
   async open(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    this.openedToCheck = false;
     const params = parse(OpenParamsSchema, rawParams);
     const launching = !this.session;
+    // Nobody chose what a browser that `flow check` started allows: this is its real opening.
+    const unchosen = this.openedToCheck;
+    this.openedToCheck = false;
 
     if (params.profile !== undefined) {
       const wanted = params.profile.trim().toLowerCase() === OWN_PROFILE ? null : resolveProfileRef(params.profile);
+      if (wanted !== null) assertProfileAllowed(this.policy, `${wanted.browser}:${wanted.profileDirectory}`);
       if (this.session) {
         // The profile decides the browser process, like headed, but unlike
         // headed it cannot be switched under the agent's feet: the old one may
@@ -613,6 +623,11 @@ export class EngineCore implements Engine {
       saveProxy(this.paths, wanted);
     }
 
+    // Checked before anything starts: a session left open by a refused address
+    // would then have to be widened instead of opened right.
+    const allowFiles = params.allowFiles ?? this.session?.permissions().allowFiles ?? [];
+    const url = params.url === undefined ? undefined : navigableUrl(params.url, allowFiles, this.policy, launching ? 'rastro open <file> --allow-file' : 'rastro allow --file');
+
     if (!this.session) {
       this.config = {
         quietMs: params.quietMs ?? this.config.quietMs,
@@ -623,15 +638,19 @@ export class EngineCore implements Engine {
       };
 
       this.sessionHeaded = params.headed ?? false;
+      const bound = loadBinding(this.paths);
+      if (bound !== null) assertProfileAllowed(this.policy, `${bound.browser}:${bound.profileDirectory}`);
       // An explicit allowlist wins for this run; otherwise the one saved with
       // the borrowed profile applies.
-      const allowWrite = params.allowWrite ?? loadBinding(this.paths)?.allowWrite;
+      const permissions = initialPermissions(this.policy, params, bound?.allowWrite);
       const session = await Session.launch(
         this.paths,
-        { headed: params.headed, allowWrite, allowUpload: params.allowUpload, dialogs: params.dialogs },
+        { headed: params.headed, dialogs: params.dialogs, ...permissions },
         {
           onPageCreated: (tab: TabRecord) => {
-            this.attachPromises.set(tab.page, this.recorder.attach(tab.page, tab.id));
+            const attaching = this.recorder.attach(tab.page, tab.id);
+            attaching.catch(() => undefined); // a tab can close while it is being wired
+            this.attachPromises.set(tab.page, attaching);
             // A new tab is activity: without this, a click that only opens a
             // popup (no network/DOM change on the opener) can go quiet before
             // the popup's own `tab_open` event has been recorded, dropping it
@@ -681,9 +700,21 @@ export class EngineCore implements Engine {
             }
             this.store.addEvent({ t: this.now(), type: 'blocked_write', actionId: null, bucket: null, tabId, requestId: null, data });
           },
-          onWriteSent: (tabId, method, url, resourceType) => {
+          onBlockedRequest: (tabId, method, url) => {
+            const host = URL.canParse(url) ? new URL(url).host || 'local file' : '';
+            this.store.addEvent({ t: this.now(), type: 'blocked_request', actionId: null, bucket: null, tabId, requestId: null, data: { method, url, host } });
+          },
+          onWorkerSocketSent: (tabId, url, message) => {
             this.recorder.markActivity();
-            this.store.addEvent({ t: this.now(), type: 'write_sent', actionId: null, bucket: null, tabId, requestId: null, data: { method, url, resourceType } });
+            this.store.addEvent({ t: this.now(), type: 'ws_sent', actionId: null, bucket: null, tabId, requestId: null, data: { url, bytes: message.length, payload: message } });
+          },
+          onHeldWrite: (write) => {
+            if (write.networkId !== undefined) this.recorder.noteHeld(write.networkId);
+            this.store.addEvent({ t: this.now(), type: 'held_write', actionId: null, bucket: null, tabId: write.tabId, requestId: null, data: { id: write.id, what: describeHeld(this, write) } });
+          },
+          onWriteSent: (tabId, method, url, resourceType, _networkId, held) => {
+            this.recorder.markActivity();
+            this.store.addEvent({ t: this.now(), type: 'write_sent', actionId: null, bucket: null, tabId, requestId: null, data: { method, url, resourceType, ...(held === undefined ? {} : { held }) } });
           },
           onRequestSeen: (tabId, method, url, resourceType, networkId) => {
             this.recorder.noteSighting(networkId, tabId, method, url, resourceType);
@@ -696,8 +727,10 @@ export class EngineCore implements Engine {
             this.store.addEvent({ t: this.now(), type: 'crash', actionId: null, bucket: null, tabId, requestId: null, data: { target: tabId } });
           },
         },
+        this.policy,
       );
       this.session = session;
+      notePermissions(this, 'open', describePermissions(session.permissions()));
       if (this.config.pwTrace) await this.startTracing();
     } else {
       // R10: `open` on an already-open session must not silently drop these
@@ -709,11 +742,9 @@ export class EngineCore implements Engine {
         actionTimeoutMs: params.timeoutMs ?? this.config.actionTimeoutMs,
         pwTrace: this.config.pwTrace,
       };
-      const applyOpts: { allowWrite?: string[]; allowUpload?: string[]; dialogs?: 'accept' | 'dismiss' } = {};
-      if (params.allowWrite !== undefined) applyOpts.allowWrite = params.allowWrite;
-      if (params.allowUpload !== undefined) applyOpts.allowUpload = params.allowUpload;
-      if (params.dialogs !== undefined) applyOpts.dialogs = params.dialogs;
-      this.session.applyOptions(applyOpts);
+      const next = unchosen ? initialPermissions(this.policy, params, loadBinding(this.paths)?.allowWrite) : narrowPermissions(this.session, params);
+      setPermissions(this, next, 'open');
+      if (params.dialogs !== undefined) this.session.applyOptions({ dialogs: params.dialogs });
       if (params.pwTrace && !this.config.pwTrace) {
         await this.startTracing();
         this.config.pwTrace = true;
@@ -740,7 +771,6 @@ export class EngineCore implements Engine {
     if (params.viewport !== undefined || params.mobile !== undefined) {
       await this.session!.setEmulation(parseViewport(params.viewport ?? 'mobile', { mobile: params.mobile }));
     }
-    const url = params.url === undefined ? undefined : toNavigableUrl(params.url);
     if (params.geolocation !== undefined) await this.session!.setGeolocation(parseGeolocation(params.geolocation));
     if (params.httpAuth !== undefined) {
       const at = url ?? page.url();
@@ -768,16 +798,21 @@ export class EngineCore implements Engine {
       // Said on every launch, because the inverse mistake is silent: starting
       // the browser by hand while Rastro holds its profile hands the new
       // window to Rastro's (often headless) instance instead of opening one.
-      const writes = describeAllowWrite(this.session!.allowWrite);
+      const writes = describePermissions(this.session!.permissions());
       result.text = `profile: ${describeBinding(borrowed)} (the user's own) · ${writes} · ${borrowed.label} must stay closed until this session closes (rastro close)\n${result.text}`;
     }
     return result;
   }
 
+  navigable(target: string): string {
+    return navigableUrl(target, this.requireSession().permissions().allowFiles, this.policy, 'rastro allow --file');
+  }
+
   async goto(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(NavParamsSchema, rawParams);
     if (!params.url) throw new RastroError('goto requires a url');
-    const url = toNavigableUrl(params.url);
+    await this.ensureAlive();
+    const url = this.navigable(params.url);
     return this.runAction({
       kind: 'goto',
       source: 'agent',
@@ -836,7 +871,7 @@ export class EngineCore implements Engine {
     }
   }
 
-  /** The page's accessibility tree, with what its password fields hold already
+  /** The page's accessibility tree, with what its secret fields hold already
    * masked, or an error that says how to get out when the page is stuck and
    * will never give it. */
   private async readTree(page: Page, ms = PAGE_READ_MS): Promise<AriaNode[]> {
@@ -871,7 +906,7 @@ export class EngineCore implements Engine {
       // the file owner-only.
       const yamlText = await page.ariaSnapshot({ mode: 'ai' });
       const filePath = join(this.paths.out, `view-${Date.now()}.yaml`);
-      writeFileSync(filePath, this.secrets.mask(yamlText), { mode: 0o600 });
+      writePrivateFile(filePath, maskText(this.secrets.mask(yamlText)));
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
@@ -906,11 +941,11 @@ export class EngineCore implements Engine {
       await this.readTree(page);
     }
     const result = await readText(page, opts);
-    const text = this.secrets.mask(result.text);
+    const text = maskText(this.secrets.mask(result.text));
     const left = result.notRead.length === 0 ? '' : ` · not read: ${this.secrets.mask(result.notRead.slice(0, 5).map((n) => sanitize(n, 60)).join(', '))}${result.notRead.length > 5 ? ` and ${String(result.notRead.length - 5)} more` : ''} (rastro screenshot)`;
-    const header = `${page.url()} · ${quote(await this.safeTitle(page))} · ${result.region} · ${result.chars} chars${left}`;
+    const header = `${sanitize(page.url())} · ${quote(await this.safeTitle(page))} · ${result.region} · ${result.chars} chars${left}`;
     const data = { url: page.url(), region: result.region, chars: result.chars, truncated: result.truncated, text, ...(result.notRead.length > 0 ? { notRead: result.notRead } : {}) };
-    return { text: `${this.secrets.mask(header)}\n${text}`, data: this.maskData(data) };
+    return { text: `${this.secrets.mask(header)}\n${fence(text)}`, data: this.maskData(data) };
   }
 
   /** The browser's PDF viewer has no text to read: hand over the file. */
@@ -921,7 +956,7 @@ export class EngineCore implements Engine {
     if (!res.ok()) throw new RastroError(`this page is a PDF and asking for it again answered ${String(res.status())}`, 'rastro screenshot shows what is on the screen');
     const body = await res.body();
     const path = reserveFile(this.paths.downloads, new URL(page.url()).pathname.split('/').at(-1) || 'document.pdf');
-    writeFileSync(path, body, { mode: 0o600 });
+    writePrivateFile(path, body, { replace: true });
     return { text: `this page is a PDF, saved to ${quote(path, 400)} ${formatSize(body.length)}: read it from there`, data: { url: page.url(), file: path, size: body.length }, files: [path] };
   }
 
@@ -1410,6 +1445,11 @@ export class EngineCore implements Engine {
             // best effort: an unresolvable bundle just means detail()/flows lose a fallback locator.
           }
           if (ctx.target?.inputType === 'password') ctx.secret = true;
+          else if (params.kind === 'fill' || params.kind === 'type') {
+            // Not `evaluateAll`: it looks a ref up in the page's own world, which has none.
+            const [held] = await locator.evaluate(secretValues).catch(() => [null]);
+            if (held != null) ctx.secret = true;
+          }
           // Registered before it is typed: an error message can quote it.
           if (ctx.secret && ctx.value) this.secrets.add(ctx.value);
         }
@@ -1447,7 +1487,11 @@ export class EngineCore implements Engine {
   }
 
   async steps(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    return runSteps(parse(StepsSchema, rawParams), (method, params) => this[method](params));
+    return runSteps(parse(StepsSchema, rawParams), (method, params) => {
+      // The daemon only saw a call to `steps`.
+      assertMethodAllowed(this.policy, method, params);
+      return this[method](params);
+    });
   }
 
   async wait(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1682,7 +1726,7 @@ export class EngineCore implements Engine {
         const buf = this.bodies.read(rec.bodyHash);
         if (buf) {
           const filePath = join(this.paths.out, `${rec.id}-body`);
-          writeFileSync(filePath, reveal ? buf : this.maskBodyBytes(buf, rec.mimeType), { mode: 0o600 });
+          writePrivateFile(filePath, reveal ? buf : this.maskBodyBytes(buf, rec.mimeType), { replace: true });
           files.push(filePath);
         }
       } else {
@@ -1699,6 +1743,10 @@ export class EngineCore implements Engine {
     // headers and nothing else. Carry whatever the text form carries.
     const data = { ...this.maskData(rec, reveal), ...(body ? { body: body.text, bodyTruncated: body.truncated } : {}) };
     return { text, data, ...(files.length ? { files } : {}) };
+  }
+
+  private maskedJson(value: unknown): string {
+    return JSON.stringify(maskDeep(value, (text) => maskText(this.secrets.mask(text)), { keys: true }));
   }
 
   /** A stored body with its credential fields masked; binary content as is. */
@@ -1722,10 +1770,11 @@ export class EngineCore implements Engine {
   }
 
   async screenshot(rawParams: Record<string, unknown>): Promise<RpcResult> {
-    const params = parse(z.object({ path: z.string().optional(), full: z.boolean().optional() }), rawParams);
+    const params = parse(z.object({ path: z.string().optional(), full: z.boolean().optional(), force: z.boolean().optional() }), rawParams);
     const page = await this.ensureAlive();
     const filePath = params.path ?? join(this.paths.out, `screenshot-${Date.now()}.png`);
-    await page.screenshot({ path: filePath, fullPage: params.full ?? false });
+    const type = /\.jpe?g$/i.test(filePath) ? 'jpeg' : 'png';
+    writePrivateFile(filePath, await page.screenshot({ type, fullPage: params.full ?? false }), { replace: params.force });
     if (params.full) await this.session!.reapplyEmulation(page, true);
     return { text: filePath, data: { file: filePath }, files: [filePath] };
   }
@@ -1761,9 +1810,9 @@ export class EngineCore implements Engine {
     // Same rule the formatted text already applies: a field named like a
     // credential is masked even if its value was never typed through `act`
     // (so never registered in `secrets`) — e.g. a token the page set itself.
-    const masked = entries.map((e) => (!reveal && isSensitiveFieldName(e.key) ? { ...e, value: MASK } : e));
     if (raw === undefined) return { text: 'this page has no readable storage', data: [] };
-    return { text: formatStorage(entries, reveal, this.secrets), data: this.maskData(masked, reveal) };
+    const masked = entries.map((e) => (!reveal && isSensitiveFieldName(e.key) ? { ...e, value: MASK } : reveal ? e : { ...e, value: maskBody(e.value, undefined, false) }));
+    return { text: formatStorage(masked, reveal, this.secrets), data: this.maskData(masked, reveal) };
   }
 
   async tabs(rawParams: Record<string, unknown>): Promise<RpcResult> {
@@ -1796,6 +1845,7 @@ export class EngineCore implements Engine {
   }
 
   async eval(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    assertMethodAllowed(this.policy, 'eval', rawParams);
     const params = z.object({ ref: z.string().optional(), expr: z.string() }).parse(rawParams);
     const page = await this.ensureAlive();
     let result: unknown;
@@ -1815,6 +1865,7 @@ export class EngineCore implements Engine {
   }
 
   async replay(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    assertMethodAllowed(this.policy, 'replay', rawParams);
     const params = parse(ReplayParamsSchema, rawParams);
     if (!params.yes) {
       // An error, not a note: this exits non-zero, so a script that replays
@@ -1833,13 +1884,8 @@ export class EngineCore implements Engine {
       source: 'agent',
       targetName: rec.url,
       perform: async (_page, ctx) => {
-        let host = '';
-        try {
-          host = new URL(rec.url).hostname;
-        } catch {
-          // malformed URL: falls through to blocked below, same as the live write guard.
-        }
-        const allowed = hostAllowed(host, session.allowWrite);
+        const host = URL.canParse(rec.url) ? new URL(rec.url).hostname : '';
+        const allowed = session.mayWrite(rec.method, rec.url) && session.mayReach(rec.url);
         if (!allowed) {
           this.store.addEvent({
             t: this.now(),
@@ -1855,6 +1901,16 @@ export class EngineCore implements Engine {
         ctx.requests.push(await this.sendReplay(session, rec, ctx));
       },
     });
+  }
+
+  async allow(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    const result = allow(this, rawParams);
+    this.openedToCheck = false; // now somebody chose
+    return result;
+  }
+
+  async approve(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    return approve(this, rawParams);
   }
 
   /** Sends a recorded request again and records it as one more, so that what
@@ -1953,7 +2009,7 @@ export class EngineCore implements Engine {
       const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.har`);
       // Belt-and-suspenders: also scrub any typed secret that slipped past
       // the structural header/body masking above (e.g. echoed into a URL).
-      writeFileSync(filePath, maskUrlSecrets(this.secrets.mask(JSON.stringify(har))), { mode: 0o600 });
+      writePrivateFile(filePath, this.maskedJson(har), { replace: params.force });
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
@@ -1965,7 +2021,7 @@ export class EngineCore implements Engine {
         sessionName: sessionRec?.name ?? 'default',
       });
       const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.json`);
-      writeFileSync(filePath, maskUrlSecrets(this.secrets.mask(JSON.stringify(perfetto))), { mode: 0o600 });
+      writePrivateFile(filePath, this.maskedJson(perfetto), { replace: params.force });
       return { text: filePath, data: { file: filePath }, files: [filePath] };
     }
 
@@ -1973,21 +2029,21 @@ export class EngineCore implements Engine {
     if (!this.config.pwTrace) {
       throw new RastroError('pw-trace export requires a recording', 'start one now, on this same session: rastro open --pw-trace');
     }
-    // S4: a Playwright trace zip embeds screenshots/DOM snapshots with
-    // whatever was typed and the live cookie jar — it cannot be redacted
-    // after the fact the way HAR/perfetto can. Refuse once a secret has been
-    // typed this session unless the caller explicitly accepts that.
-    if (this.secrets.size > 0 && !params.reveal) {
-      throw new RastroError(
-        'export pw-trace refused: a secret was typed this session and the trace cannot be redacted',
-        'pass --reveal to export anyway',
-      );
+    // S4: a Playwright trace holds the cookies, headers and bodies of the whole
+    // session and cannot be redacted, whether or not a password was typed.
+    if (!params.reveal) {
+      throw new RastroError('export pw-trace refused: it holds cookies, headers and typed text in clear', 'pass --reveal to export it anyway, or export har');
     }
     const filePath = params.path ?? join(this.paths.exports, `export-${Date.now()}.zip`);
-    await session.context.tracing.stop({ path: filePath });
-    chmodSync(filePath, 0o600);
+    const zip = join(this.paths.out, `trace-${Date.now()}.zip`);
+    await session.context.tracing.stop({ path: zip });
     // tracing.stop ends the recording; restart it so later actions keep being traced.
     await session.context.tracing.start({ screenshots: true, snapshots: true });
+    try {
+      writePrivateFile(filePath, readFileSync(zip), { replace: params.force });
+    } finally {
+      rmSync(zip, { force: true });
+    }
     const warning = 'warning: pw-trace is NOT redacted; it contains typed text and cookies';
     return { text: `${filePath}\n${warning}`, data: { file: filePath }, files: [filePath] };
   }
@@ -2048,6 +2104,7 @@ export class EngineCore implements Engine {
     const input: RoutineRunInput = { file: params.file };
     if (params.params !== undefined) input.params = params.params;
     if (params.limitMs !== undefined) input.limitMs = params.limitMs;
+    if (params.trustedOnly !== undefined) input.trustedOnly = params.trustedOnly;
     const result = await runRoutineInBrowser(this, input);
     return { text: formatRoutineResult(result), data: result };
   }

@@ -4,6 +4,7 @@
 import type { ActionRecord, EffectSummary, RequestRecord, SentWrite, TraceEvent } from '../core/types.ts';
 import type { PageDiff } from '../perception/page-diff.ts';
 import { isSensitiveFieldName } from '../security/redact.ts';
+import { isWriteMethod } from '../security/rules.ts';
 import { plural, quote, sanitize } from './text.ts';
 import { shortUrl } from './output.ts';
 import { formatSize } from '../engine/downloads.ts';
@@ -49,8 +50,6 @@ const NAME_TEXTS = 2;
 const NAME_KEYS = 3;
 const NAME_WRITES = 3;
 
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-
 function sentWrite(r: RequestRecord): SentWrite {
   const write: SentWrite = { id: r.id, method: r.method, url: r.url };
   if (r.status !== undefined) write.status = r.status;
@@ -69,7 +68,7 @@ export function withLateRequests(summary: EffectSummary, late: RequestRecord[]):
     ...summary,
     requests: summary.requests + late.length,
     failed: sortFailed(failed),
-    writes: [...(summary.writes ?? []), ...late.filter((r) => !READ_METHODS.has(r.method)).map(sentWrite)],
+    writes: [...(summary.writes ?? []), ...late.filter((r) => isWriteMethod(r.method)).map(sentWrite)],
   };
 }
 
@@ -124,6 +123,8 @@ export function buildSummary(input: SummaryInput): EffectSummary {
   const downloadFiles: string[] = [];
   const started = new Map<number, string>();
   const blockedWrites: string[] = [];
+  const blockedRequests: string[] = [];
+  const heldWrites: string[] = [];
   const wsSent: string[] = [];
   const otherWrites: string[] = [];
   const storage: string[] = [];
@@ -198,13 +199,22 @@ export function buildSummary(input: SummaryInput): EffectSummary {
         blockedWrites.push(d.host);
         break;
       }
+      case 'blocked_request': {
+        blockedRequests.push((event.data as { host: string }).host);
+        break;
+      }
+      case 'held_write': {
+        heldWrites.push((event.data as { what: string }).what);
+        break;
+      }
       case 'ws_sent': {
         const d = event.data as { url: string };
         wsSent.push(URL.canParse(d.url) ? new URL(d.url).host : d.url);
         break;
       }
       case 'write_sent': {
-        const d = event.data as { method: string; url: string };
+        const d = event.data as { method: string; url: string; held?: string };
+        if (d.held !== undefined) break; // an approved write: the action itself says so
         const key = `${d.method} ${d.url}`;
         const left = counted.get(key) ?? 0;
         if (left > 0) counted.set(key, left - 1);
@@ -235,13 +245,15 @@ export function buildSummary(input: SummaryInput): EffectSummary {
     ...(downloadFiles.length > 0 ? { downloadFiles } : {}),
     ...(started.size > 0 ? { downloading: [...started.values()] } : {}),
     blockedWrites,
+    ...(blockedRequests.length > 0 ? { blockedRequests } : {}),
+    ...(heldWrites.length > 0 ? { heldWrites } : {}),
     wsSent,
     otherWrites,
     blocked: blocked ?? blockedState,
     hiddenBackground,
     hiddenUnattributed,
   };
-  const writes = attributedRequests.filter((r) => !READ_METHODS.has(r.method)).map(sentWrite);
+  const writes = attributedRequests.filter((r) => isWriteMethod(r.method)).map(sentWrite);
   if (writes.length > 0) summary.writes = writes;
   if (storage.length > 0) summary.storage = storage;
   if (tabsClosed.length > 0) summary.tabsClosed = tabsClosed;
@@ -358,6 +370,15 @@ function summaryParts(summary: EffectSummary, base?: string, failedAction = fals
   if (summary.blockedWrites.length > 0) {
     const hosts = [...new Set(summary.blockedWrites)];
     parts.push(`${plural(summary.blockedWrites.length, 'write')} blocked (${hosts.join(', ')})`);
+  }
+
+  if (summary.blockedRequests && summary.blockedRequests.length > 0) {
+    parts.push(`${plural(summary.blockedRequests.length, 'request')} blocked (${[...new Set(summary.blockedRequests)].join(', ')})`);
+  }
+
+  for (const what of summary.heldWrites ?? []) {
+    const id = what.split(' ', 1)[0]!;
+    parts.push(`write held, not sent: ${what} (rastro approve ${id}, or deny ${id})`);
   }
 
   if (summary.otherWrites && summary.otherWrites.length > 0) {

@@ -5,30 +5,22 @@
 // the daemon can scope the session's lists and knows which requests the run
 // sent.
 
-import { readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { RastroError } from '../core/types.ts';
-import { resolveFlowRef } from '../core/paths.ts';
 import { navigationHosts, parseFlow, type Flow } from '../flow/format.ts';
 import { evaluateCondition, runFlow, type RunFlowResult } from '../flow/runner.ts';
 import { resolveRunValues, validateRoutineParams } from '../routines/params.ts';
 import { contentHash, isVerified, markVerified, recordRun } from '../routines/state.ts';
 import type { RoutineResult } from '../routines/result.ts';
 import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
-import { blockedHint, uploadDirsOf, withLists } from './flows.ts';
+import { assertTrustedText, resolveLoginFile } from '../routines/trust.ts';
+import { assertWithin, clipWrites } from '../security/policy.ts';
+import { blockedHint, permissionsOf, withPermissions } from './flows.ts';
 import { waitForPendingSave, withTimeLimit, writesOf } from './run-writes.ts';
 import type { EngineCore } from './engine.ts';
+import { setPermissions } from './permissions.ts';
 import { checkRecipe } from './link-run.ts';
-
-/** A `login:` reference: a sibling of the routine first, then the usual lookup. */
-function resolveLoginFile(ref: string, routineFile: string): string {
-  if (!ref.includes('/') && !/\.ya?ml$/i.test(ref)) {
-    const sibling = join(dirname(routineFile), `${ref}.yaml`);
-    if (existsSync(sibling)) return sibling;
-  }
-  return resolveFlowRef(ref);
-}
 
 function nextActionId(core: EngineCore): number {
   return (core.store.lastAction()?.id ?? 0) + 1;
@@ -47,6 +39,15 @@ export interface RoutineRunInput {
   params?: Record<string, unknown>;
   /** Milliseconds after which nothing more is sent. */
   limitMs?: number;
+  /** Refuse anything a person has not trusted, whatever the caller's list said. */
+  trustedOnly?: boolean;
+}
+
+/** Hosts whose writes the allowlist stopped during the run; those cut because the run itself was stopped are another matter. */
+function blockedHosts(core: EngineCore, firstAction: number): string[] {
+  const start = core.store.actions({ from: firstAction, limit: 1 })[0]?.t0;
+  if (start === undefined || core.stopReason !== undefined) return [];
+  return [...new Set(core.store.events({ since: start, types: ['blocked_write'] }).map((e) => String(e.data['host'])))];
 }
 
 export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInput): Promise<RoutineResult> {
@@ -56,38 +57,43 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
   const name = basename(input.file).replace(/\.ya?ml$/i, '');
   if (!flow.tool) throw new RastroError(`${name} is a flow, not a routine`, 'add a tool: block to expose it');
   const tool = flow.tool;
+  const loginText = tool.login === undefined ? undefined : readFileSync(resolveLoginFile(tool.login, input.file), 'utf8');
+  if (input.trustedOnly === true || core.policy.routines === 'trusted') assertTrustedText(name, text, loginText);
   const values = validateRoutineParams(flow, input.params);
 
-  const allowWrite = tool.allowWrite ?? navigationHosts(flow.steps, values);
-  const allowUpload = uploadDirsOf(tool.allowUpload);
+  const permissions = permissionsOf(core, flow, values);
+  const { allowWrite = [] } = permissions;
 
   let firstAction = nextActionId(core);
   let attemptFirst = firstAction;
   let loginRefreshed = false;
   let unsaved: string | undefined;
-  /** Whatever goes wrong after the first action is a failed run with its writes, never a bare error. */
-  const attempt = async (which: Flow, params: Record<string, string>): Promise<RunFlowResult> => {
+  /** Before the first action nothing can have been sent, and the error says
+   * more on its own. After it, the report of what was sent must survive. */
+  const reported = async (run: () => Promise<RunFlowResult>): Promise<RunFlowResult> => {
     try {
-      return await runFlow({ core }, which, { params });
+      return await run();
     } catch (err) {
       if (nextActionId(core) === firstAction) throw err;
-      return { ok: false, stepsRun: 0, reason: (err as Error).message, lines: [] };
+      return { ok: false, stepsRun: nextActionId(core) - firstAction, reason: core.secrets.mask(err instanceof Error ? err.message : String(err)), lines: [] };
     }
   };
+  const attempt = (which: Flow, params: Record<string, string>): Promise<RunFlowResult> => reported(() => runFlow({ core }, which, { params }));
 
-  const run = await withTimeLimit(core, input.limitMs, () => withLists(core, { allowWrite, allowUpload }, async () => {
+  const run = await withTimeLimit(core, input.limitMs, () => withPermissions(core, permissions, `routine ${name}`, () => reported(async () => {
     firstAction = attemptFirst = nextActionId(core);
     let result = await attempt(flow, values);
 
-    if (!result.ok && tool.login !== undefined && tool.loginWhen !== undefined && core.stopReason === undefined && writesOf(core, firstAction).length === 0) {
+    if (!result.ok && loginText !== undefined && tool.loginWhen !== undefined && core.stopReason === undefined && writesOf(core, firstAction).length === 0) {
       if (await evaluateCondition(core, tool.loginWhen, [])) {
-        const loginFlow = parseFlow(readFileSync(resolveLoginFile(tool.login, input.file), 'utf8'));
+        const loginFlow = parseFlow(loginText);
         // The login form usually posts to its own host (an SSO one, often), so
         // widen the list for the login run by that flow's own hosts.
-        const loginHosts = loginFlow.tool?.allowWrite ?? navigationHosts(loginFlow.steps, {});
-        core.session?.applyOptions({ allowWrite: [...new Set([...allowWrite, ...loginHosts])] });
+        const loginHosts = loginFlow.tool?.allowWrite ?? clipWrites(core.policy, navigationHosts(loginFlow.steps, {}));
+        assertWithin(core.policy, { allowWrite: loginHosts });
+        setPermissions(core, { allowWrite: [...new Set([...allowWrite, ...loginHosts])] }, `login ${tool.login!}`);
         const login = await attempt(loginFlow, {});
-        core.session?.applyOptions({ allowWrite });
+        setPermissions(core, { allowWrite }, `routine ${name}`);
         if (!login.ok) {
           result = { ...result, reason: `login flow ${tool.login} failed: ${login.reason ?? 'unknown error'}` };
           if (login.blocked !== undefined) result.blocked = login.blocked;
@@ -104,7 +110,7 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
       if (edit) unsaved = edit.name !== '' ? `«${edit.name}»` : `#${edit.id}`;
     }
     return result;
-  }));
+  })));
 
   const lastAction = core.store.lastAction()?.id ?? 0;
   const finished = core.now();
@@ -130,6 +136,8 @@ export async function runRoutineInBrowser(core: EngineCore, input: RoutineRunInp
   };
   if (run.ok && tool.effect !== 'read' && writes.length === 0) result.wroteNothing = true;
   else if (run.ok && unsaved !== undefined) result.unsaved = unsaved;
+  const stopped = blockedHosts(core, firstAction);
+  if (stopped.length > 0) result.blockedHosts = stopped;
   if (recipe) result.recipe = recipe;
   if (run.outputs) result.outputs = run.outputs;
   const finalUrl = currentUrl(core);

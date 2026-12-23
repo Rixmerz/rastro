@@ -11,6 +11,7 @@ import { sessionPaths } from '../src/core/paths.ts';
 import { loadProxy, parseProxy, proxyFor, proxyUrl, sessionFetch } from '../src/core/proxy.ts';
 import { call } from '../src/daemon/client.ts';
 import { EngineCore } from '../src/engine/engine.ts';
+import { within } from '../src/engine/deadline.ts';
 import { assertDisplay, explainLaunchError } from '../src/engine/launch.ts';
 import type { MinimalView } from '../src/perception/view.ts';
 import { startEnginePages, type EnginePages } from './fixtures/engine-pages.ts';
@@ -114,8 +115,8 @@ describe('recovery', () => {
     const client = await page.context().newCDPSession(page);
     const crashed = new Promise((resolve) => page.once('crash', resolve));
     void client.send('Page.crash').catch(() => undefined);
-    await crashed;
-    const view = await core.view({});
+    await within(10_000, crashed, () => new Error('the browser did not report the crash'));
+    const view = await within(15_000, core.view({}), () => new Error('no view after the crash'));
     expect(view.text).toContain('Nothing');
     expect(core.takeNotice()).toMatch(/^recovered: the page crashed · back at 127\.0\.0\.1:\d+\/nothing, without what was typed on it\n$/);
     expect(core.session!.allTabs()).toHaveLength(1);
@@ -151,10 +152,10 @@ describe('recovery', () => {
 
   test('a Playwright trace can start on a session already open (FI17)', async () => {
     const { core } = await opened('/nothing');
-    await expect(core.export({ format: 'pw-trace' })).rejects.toThrow('requires a recording');
+    await expect(core.export({ format: 'pw-trace', reveal: true })).rejects.toThrow('requires a recording');
     await core.open({ pwTrace: true });
     await click(core, 'Nothing');
-    const { data } = await core.export({ format: 'pw-trace' });
+    const { data } = await core.export({ format: 'pw-trace', reveal: true });
     expect(statSync((data as { file: string }).file).size).toBeGreaterThan(0);
   });
 
@@ -201,7 +202,10 @@ describe('clients that leave (FI6, FI8)', () => {
 
   test('each call can carry its own limit', async () => {
     const ref = refIn((await call('leave', 'goto', { url: `${pages.origin}/covered` }).then(() => call('leave', 'view', {}))).data, 'Hidden');
+    const start = performance.now();
     await expect(call('leave', 'act', { ref, kind: 'click' }, { actionTimeoutMs: 300 })).rejects.toThrow(/is covered by/);
+    // The session's own limit is 5 s.
+    expect(performance.now() - start).toBeLessThan(4000);
   });
 
   test('a daemon that dies mid-call is reported at once', async () => {

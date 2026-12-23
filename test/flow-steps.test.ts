@@ -43,6 +43,8 @@ interface Row {
   /** Page the step runs on; the step comes after the `open`. */
   page?: string;
   steps: string;
+  /** The page sends them at once, each on its own connection. */
+  anyOrder?: boolean;
   /** What the server gets. */
   sends?: string[];
   /** What the run hands back. */
@@ -57,7 +59,7 @@ const ROWS: Record<StepKind, Row> = {
   forward: { steps: '- goto: "{{site}}/home"\n- back: true\n- forward: true\n  expect: { url: /home }\n- assert: { text: Welcome }' },
   reload: { steps: '- fill: { label: Name }\n  value: gone\n- reload: true\n- press: Enter\n  target: { label: Name }', sends: ['/w/enter '] },
   click: { steps: '- click: { role: button, name: Press }\n  expect: { requests: ["POST /w/click 2xx"] }', sends: ['/w/click'] },
-  dblclick: { steps: '- dblclick: { role: button, name: Press }\n  expect: { requests: ["POST /w/dblclick 2xx"] }', sends: ['/w/click', '/w/click', '/w/dblclick'] },
+  dblclick: { steps: '- dblclick: { role: button, name: Press }\n  expect: { requests: ["POST /w/dblclick 2xx"] }', sends: ['/w/click', '/w/click', '/w/dblclick'], anyOrder: true },
   hover: { steps: '- hover: { text: Hover here }\n  expect: { requests: ["POST /w/hover 2xx"] }', sends: ['/w/hover'] },
   check: { steps: '- check: { label: Plain }\n- check: { label: Styled }', sends: ['/w/check true', '/w/check2 true'] },
   uncheck: { steps: '- check: { label: Styled }\n- uncheck: { label: Styled }', sends: ['/w/check2 true', '/w/check2 false'] },
@@ -110,7 +112,7 @@ describe.each(Object.entries({ ...ROWS, ...FIELDS }))('%s', (_kind, row) => {
   test('flow run', async () => {
     const run = await runText(flowText(row));
     expect(run.ok, run.text).toBe(true);
-    expect(said(site.writes())).toEqual(row.sends ?? []);
+    expect(row.anyOrder ? said(site.writes()).sort() : said(site.writes())).toEqual(row.sends ?? []);
     if (row.outputs) expect(run.outputs).toEqual(row.outputs);
   });
 
@@ -121,7 +123,7 @@ describe.each(Object.entries({ ...ROWS, ...FIELDS }))('%s', (_kind, row) => {
     const shown = outputs === undefined ? code : code.replace(/\}\);\n$/, `  console.log('OUT ' + JSON.stringify(${outputs}));\n});\n`);
     const { ok, output } = await runSpec(home, shown, { SITE: site.origin, WHO: 'Ann', FILE: params()['file']! });
     expect(ok, `${output}\n${code}`).toBe(true);
-    expect(said(site.writes())).toEqual(row.sends ?? []);
+    expect(row.anyOrder ? said(site.writes()).sort() : said(site.writes())).toEqual(row.sends ?? []);
     if (outputs !== undefined) expect(JSON.parse(/OUT (.*)/.exec(output)![1]!)).toEqual(row.outputs![outputs]);
   });
 

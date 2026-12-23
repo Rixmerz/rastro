@@ -128,9 +128,7 @@ describe('what was sent is always told (RU2, RU3, RU16)', () => {
   test('a file outside the allowed folders is found before anything is sent', async () => {
     const file = write(`- open: ${site.origin}/plus\n- click: { role: button, name: Add }\n- open: ${site.origin}/attach\n- upload: { label: Document }\n  value: ${join(home, 'elsewhere.txt')}`, TOOL);
     writeFileSync(join(home, 'elsewhere.txt'), 'x');
-    const run = await routineRun(file);
-    expect(run).toMatchObject({ ok: false, failedStep: '4', retrySafe: true });
-    expect(run.text).toContain('nothing was run');
+    await expect(routineRun(file)).rejects.toThrow(/step 4: upload outside allowed dirs.*nothing was run/);
     expect(paths()).toEqual([]);
   });
 
@@ -285,7 +283,7 @@ describe('flow check (PR10)', () => {
       // An allowlist somebody chose stays, and the failure says it was that.
       await engine.open({ allowWrite: [] });
       const held = await engine.flowRun({ file, params: { title: 'Hi' } });
-      expect(held.text).toContain('Its write was blocked: rastro open --allow-write 127.0.0.1');
+      expect(held.text).toContain('Its write was blocked; if the person agrees: rastro allow --write 127.0.0.1');
       expect(site.writes()).toHaveLength(1);
     } finally {
       await engine.shutdown();

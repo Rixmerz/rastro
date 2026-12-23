@@ -27,6 +27,9 @@ export type EventType =
   | 'storage_diff'
   | 'dom_delta'
   | 'blocked_write'
+  | 'blocked_request'
+  | 'held_write'
+  | 'permissions'
   | 'blocked_state'
   | 'crash';
 
@@ -141,7 +144,9 @@ export type ActionKind =
   | 'upload'
   | 'drag'
   | 'submit'
-  | 'replay';
+  | 'replay'
+  | 'approve'
+  | 'deny';
 
 export interface CookieDiff {
   added: number;
@@ -174,6 +179,10 @@ export interface EffectSummary {
   /** Downloads that had not ended when the action did. */
   downloading?: string[];
   blockedWrites: string[];
+  /** Hosts of requests of any kind to places pages may not reach. */
+  blockedRequests?: string[];
+  /** Writes waiting for `rastro approve`, one description each. */
+  heldWrites?: string[];
   /** Hosts a WebSocket message went out to, one entry per message. */
   wsSent?: string[];
   /** Hosts of writes the guard let out from somewhere the recorder does not
@@ -329,6 +338,9 @@ export interface OpenParams {
   allowWrite?: string[];
   /** Absolute directories `upload` may read from, besides the session uploads dir. */
   allowUpload?: string[];
+  allowHosts?: string[];
+  allowFiles?: string[];
+  approveWrites?: boolean;
   dialogs?: 'accept' | 'dismiss';
   pwTrace?: boolean;
   quietMs?: number;
@@ -370,6 +382,8 @@ export type RpcMethod =
   | 'tabs'
   | 'eval'
   | 'replay'
+  | 'allow'
+  | 'approve'
   | 'export'
   | 'recordStart'
   | 'recordStop'
