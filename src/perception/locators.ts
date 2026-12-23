@@ -107,6 +107,13 @@ async function resolveIn(scope: Locatable, b: LocatorBundle): Promise<Locator> {
   if (b.placeholder) attempts.push(() => scope.getByPlaceholder(b.placeholder!, { exact: true }));
   if (b.text) attempts.push(() => scope.getByText(b.text!, { exact: true }));
 
+  // A label that wraps its dropdown also holds the text of every option.
+  const wrapping = async (): Promise<Locator | undefined> => {
+    const own = await Promise.all((await scope.getByLabel(b.label!).all()).map(async (l) => ((await l.evaluate(factsInPage)).names.includes(b.label!) ? l : undefined)));
+    const named = own.filter((l) => l !== undefined);
+    return named.length === 1 ? named[0] : undefined;
+  };
+
   let twins = 0;
   for (const attempt of attempts) {
     const found = attempt();
@@ -121,6 +128,11 @@ async function resolveIn(scope: Locatable, b: LocatorBundle): Promise<Locator> {
     }
     if (count === 1) return found;
     twins = Math.max(twins, count);
+  }
+
+  if (twins === 0 && b.label !== undefined && b.row === undefined) {
+    const found = await wrapping();
+    if (found) return found;
   }
 
   // An id or a position says where, not what: with the page changed, it can be

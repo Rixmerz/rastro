@@ -117,6 +117,8 @@ function baseLocator(target: Target): string {
     return `page.getByRole(${JSON.stringify(role)}, { name: ${valueExprFor(target.name)}, exact: true })`;
   }
   const { label, testId, placeholder, text, css, id } = target;
+  // The label around a dropdown holds the text of every option too, so no exact match there.
+  if (label && target.tag === 'select') return `page.locator('select').and(page.getByLabel(${valueExprFor(label)}))`;
   if (label) return `page.getByLabel(${valueExprFor(label)}, { exact: true })`;
   if (testId) return `page.getByTestId(${valueExprFor(testId)})`;
   if (placeholder) return `page.getByPlaceholder(${valueExprFor(placeholder)}, { exact: true })`;
@@ -131,7 +133,10 @@ function baseLocator(target: Target): string {
 
 export function bundleToLocator(target: Target, out: Emitter = new Emitter(false)): string {
   let locator = baseLocator(target);
-  if (target.frame) locator = `(await ${out.use('frameAt')}(page, ${JSON.stringify(frameAddress(target.frame))}))${locator.slice('page'.length)}`;
+  if (target.frame) {
+    const frame = `(await ${out.use('frameAt')}(page, ${JSON.stringify(frameAddress(target.frame))}))`;
+    locator = `${frame}${locator.slice('page'.length)}`.replace('.and(page.', () => `.and(${frame}.`);
+  }
   if (target.row !== undefined) locator = `(await ${out.use('onRow')}(${locator}, ${valueExprFor(target.row)}))`;
   return locator;
 }
@@ -261,7 +266,7 @@ function emitStep(step: FlowStep, indent: string, out: Emitter): string[] {
   const kind = stepKind(step);
   const raw = step as unknown as Record<string, unknown>;
   const action = (expr: string): string[] => emitActionLines(indent, expr, raw['expect'] as Expect | undefined, out);
-  const on = (): string => bundleToLocator(raw[kind] as Target, out);
+  const on = (): string => bundleToLocator(kind === 'select' ? { ...(raw[kind] as Target), tag: 'select' } : (raw[kind] as Target), out);
   const value = (): string => valueExprFor(raw['value'] as string);
 
   switch (kind) {

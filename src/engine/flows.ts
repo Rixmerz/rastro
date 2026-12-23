@@ -483,7 +483,7 @@ export class FlowController {
       session.activeTabId = session.tabIdForPage(page)!;
       await core.ensureAlive();
       session.denyGet = denyUrl;
-      check = await withTimeLimit(core, params.limitMs, () => withLists(core, { allowWrite: [], allowUpload: uploadDirsOf(flow.tool?.allowUpload) }, async () => {
+      check = await withTimeLimit(core, params.limitMs, () => withLists(core, { allowWrite: [], allowUpload: [...session.uploadDirs.slice(1), ...uploadDirsOf(flow.tool?.allowUpload)] }, async () => {
         const run = await runFlow({ core }, { ...flow, steps }, { params: values, onStep: walk.onStep });
         const done: FlowCheck = { ok: run.ok, checked: walk.checked, total: flow.steps.length, wouldSend: walk.wouldSend };
         if (walk.uncheckedFrom !== undefined) done.uncheckedFrom = walk.uncheckedFrom;
