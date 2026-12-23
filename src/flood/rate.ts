@@ -67,10 +67,14 @@ export class HostLimiter {
    * taken earlier is never overtaken by one taken later (the flood's level
    * order depends on it). `cost` is how many actions the caller is about to
    * send; the next caller waits for all of them. */
-  async acquire(name: string, cost = 1): Promise<void> {
+  async acquire(name: string, cost = 1, stop: () => boolean = () => false): Promise<boolean> {
     const h = this.host(name);
     while (h.inFlight >= this.opts.concurrency) {
       await new Promise<void>((resolve) => h.waiters.push(resolve));
+      if (stop()) {
+        h.waiters.shift()?.();
+        return false;
+      }
     }
     h.inFlight += 1;
     this.recover(h);
@@ -84,12 +88,17 @@ export class HostLimiter {
     h.turn = new Promise<void>((resolve) => (done = resolve));
     try {
       await previous;
-      const t0 = this.clock.now();
-      if (slot > t0) await this.clock.sleep(slot - t0);
-      // A 429 seen by another worker while this one waited still applies.
-      for (let t = this.clock.now(); h.pausedUntil > t; t = this.clock.now()) {
-        await this.clock.sleep(h.pausedUntil - t);
+      // Short naps, so a stop or the deadline is seen while waiting, and a
+      // 429 seen by another worker meanwhile still applies. (One long timer
+      // would also overflow: setTimeout takes at most 2^31 ms.)
+      for (let t = this.clock.now(); Math.max(slot, h.pausedUntil) > t; t = this.clock.now()) {
+        if (stop()) {
+          this.release(name);
+          return false;
+        }
+        await this.clock.sleep(Math.min(500, Math.max(slot, h.pausedUntil) - t));
       }
+      return true;
     } finally {
       done();
     }

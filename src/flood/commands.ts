@@ -54,12 +54,21 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** A pid outlives its process: after a reboot it may be anybody's. */
+function isFlood(pid: number): boolean {
+  try {
+    return /rastro/.test(readFileSync(`/proc/${String(pid)}/cmdline`, 'utf8'));
+  } catch {
+    return process.platform !== 'linux';
+  }
+}
+
 /** The pid of a flood still running under this name, if any. */
 export function runningPid(name: string): number | undefined {
   const file = mapPaths(floodDir(name)).pid;
   if (!existsSync(file)) return undefined;
   const pid = Number(readFileSync(file, 'utf8').trim());
-  if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) return pid;
+  if (Number.isInteger(pid) && pid > 0 && pidAlive(pid) && isFlood(pid)) return pid;
   rmSync(file, { force: true });
   return undefined;
 }
@@ -73,10 +82,21 @@ export async function runFloodHere(opts: FloodOptions, call: CallFn, log: (line:
   ensurePrivateDir(opts.dir);
   const paths = mapPaths(opts.dir);
   writeFileSync(paths.pid, `${String(process.pid)}\n`, { mode: 0o600 });
+  // Ctrl-C ends a flood the way `flood stop` does: workers closed, map saved,
+  // the rest left for `flood resume`. A second one does not wait.
+  let asked = 0;
+  const onSignal = (): void => {
+    if (++asked > 1) process.exit(130);
+    log('stopping after the actions in flight; again to quit now');
+    writeFileSync(paths.stop, '', { mode: 0o600 });
+  };
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  for (const s of signals) process.on(s, onSignal);
   try {
     const previous = resume ? readMap(opts.dir) : undefined;
     return await runFlood(opts, { call, log }, previous ? { map: previous, ...(resume?.from !== undefined ? { from: resume.from } : {}) } : undefined);
   } finally {
+    for (const s of signals) process.off(s, onSignal);
     rmSync(paths.pid, { force: true });
   }
 }

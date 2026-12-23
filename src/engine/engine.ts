@@ -1473,8 +1473,8 @@ export class EngineCore implements Engine {
   async floodStep(rawParams: Record<string, unknown>): Promise<RpcResult> {
     return floodStep(this, rawParams);
   }
-  async floodExport(): Promise<RpcResult> {
-    return floodExport(this);
+  async floodExport(params: Record<string, unknown> = {}): Promise<RpcResult> {
+    return floodExport(this, params);
   }
   async floodImport(rawParams: Record<string, unknown>): Promise<RpcResult> {
     return floodImport(this, rawParams);

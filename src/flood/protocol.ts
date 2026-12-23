@@ -24,6 +24,13 @@ export interface StateView {
   url: string;
   title: string;
   hash: string;
+  /** First heading of the main region: tells apart two screens of an app that
+   * never changes its URL and draws the same controls on both. */
+  heading?: string;
+  /** Links of menus nobody has opened (hover, `<details>`, off-canvas). */
+  hidden?: { name: string; url: string }[];
+  /** Fragments that are plain anchors of this page (`#section-2`). */
+  anchors?: string[];
   /** Structure alone, without the URL. */
   structure: string;
   elements: StateElement[];
@@ -43,6 +50,8 @@ export interface StepRequest {
   retryAfter?: string;
   /** A write the guard aborted: it never left the browser. */
   blocked?: boolean;
+  /** Seen while this action ran, but nothing ties it to the click. */
+  guess?: boolean;
   /** Masked body of a write (sent or blocked). */
   body?: string;
 }
@@ -56,7 +65,7 @@ export interface StepResult {
   /** The page the element was looked up in (after reaching). */
   before: StateView;
   /** Set when an element was activated. */
-  activated?: { action: number; kind: string; error?: string };
+  activated?: { action: number; kind: string; error?: string; denied?: string };
   after: StateView;
   /** The activation changed the URL (a navigation or a pushState). */
   navigated: boolean;
@@ -64,6 +73,8 @@ export interface StepResult {
   /** captcha | 2fa | bot-block, from the activation or the reach. */
   blocked?: string;
   dialogs: string[];
+  /** Pages the click opened in another tab. */
+  popups?: string[];
   tabsOpened: number;
   downloads: string[];
   /** Every action the step recorded, reach included. */
@@ -82,5 +93,5 @@ export interface SeedState {
     secure: boolean;
     sameSite: 'Strict' | 'Lax' | 'None';
   }[];
-  origins: { origin: string; localStorage: { name: string; value: string }[] }[];
+  origins: { origin: string; localStorage: { name: string; value: string }[]; sessionStorage?: { name: string; value: string }[]; indexedDB?: unknown[] }[];
 }

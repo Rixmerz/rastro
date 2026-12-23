@@ -193,6 +193,8 @@ export class Session {
   uploadDirs: string[];
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
+  /** Set by a flood: why a GET must not be sent, or undefined. */
+  denyGet?: (url: string) => string | undefined;
 
   private readonly tabs = new Map<string, TabRecord>();
   private readonly crashedTabs = new Set<string>();
@@ -660,12 +662,20 @@ export class Session {
     const tabId = (event.frameId === undefined ? undefined : this.tabByTarget.get(event.frameId)) ?? this.activeTabId;
     this.safeHook(() => this.hooks.onRequestSeen?.(tabId, request.method, request.url, resourceType));
 
+    const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
     if (IDEMPOTENT_METHODS.has(request.method.toUpperCase())) {
+      // A flood presses things nobody chose: a GET whose URL says it logs
+      // out, deletes or buys is held like a write would be.
+      const denied = !/^(?:script|stylesheet|image|font|media)$/.test(resourceType) && this.denyGet?.(request.url) !== undefined;
+      if (denied) {
+        this.safeHook(() => this.hooks.onBlockedWrite(tabId, request.method, request.url, host));
+        await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+        return;
+      }
       await client.send('Fetch.continueRequest', { requestId });
       return;
     }
 
-    const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
     const body = postDataOf(request);
     if (!hostAllowed(host, this.allowWrite)) {
       const contentType = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
