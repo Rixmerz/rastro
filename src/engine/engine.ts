@@ -257,7 +257,7 @@ export function withWindowCutNote(text: string, timedOut: boolean, maxWindowMs: 
 
 /** Silence that closes an action's window. Short, because what arrives after
  * it is not lost: the next command adopts it (`adoptLate`). */
-const QUIET_MS = 200;
+const QUIET_MS = Number(process.env.RASTRO_QUIET_MS) || 200;
 /** A click or a fill on an element that is not ready. Navigations and flow
  * steps keep the longer `timeoutMs`. */
 const ACTION_TIMEOUT_MS = 5000;
