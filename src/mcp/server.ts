@@ -518,12 +518,16 @@ function registerFloodTools(tools: Tools, tasks: FloodTasks): void {
       rate: limits.rate.describe('actions per second per host (2)'),
       skip: limits.skip.describe('names never to press, besides logout/delete/pay'),
       include: limits.include.describe('denied names to press anyway'),
+      hosts: z.array(z.string()).optional().describe('other servers to enter too: api.example.com, *.example.com'),
+      force: optional.flag.describe('replace the map of that name'),
     },
     (a, ctx) => {
       const url = String(a.url);
       const name = typeof a.name === 'string' ? a.name : defaultFloodName(url);
       const argv = ['-s', tools.session(a), 'flood', url, '--name', name, ...floodArgs(a)];
       if (typeof a.depth === 'number') argv.push('--depth', String(a.depth));
+      if (Array.isArray(a.hosts)) argv.push('--hosts', a.hosts.join(','));
+      if (a.force === true) argv.push('--force');
       const { pid } = detachFlood(name, argv);
       if (declaresTasksExtension(ctx)) return tasks.follow(ctx, name);
       return textResult(`flood ${name} started (pid ${String(pid)}). Check rastro_flood_status, then read rastro_flood_map name=${name}.`);

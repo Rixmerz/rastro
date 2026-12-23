@@ -57,7 +57,7 @@ describe('in the browser the person has open', () => {
     process.env.RASTRO_HOME = home;
     site = await startAgentSite();
     const profile = join(home, 'person');
-    child = spawn(resolveExecutablePath(), ['--headless=new', '--disable-gpu', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+    child = spawn(resolveExecutablePath(), ['--headless=new', '--disable-gpu', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', 'about:blank'], { stdio: 'ignore', detached: true });
     const address = join(profile, 'DevToolsActivePort');
     const giveUp = Date.now() + 20_000;
     while (!existsSync(address) || !readFileSync(address, 'utf8').includes('/devtools/')) {
@@ -77,8 +77,10 @@ describe('in the browser the person has open', () => {
   });
 
   afterAll(async () => {
+    // The executable may be a script that starts the browser: a signal to it
+    // alone would leave the browser running, so its whole group gets it.
     await person?.close().catch(() => undefined);
-    child.kill();
+    process.kill(-child.pid!);
     await new Promise((resolve) => (child.exitCode !== null || child.signalCode !== null ? resolve(null) : child.once('exit', resolve)));
     await site.close();
     rmSync(home, { recursive: true, force: true, maxRetries: 5 });
