@@ -8,7 +8,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import { checkBrowserVersion, checkNode, doctorPassed, formatDoctor, sandboxAdvice } from '../src/cli/doctor.ts';
+import { checkBrowserVersion, checkNode, checkPlatform, doctorPassed, formatDoctor, sandboxAdvice } from '../src/cli/doctor.ts';
 import { assertSocketPathFits, socketPath } from '../src/core/paths.ts';
 import { commandLineOf, pidAlive } from '../src/core/process.ts';
 import { Keychain, keychainVault, parseDump, parsePassword } from '../src/security/keychain.ts';
@@ -29,6 +29,14 @@ describe('where a daemon listens', () => {
     expect(() => assertSocketPathFits(at(103), 'darwin')).not.toThrow();
     expect(() => assertSocketPathFits(at(104), 'darwin')).toThrow(/limit 103/);
   });
+});
+
+test('the systems it installs on are the ones doctor calls supported', () => {
+  const { os } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { os: string[] };
+  for (const platform of ['linux', 'darwin', 'win32', 'freebsd'] as const) {
+    expect(checkPlatform(platform).state, platform).toBe(os.includes(platform) ? 'ok' : 'warn');
+  }
+  expect(checkPlatform('win32').detail).toContain('nobody has tested it');
 });
 
 test('a process is found by its pid, with its command line', () => {

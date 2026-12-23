@@ -35,8 +35,7 @@
   },
   "os": [
     "linux",
-    "darwin",
-    "win32"
+    "darwin"
   ],
   "bin": {
     "rastro": "./bin/rastro.js"
