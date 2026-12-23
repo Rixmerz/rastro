@@ -1042,8 +1042,12 @@ export class EngineCore implements Engine {
         } catch {
           // best effort: an unresolvable bundle just means detail()/flows lose a fallback locator.
         }
-        const typed = params.kind === 'fill' || params.kind === 'type';
-        if (ctx.target?.inputType === 'password' || (typed && (await locator.evaluateAll(secretValues))[0] != null)) ctx.secret = true;
+        if (ctx.target?.inputType === 'password') ctx.secret = true;
+        else if (params.kind === 'fill' || params.kind === 'type') {
+          // Not `evaluateAll`: it looks a ref up in the page's own world, which has none.
+          const [held] = await locator.evaluate(secretValues).catch(() => [null]);
+          if (held != null) ctx.secret = true;
+        }
 
         const timeout = this.config.timeoutMs;
         switch (params.kind) {

@@ -9,6 +9,9 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { chromium, type Browser } from 'playwright-core';
 import { openPrivateLog, writePrivateFile } from '../src/core/files.ts';
 import type { RequestRecord } from '../src/core/types.ts';
+import { EngineCore } from '../src/engine/engine.ts';
+import { NO_POLICY } from '../src/security/policy.ts';
+import { html, startSite } from './fixtures/sites.ts';
 import { heldSecrets } from '../src/engine/secret-fields.ts';
 import { resolveExecutablePath } from '../src/engine/session.ts';
 import { toHar } from '../src/export/har.ts';
@@ -170,3 +173,20 @@ describe('fields that hold a secret', () => {
     expect((await heldSecrets(page)).sort()).toEqual(['445566', '918273', 'INFRAME1', 'PREFILLED1', 'SHADOW1']);
   });
 });
+
+test('a one-time code in a plain text box is masked without being told, and pw-trace always asks', async () => {
+  process.env.RASTRO_HOME = mkdtempSync(join(tmpdir(), 'rastro-mask-'));
+  const site = await startSite('app', (_req, res, url) => (url.pathname === '/' ? html(res, '<label>Code <input name=otp></label><label>City <input name=city></label>') : undefined));
+  const engine = await EngineCore.create('otp', NO_POLICY);
+  try {
+    await engine.open({ url: `${site.origin}/`, pwTrace: true });
+    const refs = [...(await engine.view({})).text.matchAll(/\[(e\d+)\] textbox/g)].map((m) => m[1]!);
+    await engine.act({ ref: refs[0], kind: 'fill', value: '918273' });
+    await engine.act({ ref: refs[1], kind: 'fill', value: 'Lima' });
+    expect(engine.store.actions().slice(-2).map((a) => a.value)).toEqual([MASK, 'Lima']);
+    await expect(engine.export({ format: 'pw-trace' })).rejects.toThrow(/refused/);
+  } finally {
+    await engine.shutdown();
+    await site.close();
+  }
+}, 30_000);

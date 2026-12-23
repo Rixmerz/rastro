@@ -9,11 +9,11 @@ import type { Page } from 'playwright-core';
  * others. Strict on purpose: `code` or `session` name plenty of harmless
  * fields, and what is taken for a secret disappears from every output.
  */
-export function secretValues(els: Element[]): (string | null)[] {
+export function secretValues(els: Element | Element[]): (string | null)[] {
   const AUTOCOMPLETE = /\b(?:current-password|new-password|one-time-code|cc-number|cc-csc)\b/;
   const NAME = /(?:^|[^a-z])(?:password|passwd|pwd|passcode|otp|totp|cvv|cvc|pin|secret)(?:$|[^a-z])/;
   const words = (s: string | null): string => (s ?? '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
-  return els.map((el) => {
+  return (Array.isArray(els) ? els : [els]).map((el) => {
     const secret =
       (el.getAttribute('type') ?? '').toLowerCase() === 'password' ||
       AUTOCOMPLETE.test(el.getAttribute('autocomplete') ?? '') ||
