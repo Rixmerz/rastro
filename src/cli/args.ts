@@ -136,7 +136,7 @@ export const USAGE: Record<string, string> = {
   profile: 'rastro profile [show] | rastro profile use <browser[:profile]> [--allow-write h1,h2] | rastro profile use rastro',
   status: 'rastro status',
   close: 'rastro close',
-  mcp: 'rastro mcp [--routines tools|catalog|off] [--routines-only]',
+  mcp: 'rastro mcp [--routines tools|catalog|off] [--routines-only] [--http [--host 127.0.0.1] [--port 7713]]',
 };
 
 export const TOP_LEVEL_HELP = `rastro — a browser for AI agents
