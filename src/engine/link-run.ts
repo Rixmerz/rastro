@@ -38,7 +38,8 @@ export function runTraffic(core: EngineCore, { first, last, finished }: RunRange
   const until = finished ?? actions.at(-1)!.t1 ?? Number.MAX_SAFE_INTEGER;
   const events = core.store.events({ since, until, types: ['tab_open', 'write_sent', 'ws_sent'] });
   const tabs = new Set([...actions.map((a) => a.tabId), ...events.filter((e) => e.type === 'tab_open').map((e) => e.tabId)]);
-  const all = core.store.requests({ since, until });
+  // Recorded from the guard's word alone, a request has no headers, body or answer: as a step it would be sent empty.
+  const all = core.store.requests({ since, until }).filter((r) => Object.keys(r.requestHeaders).length > 0);
   // A write is never background, whatever its rhythm: leaving one out would link a recipe that does less.
   const requests = all.filter((r) => (r.bucket !== 'background' || isWrite(r.method)) && tabs.has(r.tabId));
 

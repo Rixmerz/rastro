@@ -172,6 +172,8 @@ const ELSEWHERE: Record<string, string> = {
   routineRun: 'read-engine.test.ts',
   flowLink: 'read-engine.test.ts',
   close: 'surface-behaviour.test.ts',
+  allow: 'engine.test.ts',
+  approve: 'guard.test.ts',
 };
 
 /** Methods only the flood coordinator calls, tested by running it. */
@@ -374,11 +376,16 @@ const COMMANDS: Record<string, string> = {
   'routine list': 'surface-cli.test.ts',
   'routine show': 'surface-cli.test.ts',
   'routine run': 'routineRun',
+  'routine trust': 'trust.test.ts',
+  allow: 'allow',
+  approve: 'approve',
+  deny: 'approve',
   flood: 'flood-engine.test.ts',
   'flood status': 'surface-cli.test.ts',
   'flood show': 'surface-cli.test.ts',
   'flood resume': 'flood-engine.test.ts',
   'flood stop': 'surface-cli.test.ts',
+  'flood rm': 'flood-life.test.ts',
   'flood list': 'surface-cli.test.ts',
   profiles: 'profile-cli.test.ts',
   profile: 'profile-cli.test.ts',

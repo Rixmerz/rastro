@@ -286,6 +286,47 @@ describe('whose site it is', { timeout: 90_000 }, () => {
   });
 });
 
+describe('what a page does its own way', { timeout: 90_000 }, () => {
+  test('a login kept in localStorage, sessionStorage and IndexedDB reaches the workers', async () => {
+    const site = await serve((url) => {
+      if (url.pathname === '/robots.txt') return undefined;
+      return html('Wait', `<h1 id="h">Wait</h1><script>
+const r = indexedDB.open('auth', 1);
+r.onupgradeneeded = () => r.result.createObjectStore('t');
+r.onsuccess = () => { const g = r.result.transaction('t').objectStore('t').get('token');
+  g.onsuccess = () => fetch('/who?idb=' + (g.result || 'no') + '&local=' + (localStorage.getItem('l') || 'no') + '&session=' + (sessionStorage.getItem('s') || 'no')); };
+</script>`);
+    });
+    await call('stores', 'open', { url: `${site.origin}/` });
+    await call('stores', 'eval', { expr: "new Promise((ok) => { localStorage.setItem('l','yes'); sessionStorage.setItem('s','yes'); const r = indexedDB.open('auth', 1); r.onsuccess = () => { const t = r.result.transaction('t', 'readwrite'); t.objectStore('t').put('yes', 'token'); t.oncomplete = () => ok(1); }; })" });
+    site.hits.length = 0;
+    const map = await flood('stores', `${site.origin}/`, { session: 'stores' });
+    await call('stores', 'close', {}, { spawn: false });
+    expect(map.seed.seeded).toBe(true);
+    expect(site.hits).toContain('GET /who?idb=yes&local=yes&session=yes');
+  });
+
+  test('late calls, event streams, pixels and downloads belong to who caused them', async () => {
+    const site = await serve((url) => {
+      if (url.pathname === '/robots.txt') return undefined;
+      if (url.pathname === '/live') return { type: 'text/event-stream', body: 'data: 1\n\n' };
+      if (url.pathname === '/file') return { type: 'application/octet-stream', headers: { 'content-disposition': 'attachment; filename=a.bin' }, body: 'x' };
+      if (url.pathname !== '/') return { type: 'application/json', body: '[]' };
+      return html('Home', `<h1>Home</h1>
+<button onclick="setTimeout(()=>fetch('/late'),1200)">Debounced</button> <button onclick="window.e=new EventSource('/live')">Follow live</button>
+<button onclick="new Image().src='/pixel?event=open'">Count</button> <a href="/file">Report</a> <button onclick="0">Nothing</button>
+<script>onbeforeunload = (e) => { e.preventDefault(); return 'x'; }</script>`);
+    });
+    const map = await flood('odd', `${site.origin}/`);
+    expect(map.status).toBe('done');
+    const by = (path: string) => map.endpoints.find((e) => e.path === path)?.triggers.map((t) => t.name);
+    expect(by('/late')).toEqual(['Debounced']);
+    expect(by('/live')).toContain('Follow live');
+    expect(by('/pixel?event=')).toEqual(['Count']);
+    expect(map.states[0]!.elements.find((e) => e.name === 'Report')?.outcome).toBe('download');
+  });
+});
+
 describe('names', { timeout: 90_000 }, () => {
   test('a map is not written over in silence; --force and rm do it', async () => {
     const site = await serve((url, req) => excuses.answer(url, req));

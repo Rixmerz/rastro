@@ -18,6 +18,7 @@ const site: Handler = (r, res) => {
     return json(res, { rows: [5, 6, 7, 8, 9].slice((n - 1) * 2, n * 2).map((id) => ({ id })) });
   }
   if (r.method !== 'GET') return url.pathname === '/save' ? redirect(res, '/done') : json(res, { ok: true });
+  if (url.pathname === '/worker.js') return void res.writeHead(200, { 'content-type': 'text/javascript' }).end("onmessage = () => fetch('/log', { method: 'POST', body: 'from the worker' }).then(() => postMessage(1))");
   const pages: Record<string, string> = {
     '/done': '<h1>Saved</h1>',
     '/form': '<form method="post" action="/save"><label>Year <input name="año"></label><label>Text <textarea name="text"></textarea></label><button name="op" value="save">Save</button></form>',
@@ -27,6 +28,7 @@ const site: Handler = (r, res) => {
       </script>`,
     '/rows': `<ul></ul><script>fetch('/api/rows?page=1', { headers: { 'x-list': '1' } }).then((r) => r.json()).then((l) => { document.querySelector('ul').innerHTML = l.rows.map((x) => '<li>Row ' + x.id).join(''); });</script>`,
     '/beacon': `<button onclick="navigator.sendBeacon('/log', 'x'); this.textContent = 'Sent'">Send</button>`,
+    '/worker': `<button>Send</button><script>const w = new Worker('/worker.js'); w.onmessage = () => { document.querySelector('button').textContent = 'Sent'; }; document.querySelector('button').onclick = () => w.postMessage(1);</script>`,
   };
   const body = pages[url.pathname];
   if (url.pathname === '/form') return void res.writeHead(200, { 'content-type': 'text/html; charset=windows-1252' }).end(Buffer.from(body!, 'latin1'));
@@ -173,4 +175,11 @@ test('a session rotated over http does not log the browser out', { timeout: 60_0
   server.serve(site);
   expect(seen.length).toBeGreaterThan(8);
   expect(seen).not.toContain(false);
+});
+
+test('a write a worker sent is not linked as an empty one', { timeout: 60_000 }, async () => {
+  const file = flow('worker', 'write', '', '  - open: SITE/worker\n  - click: { role: button, name: Send }\n  - wait: { text: Sent }\n');
+  const linking = engine.flowLink({ file, params: {} });
+  await expect(linking).rejects.toThrow(/POST .*\/log/);
+  expect(server.log.filter((r) => r.method === 'POST').map((r) => r.body.toString())).toEqual(['from the worker']);
 });

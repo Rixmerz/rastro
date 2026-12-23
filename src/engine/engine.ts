@@ -267,7 +267,7 @@ export function withWindowCutNote(text: string, timedOut: boolean, maxWindowMs: 
 
 /** Silence that closes an action's window. Short, because what arrives after
  * it is not lost: the next command adopts it (`adoptLate`). */
-const QUIET_MS = 200;
+const QUIET_MS = Number(process.env.RASTRO_QUIET_MS) || 200;
 /** A click or a fill on an element that is not ready. Navigations and flow
  * steps keep the longer `timeoutMs`. */
 const ACTION_TIMEOUT_MS = 5000;
@@ -763,7 +763,7 @@ export class EngineCore implements Engine {
       const password = stored === null ? given : secretGet(stored);
       if (password === null) throw new RastroError(`no secret ${stored!}`, `rastro secret set ${stored!}`);
       this.secrets.add(password);
-      await this.session!.setHttpAuth({ username: params.httpAuth.slice(0, colon), password, origin: new URL(at).origin });
+      this.session!.setHttpAuth({ username: params.httpAuth.slice(0, colon), password, origin: new URL(at).origin });
     }
     const result: RpcResult = url
       ? await this.runAction({
@@ -933,7 +933,7 @@ export class EngineCore implements Engine {
   private async savePdf(page: Page): Promise<RpcResult | undefined> {
     const type = await page.evaluate(() => document.contentType).catch(() => '');
     if (type !== 'application/pdf') return undefined;
-    const res = await page.context().request.get(page.url());
+    const res = await page.context().request.get(page.url(), { headers: this.requireSession().authHeader(page.url()) });
     if (!res.ok()) throw new RastroError(`this page is a PDF and asking for it again answered ${String(res.status())}`, 'rastro screenshot shows what is on the screen');
     const body = await res.body();
     const path = reserveFile(this.paths.downloads, new URL(page.url()).pathname.split('/').at(-1) || 'document.pdf');
@@ -1905,7 +1905,9 @@ export class EngineCore implements Engine {
 
     // The session's own proxy is the browser context's, which its request
     // client uses too; one from the environment only the browser would see.
-    const proxy = loadProxy(this.paths) ? undefined : proxyFor(this.paths, rec.url);
+    // One with a login is answered by the guard, which this request does not pass.
+    const saved = loadProxy(this.paths);
+    const proxy = saved !== undefined && saved.username === undefined ? undefined : proxyFor(this.paths, rec.url);
     const own = proxy && (await playwrightRequest.newContext({ proxy, storageState: await session.context.storageState() }));
     try {
       // `context.request` bypasses page routing (it is not a page navigation
@@ -1915,7 +1917,7 @@ export class EngineCore implements Engine {
       const res = await (own ?? session.context.request).fetch(rec.url, {
         ...this.limits(),
         method: rec.method,
-        headers: rec.requestHeaders,
+        headers: { ...session.authHeader(rec.url), ...rec.requestHeaders },
         maxRedirects: 0,
         ...(rec.postData === undefined ? {} : { data: rec.postData }),
       });

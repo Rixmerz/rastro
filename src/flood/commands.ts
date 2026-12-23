@@ -204,7 +204,8 @@ export function floodStatus(name: string): FloodStatus {
     if (running) return { name, status: 'running', running, text: `${name}: running · starting` };
     if (existsSync(paths.json)) return { name, status: 'unreadable', running, text: `${name}: unreadable · the map is damaged: rastro flood rm ${name}, or map again with --force` };
     // Detached, and it ended before there was anything to map: its log says why.
-    const last = existsSync(paths.log) ? readFileSync(paths.log, 'utf8').trim().split('\n').at(-1) : undefined;
+    const lines = existsSync(paths.log) ? readFileSync(paths.log, 'utf8').trim().split('\n') : [];
+    const last = lines.findLast((l) => l.startsWith('error:'))?.slice('error: '.length) ?? lines.at(-1);
     return { name, status: 'failed', running, text: `${name}: failed · ${sanitize(last ?? 'it never started', 300)}` };
   }
   const status = running ? 'running' : map.status === 'running' ? 'interrupted' : map.status;
