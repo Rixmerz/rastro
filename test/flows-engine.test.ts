@@ -271,7 +271,14 @@ describe('capture trust boundary (S9)', () => {
         const page = engine.session!.activePage();
         await waitForActionCount(engine, 1); // just the open
 
-        const child = page.frames().find((f) => f !== page.mainFrame());
+        // A frame the page can script is as good as the page: the hostile one is foreign, here by its sandbox.
+        await page.evaluate(() => {
+          const f = document.createElement('iframe');
+          f.setAttribute('sandbox', 'allow-scripts');
+          f.src = '/login';
+          return new Promise((r) => { f.onload = r; document.body.append(f); });
+        });
+        const child = page.frames().find((f) => f.url().endsWith('/login'));
         expect(child).toBeDefined();
         await child!.evaluate(() => {
           (window as unknown as { __rastroCapture: (e: unknown) => void }).__rastroCapture({
@@ -575,7 +582,7 @@ describe('flow export/import', () => {
       const importRes = await engine.flowImport({ file: jsonFile, out });
       expect((importRes.data as { file: string }).file).toBe(out);
 
-      const runRes = await engine.flowRun({ file: out, params: {} });
+      const runRes = await engine.flowRun({ file: out, params: { secreto: 'right' } });
       const data = runRes.data as { ok: boolean; lines: string[] };
       expect(data.ok, data.lines.join('\n')).toBe(true);
     } finally {

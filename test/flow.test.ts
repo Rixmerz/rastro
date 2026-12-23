@@ -408,7 +408,7 @@ test('flowToPlaywright exports a 3-step login flow', () => {
   expect(spec).toContain('page.waitForResponse((r) => r.request().method() === "POST"');
   expect(spec).toContain("new URL(r.url()).pathname === \"/api/login\"");
   expect(spec).toContain('r.status() >= 200 && r.status() < 300');
-  expect(spec).toContain('await expect(page).toHaveURL(new RegExp("/panel" + \'(\\?|$|#)\'));');
+  expect(spec).toContain('await expect(page).toHaveURL(new RegExp("^[^/]+//[^/]+/panel" + \'(\\\\?|$|#)\'));');
 });
 
 test('flowToPlaywright uses an exact status check for a non-class request pattern', () => {
@@ -450,7 +450,7 @@ test('flowToPlaywright exports if/else as a conditional block', () => {
     ],
   };
   const spec = flowToPlaywright(flow);
-  expect(spec).toContain(`if (await page.getByText("Aceptar cookies").isVisible()) {`);
+  expect(spec).toContain(`if (await page.getByText("Aceptar cookies").first().isVisible()) {`);
   expect(spec).toContain(`page.getByRole("button", { name: "Aceptar", exact: true })`);
   expect(spec).toContain('} else {');
   expect(spec).toContain(`page.getByRole("button", { name: "Rechazar", exact: true })`);
