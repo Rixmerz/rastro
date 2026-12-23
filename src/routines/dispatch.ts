@@ -5,21 +5,22 @@
 // sent — after a write, a second attempt could duplicate it.
 
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { expandHome } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
-import { navigationHosts } from '../flow/format.ts';
 import { CookieJar } from '../link/jar.ts';
 import { isWriteRequest, type Recipe } from '../link/recipe.ts';
 import { runRecipe } from '../link/run.ts';
 import { SecretRegistry } from '../security/redact.ts';
-import { hostAllowed } from '../core/target.ts';
+import { assertWithin, loadPolicy, policyError, type Policy } from '../security/policy.ts';
+import { hostAllowed, requestAllowed } from '../security/rules.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
 import { resolveRunValues } from './params.ts';
 import type { Routine } from './registry.ts';
 import { formatRoutineResult, type RoutineResult } from './result.ts';
+import { assertTrusted, isRecipeTrusted, writeHosts } from './trust.ts';
 import { markVerified, recordRun, unmarkVerified } from './state.ts';
 
 export type EngineChoice = 'auto' | 'browser' | 'http';
@@ -36,24 +37,22 @@ export interface DispatchOptions {
   callFn: CallFn;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
+  /** Run only what a person trusted; also on when the policy says so. */
+  trustedOnly?: boolean;
 }
 
-function expandHome(path: string): string {
-  return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path;
-}
-
-/** A recipe is replayed under the same write allowlist as the browser run:
- * a hand-edited recipe must not reach a host the routine never declared. */
-function assertRecipeHosts(recipe: Recipe, allowed: string[]): void {
+/** A recipe is replayed under the same limits as the browser run: a
+ * hand-edited one must not write where the routine never declared, nor reach
+ * any host the policy closes. */
+function assertRecipeHosts(recipe: Recipe, allowed: string[], policy: Policy): void {
   for (const req of recipe.requests) {
-    if (!isWriteRequest(req)) continue;
-    let host: string;
-    try {
-      host = new URL(req.url.replace(/\{\{[^}]*\}\}/g, 'x')).hostname;
-    } catch {
-      throw new RastroError(`recipe request ${req.id} has no readable host`);
+    const url = req.url.replace(/\{\{[^}]*\}\}/g, 'x');
+    if (!URL.canParse(url)) throw new RastroError(`recipe request ${req.id} has no readable host`);
+    const { host, hostname } = new URL(url);
+    if (policy.allowHosts !== undefined && !hostAllowed(host, policy.allowHosts)) throw policyError(policy, `reaching ${host}`);
+    if (isWriteRequest(req) && !requestAllowed(req.method, url, allowed)) {
+      throw new RastroError(`recipe request ${req.id} writes to ${hostname}, outside the routine's allowWrite`, 'add the host to tool.allowWrite or fix the recipe');
     }
-    if (!hostAllowed(host, allowed)) throw new RastroError(`recipe request ${req.id} writes to ${host}, outside the routine's allowWrite`, 'add the host to tool.allowWrite or fix the recipe');
   }
 }
 
@@ -61,12 +60,14 @@ async function runOverHttp(routine: Routine, params: Record<string, unknown>, se
   const link = routine.link!;
   const recipe = link.recipe!;
   const { values, secret } = resolveRunValues(routine.flow, params);
-  const allowed = routine.tool.allowWrite ?? navigationHosts(routine.flow.steps, values);
-  assertRecipeHosts(recipe, allowed);
+  const policy = loadPolicy();
+  assertWithin(policy, { allowWrite: routine.tool.allowWrite, allowUpload: (routine.tool.allowUpload ?? []).map((d) => resolve(expandHome(d))) });
+  const allowed = writeHosts(routine.flow, values, policy);
+  assertRecipeHosts(recipe, allowed, policy);
 
   const paths = sessionPaths(session);
   ensurePrivateDir(paths.root);
-  return withSessionLock(`${paths.cookies}.lock`, () => replayLocked(routine, session, values, secret, fetchImpl));
+  return withSessionLock(`${paths.cookies}.lock`, () => replayLocked(routine, session, values, secret, allowed, fetchImpl));
 }
 
 /** One HTTP run per session at a time: two would start from the same cookies,
@@ -98,11 +99,10 @@ function alive(lock: string): boolean {
   }
 }
 
-async function replayLocked(routine: Routine, session: string, values: Record<string, string>, secret: string[], fetchImpl?: typeof fetch): Promise<RoutineResult> {
+async function replayLocked(routine: Routine, session: string, values: Record<string, string>, secret: string[], allowed: string[], fetchImpl?: typeof fetch): Promise<RoutineResult> {
   const link = routine.link!;
   const recipe = link.recipe!;
   const paths = sessionPaths(session);
-  const allowed = routine.tool.allowWrite ?? navigationHosts(routine.flow.steps, values);
   const jar = CookieJar.load(paths.cookies);
   const uploadDirs = [paths.uploads, ...(routine.tool.allowUpload ?? []).map((d) => resolve(expandHome(d)))];
 
@@ -162,11 +162,16 @@ export async function dispatchRoutine(
   opts: DispatchOptions,
 ): Promise<RpcResult> {
   const link = routine.link;
-  const usable = link?.state === 'fresh' && link.recipe !== undefined;
+  const trustedOnly = opts.trustedOnly === true || loadPolicy().routines === 'trusted';
+  // `flow link` writes a recipe nobody has read: without a person's word on
+  // these bytes, a routine that needs trust goes through the browser.
+  const recipeOk = !trustedOnly || (link?.hash !== undefined && isRecipeTrusted(link.hash));
+  const usable = link?.state === 'fresh' && link.recipe !== undefined && recipeOk;
+  if (trustedOnly) assertTrusted(routine);
 
   if (opts.engine === 'http') {
     if (!usable) {
-      const why = !link ? 'this routine has no recipe' : link.state === 'stale' ? 'its recipe is stale' : `its recipe is invalid: ${link.error ?? ''}`;
+      const why = !link ? 'this routine has no recipe' : link.state === 'stale' ? 'its recipe is stale' : !recipeOk ? 'nobody has approved its recipe (rastro routine trust)' : `its recipe is invalid: ${link.error ?? ''}`;
       throw new RastroError(`cannot run ${routine.name} over http: ${why}`, `rastro flow link ${routine.name}`);
     }
     return asRpc(await runOverHttp(routine, params, session, opts.fetchImpl));
@@ -179,7 +184,7 @@ export async function dispatchRoutine(
     fellBack = http.reason ?? 'unknown error';
   }
 
-  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params }, { timeoutMs: opts.timeoutMs });
+  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params, ...(trustedOnly ? { trustedOnly } : {}) }, { timeoutMs: opts.timeoutMs });
   if (fellBack === undefined) return browser;
   const data = browser.data as RoutineResult | null;
   if (!data) return browser;

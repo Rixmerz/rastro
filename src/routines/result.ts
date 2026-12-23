@@ -2,6 +2,8 @@
 // daemon (browser runs), the HTTP runner and the MCP server, so an agent reads
 // the same thing whichever engine ran.
 
+import { sanitize } from '../format/text.ts';
+
 export interface WriteRecord {
   method: string;
   /** Path without the query: a query can carry a session key (Moodle's sesskey). */
@@ -37,6 +39,8 @@ export interface RoutineResult {
   outputs?: Record<string, unknown>;
   /** Ok, but a routine meant to write sent no write that the trace can see. */
   wroteNothing?: boolean;
+  /** Hosts the write guard stopped during the run. */
+  blockedHosts?: string[];
   /** This exact file is now (or already was) verified. */
   verified: boolean;
 }
@@ -119,6 +123,10 @@ export function formatRoutineResult(result: RoutineResult): string {
     lines.push('writes sent: none. The steps passed, but nothing shows that anything was saved: check it before reporting it done');
   } else if (!result.ok) {
     lines.push('writes sent: none');
+  }
+
+  if (result.blockedHosts) {
+    lines.push(`writes blocked to ${result.blockedHosts.map((h) => sanitize(h, 80)).join(', ')}: outside the routine's allowWrite${result.ok ? '' : ' (a page that loads its data by POST needs its host there, a read routine too)'}`);
   }
 
   if (!result.ok) {

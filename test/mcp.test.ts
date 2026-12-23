@@ -6,6 +6,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpServer, routineToolsOf } from '../src/mcp/server.ts';
 import { contentHash, markVerified } from '../src/routines/state.ts';
+import { reviewRoutine } from '../src/routines/trust.ts';
+import { findRoutine } from '../src/routines/registry.ts';
 import { stringifyRecipe } from '../src/link/recipe.ts';
 import { createServer } from 'node:http';
 import { RastroError } from '../src/core/types.ts';
@@ -357,6 +359,11 @@ steps:
     const file = join(flowsDir(), 'add-note.yaml');
     writeFileSync(file, ROUTINE);
     markVerified(contentHash(ROUTINE), file);
+    // A run that finished is not a person's word: nothing is offered yet.
+    const before = await connectWith(() => Promise.resolve({ text: 'ok', data: null }), { routinesOnly: true });
+    expect((await before.client.listTools()).tools.map((t) => t.name).sort()).toEqual(['rastro_routine_run', 'rastro_routines']);
+    expect(JSON.stringify((await before.client.callTool({ name: 'rastro_routines', arguments: {} })).content)).toContain('not approved by a person yet: add-note');
+    reviewRoutine(findRoutine('add-note')).grant();
     const only = await connectWith(() => Promise.resolve({ text: 'ok', data: null }), { routinesOnly: true });
     expect((await only.client.listTools()).tools.map((t) => t.name).sort()).toEqual(['add-note', 'rastro_routine_run', 'rastro_routines']);
 
