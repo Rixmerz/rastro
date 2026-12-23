@@ -225,7 +225,7 @@ test('what an agent did with these actions is saved and does the same again', as
   await engine.act({ kind: 'scroll', text: 'Line 1', until: 'Line 45' });
   await engine.act({ kind: 'click', text: 'Line 45' });
   await engine.act({ kind: 'click', text: 'Other tab' });
-  const { tabs } = (await engine.tabs({})).data as { tabs: { id: string; url: string }[] };
+  const tabs = (await engine.tabs({})).data as { id: string; url: string }[];
   const other = tabs.find((t) => t.url.endsWith('/submit'))!.id;
   await engine.tabs({ select: other });
   const { action: to } = (await engine.act({ kind: 'click', text: 'Publish' })).data as { action: number };
@@ -235,7 +235,7 @@ test('what an agent did with these actions is saved and does the same again', as
   await engine.open({ url: `${site.origin}/gadgets` });
   site.clear();
 
-  const saved = await engine.flowSave({ name: 'gadgets', from, to });
+  const saved = await engine.flowSave({ file: join(home, 'gadgets.yaml'), from, to });
   const text = readFileSync((saved.data as { file: string }).file, 'utf8');
   const run = await engine.flowRun({ file: (saved.data as { file: string }).file, params: { file: params()['file']!, file2: params()['file']! } });
   expect((run.data as { ok: boolean }).ok, `${run.text}\n${text}`).toBe(true);

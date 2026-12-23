@@ -351,10 +351,11 @@ test('actionsToFlow skips actions with an error and unmapped kinds', () => {
   const actions: ActionRecord[] = [
     action({ id: 1, kind: 'click', urlBefore: 'https://a', target: { css: '#a' }, error: 'timeout' }),
     action({ id: 2, kind: 'submit', urlBefore: 'https://a' }),
-    action({ id: 3, kind: 'scroll', urlBefore: 'https://a' }),
+    action({ id: 3, kind: 'replay', urlBefore: 'https://a' }),
   ];
   const flow = actionsToFlow('x', actions, new Map());
   expect(flow.steps).toHaveLength(0);
+  expect(actionsToFlow('x', [action({ id: 4, kind: 'scroll', urlBefore: 'https://a' })], new Map()).steps).toEqual([{ scroll: 'down', id: 's1' }]);
 });
 
 // ---------------------------------------------------------------------------
