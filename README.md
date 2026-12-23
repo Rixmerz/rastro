@@ -6,13 +6,12 @@ else is recorded, so the agent can look into it when it matters.
 
 ```console
 $ rastro open localhost:3000/login --allow-write localhost:3000
-$ rastro view
-http://localhost:3000/login · «Log in»
-main: [e3] textbox «Email» · [e4] textbox «Password» · [e5] button «Log in»
-$ rastro fill e3=ana@example.test e4=secret:shop.password --submit e5
-#3 → /panel · 1 req · +1 cookie · 6 new elements
-$ rastro click e9
-#4 · 1 req (1× 402) · says «Error: the card was declined»
+#1 → localhost:3000/login · 1 req · new: [e5] textbox «Email», [e7] textbox «Password», [e8] button «Log in»
+$ rastro fill e5=ana@example.test e7=secret:shop.password --submit e8
+#2-#3 · 2 fields set
+#4 → /panel · 2 req · +1 cookie · new: [f1e5] textbox «Card», [f1e6] button «Pay»
+$ rastro click f1e6
+#5 · 1 req (1× 402) · says «Error: the card was declined»
 ```
 
 ## What is different
