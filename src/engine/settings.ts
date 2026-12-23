@@ -1,10 +1,11 @@
 // The settings a session's browser starts with: language, time zone, place,
 // colours, identity, proxy and HTTP login. One module holds their names, their
-// checks, what Playwright gets and how they are told back; screen size is the
-// exception, because it can change without a relaunch (viewport.ts).
+// checks, what Playwright gets and how they are told back. Two are kept
+// elsewhere: screen size, which every tab can change (viewport.ts), and the
+// proxy, which HTTP replays and floods need as well (core/proxy.ts).
 
 import { isDeepStrictEqual } from 'node:util';
-import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
+import type { BrowserContextOptions } from 'playwright-core';
 import { z } from 'zod';
 import { RastroError } from '../core/types.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
@@ -20,7 +21,7 @@ export const settingsShape = {
   colorScheme: z.enum(['light', 'dark', 'no-preference']).optional(),
   userAgent: z.string().optional(),
   headers: z.record(z.string(), z.string()).optional().describe('sent to every host'),
-  proxy: z.string().optional().describe('http://host:port'),
+  proxy: z.string().optional().describe('http://host:port, or none'),
   httpAuth: z.string().optional().describe('user:secret:<keyring name>'),
 };
 
@@ -54,11 +55,20 @@ export function sameSettings(a: Settings, b: Settings): boolean {
   return isDeepStrictEqual(a, b);
 }
 
+/** Whether going from one to the other takes a new browser. A place or an HTTP
+ * login can be given to the one there is; taking them away cannot be trusted
+ * to: a page keeps the permission it was granted. */
+export function needsRestart(from: Settings, to: Settings): boolean {
+  const LIVE = ['geolocation', 'httpAuth', 'httpAuthOrigin'] as const;
+  if (LIVE.some((key) => from[key] !== undefined && to[key] === undefined)) return true;
+  const rest = (s: Settings): Settings => Object.fromEntries(Object.entries(s).filter(([key]) => !(LIVE as readonly string[]).includes(key)));
+  return !sameSettings(rest(from), rest(to));
+}
+
 type ContextOptions = Pick<
   BrowserContextOptions,
   'locale' | 'timezoneId' | 'geolocation' | 'permissions' | 'colorScheme' | 'userAgent' | 'extraHTTPHeaders' | 'httpCredentials'
-> &
-  Pick<LaunchOptions, 'proxy'>;
+>;
 
 export interface ResolvedSettings {
   options: ContextOptions;
@@ -72,20 +82,6 @@ function parseGeolocation(value: string): { latitude: number; longitude: number;
   const ok = (parts.length === 2 || parts.length === 3) && !parts.includes('') && Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180 && (accuracy === undefined || accuracy >= 0);
   if (!ok) throw new RastroError(`bad geolocation "${value}"`, 'latitude,longitude in degrees, e.g. -33.45,-70.66', 'usage');
   return { latitude, longitude, ...(accuracy !== undefined ? { accuracy } : {}) };
-}
-
-function parseProxy(value: string): { server: string; username?: string; password?: string } {
-  const text = value.includes('://') ? value : `http://${value}`;
-  const url = URL.canParse(text) ? new URL(text) : undefined;
-  if (url === undefined || !/^(?:https?|socks[45]):$/.test(url.protocol) || url.hostname === '') {
-    // Not echoed: it may carry a password.
-    throw new RastroError('bad proxy', 'http://host:port, https://, socks5:// or socks4://, with user:password@ when it asks for one', 'usage');
-  }
-  return {
-    server: `${url.protocol}//${url.host}`,
-    ...(url.username ? { username: decodeURIComponent(url.username) } : {}),
-    ...(url.password ? { password: decodeURIComponent(url.password) } : {}),
-  };
 }
 
 /** Headers the browser owns. Setting them breaks requests or, for cookies,
@@ -147,10 +143,6 @@ export function resolveSettings(s: Settings): ResolvedSettings {
     options.extraHTTPHeaders = s.headers;
     for (const [name, value] of Object.entries(s.headers)) if (isSensitiveFieldName(name) || /^authorization$/i.test(name)) secrets.push(value);
   }
-  if (s.proxy !== undefined) {
-    options.proxy = parseProxy(s.proxy);
-    if (options.proxy.password) secrets.push(options.proxy.password);
-  }
   if (s.httpAuth !== undefined) {
     const login = parseHttpAuth(s.httpAuth);
     if (s.httpAuthOrigin === undefined) throw new RastroError('an HTTP login needs the site it is for', undefined, 'usage');
@@ -171,7 +163,6 @@ export function describeSettings(s: Settings): string {
   if (s.colorScheme !== undefined) parts.push(`${s.colorScheme} colours`);
   if (s.userAgent !== undefined) parts.push(`user agent ${sanitize(s.userAgent, 40)}`);
   if (s.headers !== undefined) parts.push(`headers ${Object.keys(s.headers).join(',')}`);
-  if (s.proxy !== undefined) parts.push(`proxy ${parseProxy(s.proxy).server}`);
   if (s.httpAuth !== undefined) parts.push(`HTTP login ${s.httpAuth.slice(0, s.httpAuth.indexOf(':'))} for ${s.httpAuthOrigin ?? 'no site'}`);
   return parts.join(' · ');
 }

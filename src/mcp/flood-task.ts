@@ -32,15 +32,16 @@ export class FloodTasks {
     // Only a cancellation stops the crawl. A client that hangs up also aborts
     // the signal, and its flood goes on like any detached one.
     task.signal.addEventListener('abort', () => void (this.closing || stopFlood(name)), { once: true });
-    let last = '';
+    let last = 'starting';
     try {
+      await task.status(last);
       for (;;) {
         await new Promise((resolve) => setTimeout(resolve, this.pollMs));
         if (task.signal.aborted) return;
         const status = statusOf(name);
         // No map yet and no process either: it died on the way up.
         if (status === undefined ? runningPid(name) === undefined : !status.running) break;
-        const line = status?.line ?? 'starting';
+        const line = status?.line ?? last;
         if (line !== last) await task.status((last = line));
       }
       await task.complete({ content: [{ type: 'text', text: showFlood(name).text }] });

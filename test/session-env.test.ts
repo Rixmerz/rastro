@@ -1,12 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { browserEnv, Session } from '../src/engine/session.ts';
-
-const hasNvidiaVendor =
-  existsSync('/usr/share/glvnd/egl_vendor.d') &&
-  readdirSync('/usr/share/glvnd/egl_vendor.d').some((f) => f.includes('nvidia'));
 
 describe('browserEnv', () => {
   test('RASTRO_KEEP_GPU_ENV=1 leaves the environment untouched', () => {
@@ -21,23 +17,29 @@ describe('browserEnv', () => {
     expect(env.CUDA_VISIBLE_DEVICES).toBe('0');
   });
 
-  test.runIf(hasNvidiaVendor)('hides NVIDIA EGL and Vulkan vendors when they are installed', () => {
-    const env = browserEnv({ PATH: '/usr/bin' });
-    expect(env.__EGL_VENDOR_LIBRARY_FILENAMES).toBeDefined();
-    expect(env.__EGL_VENDOR_LIBRARY_FILENAMES).not.toContain('nvidia');
-    expect(env.VK_ICD_FILENAMES ?? '').not.toContain('nvidia');
+  test('hides NVIDIA EGL and Vulkan vendors when they are installed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'rastro-gpu-'));
+    const dirs = { egl: join(root, 'egl'), vulkan: join(root, 'vulkan') };
+    for (const dir of Object.values(dirs)) {
+      mkdirSync(dir);
+      for (const vendor of ['10_nvidia.json', '50_mesa.json']) writeFileSync(join(dir, vendor), '{}');
+    }
+    const env = browserEnv({ PATH: '/usr/bin' }, dirs);
+    expect(env.__EGL_VENDOR_LIBRARY_FILENAMES).toBe(join(dirs.egl, '50_mesa.json'));
+    expect(env.__GLX_VENDOR_LIBRARY_NAME).toBe('mesa');
+    expect(env.VK_ICD_FILENAMES).toBe(join(dirs.vulkan, '50_mesa.json'));
     expect(env.CUDA_VISIBLE_DEVICES).toBe('');
   });
 });
 
-describe('omnibox search engine', () => {
+describe('profile preferences', () => {
   test('a fresh profile is pointed at DuckDuckGo, and an existing choice is left alone', () => {
     const profile = mkdtempSync(join(tmpdir(), 'rastro-prof-'));
     const prefs = join(profile, 'Default', 'Preferences');
     mkdirSync(join(profile, 'Default'), { recursive: true });
     writeFileSync(prefs, JSON.stringify({ some: 'state' }));
 
-    const seed = (Session as unknown as { seedSearchEngine(p: string): void }).seedSearchEngine.bind(Session);
+    const seed = (Session as unknown as { seedPreferences(p: string): void }).seedPreferences.bind(Session);
 
     // Chromium's built-in default is Google, which refuses automated browsers:
     // anything typed in the omnibox becomes a search that lands on a reCAPTCHA
@@ -46,7 +48,10 @@ describe('omnibox search engine', () => {
     const after = JSON.parse(readFileSync(prefs, 'utf8')) as {
       some: string;
       default_search_provider_data: { template_url_data: { short_name: string; url: string } };
+      profile: { password_manager_leak_detection: boolean };
     };
+    // On, it asks a Google server about every password submitted.
+    expect(after.profile.password_manager_leak_detection).toBe(false);
     expect(after.default_search_provider_data.template_url_data.short_name).toBe('DuckDuckGo');
     expect(after.default_search_provider_data.template_url_data.url).toContain('duckduckgo.com');
     expect(after.some).toBe('state');

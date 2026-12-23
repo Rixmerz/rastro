@@ -27,7 +27,8 @@ beforeEach(() => {
 afterEach(async () => {
   await running?.close();
   running = undefined;
-  rmSync(home, { recursive: true, force: true });
+  // A process that is ending may still be writing its compile cache.
+  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   delete process.env.RASTRO_HOME;
   delete process.env.RASTRO_FLOWS;
   delete process.env.RASTRO_MCP_TOKEN;

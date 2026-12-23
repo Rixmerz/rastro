@@ -200,14 +200,14 @@ describe('stale ref', () => {
 
 describe('dialogs', () => {
   test(
-    'a confirm dialog is accepted by default and the guarded fetch fires',
+    'a confirm dialog is accepted when the session says so, and the guarded fetch fires',
     async () => {
       const engine = await createEngine(nextSession('dialogs-accept'));
       try {
-        await engine.open({ url: `${server.origin}/dialogs`, allowWrite: ['127.0.0.1'] });
+        await engine.open({ url: `${server.origin}/dialogs`, dialogs: 'accept', allowWrite: ['127.0.0.1'] });
         const ref = await refByName(engine, 'Borrar');
         const res = await engine.act({ ref, kind: 'click' });
-        expect(res.text).toContain('dialog «¿Seguro?» accepted');
+        expect(res.text).toContain('confirm «¿Seguro?» accepted');
         expect(server.hits().some((h) => h.method === 'POST' && h.path === '/api/confirmed')).toBe(true);
       } finally {
         await engine.shutdown();
@@ -217,15 +217,15 @@ describe('dialogs', () => {
   );
 
   test(
-    'a confirm dialog is dismissed when the session asks for it, and nothing fires',
+    'a confirm dialog is dismissed by default, and nothing fires',
     async () => {
       server.resetHits();
       const engine = await createEngine(nextSession('dialogs-dismiss'));
       try {
-        await engine.open({ url: `${server.origin}/dialogs`, dialogs: 'dismiss', allowWrite: ['127.0.0.1'] });
+        await engine.open({ url: `${server.origin}/dialogs`, allowWrite: ['127.0.0.1'] });
         const ref = await refByName(engine, 'Borrar');
         const res = await engine.act({ ref, kind: 'click' });
-        expect(res.text).toContain('dismissed');
+        expect(res.text).toContain('confirm «¿Seguro?» dismissed · to say yes: rastro dialog accept, then repeat');
         expect(server.hits().some((h) => h.method === 'POST' && h.path === '/api/confirmed')).toBe(false);
       } finally {
         await engine.shutdown();
@@ -309,12 +309,15 @@ describe('bignav', () => {
         await engine.open({ url: `${server.origin}/bignav` });
         const viewRes = await engine.view({});
         console.log(`/bignav view: ${estimateTokens(viewRes.text)} tokens`);
-        expect(viewRes.text).toContain('42 links; rastro view --region nav');
+        expect(viewRes.text).toContain('+34 more (34 links; rastro view --region nav');
 
         const regionRes = await engine.view({ region: 'nav' });
         const view = regionRes.data as MinimalView;
         const navRegion = view.regions.find((r) => r.name === 'nav');
-        expect(navRegion?.items).toHaveLength(42);
+        expect(navRegion?.items).toHaveLength(40);
+        expect(navRegion?.page).toEqual({ from: 1, to: 40, total: 42 });
+        const rest = (await engine.view({ region: 'nav', from: 41 })).data as MinimalView;
+        expect(rest.regions[0]?.items).toHaveLength(2);
       } finally {
         await engine.shutdown();
       }
@@ -370,7 +373,7 @@ describe('download', () => {
         await engine.open({ url: `${server.origin}/download`, allowWrite: ['127.0.0.1'] });
         const ref = await refByName(engine, 'Factura');
         const res = await engine.act({ ref, kind: 'click' });
-        expect(res.text).toContain('download «factura.pdf»');
+        expect(res.text).toMatch(/download «\/.*\/factura\.pdf» \d+ B/);
 
         const events = (await engine.trace({})).data as TraceEvent[];
         const dl = events.find((e) => e.type === 'download');
@@ -611,14 +614,15 @@ describe('crash recovery', () => {
   );
 });
 
-describe('reopen applies params live', () => {
+describe('widening a running session', () => {
   test(
-    'R10: open --allow-write on an already-open session lets a previously-blocked write through',
+    'R10: allow --write lets a previously-blocked write through without relaunching; open cannot',
     async () => {
       const engine = await createEngine(nextSession('reopen-allow-write'));
       try {
         await engine.open({ url: `${server.origin}/shop` });
-        await engine.open({ url: `${server.origin}/shop`, allowWrite: ['127.0.0.1'] });
+        await expect(engine.open({ allowWrite: ['127.0.0.1'] })).rejects.toThrow(/open cannot widen a running session/);
+        await engine.allow({ write: ['127.0.0.1'] });
         const guardarRef = await refByName(engine, 'Guardar');
         const res = await engine.act({ ref: guardarRef, kind: 'click' });
         expect(res.text).not.toContain('write blocked');
@@ -630,7 +634,7 @@ describe('reopen applies params live', () => {
   );
 
   test(
-    'open --allow-upload on an already-open session widens the sandbox without relaunching',
+    'allow --upload widens the sandbox without relaunching',
     async () => {
       // The write case above was covered; upload was not, and it is the one
       // that matters to a long-lived session: reopening to gain a directory
@@ -646,8 +650,7 @@ describe('reopen applies params live', () => {
           /upload outside allowed dirs/,
         );
 
-        // No url: the point is to widen permissions and keep the page as it is.
-        await engine.open({ allowUpload: [outside] });
+        await engine.allow({ upload: [outside] });
         const ok = await engine.act({ ref, kind: 'upload', value: file });
         expect(ok.text).toMatch(/^#\d+/);
       } finally {
@@ -661,20 +664,22 @@ describe('reopen applies params live', () => {
 
 describe('local targets', () => {
   test(
-    'an absolute file path opens as a file URL, and an allowlist written with the port lets the write through',
+    'an absolute file path opens as a file URL when its directory is allowed, and an allowlist written with the port lets the write through',
     async () => {
       const engine = await createEngine(nextSession('local-targets'));
       const dir = mkdtempSync(join(tmpdir(), 'rastro-local-file-'));
       const file = join(dir, 'index.html');
       writeFileSync(file, '<title>local</title><button>Hola</button>');
       try {
-        const opened = await engine.open({ url: file });
+        await expect(engine.open({ url: file })).rejects.toMatchObject({ message: 'this session may not open local files', hint: `if the person agrees: rastro open <file> --allow-file ${dir}` });
+        const opened = await engine.open({ url: file, allowFiles: [dir] });
         expect(opened.text).not.toMatch(/invalid URL/i);
         expect((await engine.eval({ expr: 'location.protocol' })).data).toBe('file:');
 
         // `127.0.0.1:PORT` is how people copy a dev server's address; the
         // request's host never carries the port, so it used to never match.
-        await engine.open({ url: `${server.origin}/shop`, allowWrite: [server.origin.replace('http://', '')] });
+        await engine.allow({ write: [server.origin.replace('http://', '')] });
+        await engine.goto({ url: `${server.origin}/shop` });
         const res = await engine.act({ ref: await refByName(engine, 'Guardar'), kind: 'click' });
         expect(res.text).not.toContain('write blocked');
       } finally {

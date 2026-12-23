@@ -112,7 +112,7 @@ test(
       // Log in first, so the write happens in the first attempt. The write
       // guard would block this post under the caller's own list, so widen it
       // for the login and put it back.
-      await engine.open({ allowWrite: ['a.example', '127.0.0.1'] });
+      await engine.allow({ write: ['127.0.0.1'] });
       await engine.goto({ url: `${server.origin}/rt/login` });
       const page = engine.session!.activePage();
       await page.getByRole('button', { name: 'Entrar' }).click();

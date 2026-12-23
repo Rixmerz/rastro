@@ -1,26 +1,31 @@
 // Picks the engine a routine runs on and runs it. `browser` goes through the
 // daemon (`routineRun`). `http` replays the routine's recipe in this process,
 // with no daemon and no Chromium. `auto` uses the recipe only when it is fresh
-// and verified, and gives way to the browser only while no write has been
+// and verified (link-state.ts), and gives way to the browser only while no write has been
 // sent — after a write, a second attempt could duplicate it.
 
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { expandHome } from '../core/files.ts';
+import { sessionFetch } from '../core/proxy.ts';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
-import { navigationHosts } from '../flow/format.ts';
 import { CookieJar } from '../link/jar.ts';
-import { isWriteRequest, type Recipe } from '../link/recipe.ts';
+import { type Recipe } from '../link/recipe.ts';
+import { SessionBusy, withFileLock } from '../link/runtime/lock.ts';
 import { runRecipe } from '../link/run.ts';
-import { SecretRegistry } from '../security/redact.ts';
-import { hostAllowed } from '../core/target.ts';
+import { sanitize } from '../format/text.ts';
+import { maskDeep, SecretRegistry } from '../security/redact.ts';
+import { assertWithin, loadPolicy, policyError, type Policy } from '../security/policy.ts';
+import { hostAllowed, isWriteMethod, requestAllowed } from '../security/rules.ts';
+import { staticUrl } from '../link/runtime/template.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
 import { resolveRunValues } from './params.ts';
 import type { Routine } from './registry.ts';
 import { formatRoutineResult, type RoutineResult } from './result.ts';
-import { markVerified, recordRun, unmarkVerified } from './state.ts';
+import { assertTrusted, isRecipeTrusted, writeHosts } from './trust.ts';
+import { forgetLinkRuns } from './link-state.ts';
+import { recordRun } from './state.ts';
 
 export type EngineChoice = 'auto' | 'browser' | 'http';
 
@@ -36,24 +41,22 @@ export interface DispatchOptions {
   callFn: CallFn;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
+  /** Run only what a person trusted; also on when the policy says so. */
+  trustedOnly?: boolean;
 }
 
-function expandHome(path: string): string {
-  return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path;
-}
-
-/** A recipe is replayed under the same write allowlist as the browser run:
- * a hand-edited recipe must not reach a host the routine never declared. */
-function assertRecipeHosts(recipe: Recipe, allowed: string[]): void {
+/** A recipe is replayed under the same limits as the browser run: a
+ * hand-edited one must not write where the routine never declared, nor reach
+ * any host the policy closes. */
+function assertRecipeHosts(recipe: Recipe, allowed: string[], policy: Policy): void {
   for (const req of recipe.requests) {
-    if (!isWriteRequest(req)) continue;
-    let host: string;
-    try {
-      host = new URL(req.url.replace(/\{\{[^}]*\}\}/g, 'x')).hostname;
-    } catch {
-      throw new RastroError(`recipe request ${req.id} has no readable host`);
+    // An address the site hands out is checked when it is known, before it is used.
+    const fixed = staticUrl(req.url);
+    if (fixed === undefined) continue;
+    if (policy.allowHosts !== undefined && !hostAllowed(fixed.host, policy.allowHosts)) throw policyError(policy, `reaching ${fixed.host}`);
+    if (isWriteMethod(req.method) && !requestAllowed(req.method, fixed, allowed)) {
+      throw new RastroError(`recipe request ${req.id} writes to ${fixed.hostname}, outside the routine's allowWrite`, 'add the host to tool.allowWrite or fix the recipe');
     }
-    if (!hostAllowed(host, allowed)) throw new RastroError(`recipe request ${req.id} writes to ${host}, outside the routine's allowWrite`, 'add the host to tool.allowWrite or fix the recipe');
   }
 }
 
@@ -61,48 +64,25 @@ async function runOverHttp(routine: Routine, params: Record<string, unknown>, se
   const link = routine.link!;
   const recipe = link.recipe!;
   const { values, secret } = resolveRunValues(routine.flow, params);
-  const allowed = routine.tool.allowWrite ?? navigationHosts(routine.flow.steps, values);
-  assertRecipeHosts(recipe, allowed);
+  const policy = loadPolicy();
+  assertWithin(policy, { allowWrite: routine.tool.allowWrite, allowUpload: (routine.tool.allowUpload ?? []).map((d) => resolve(expandHome(d))) });
+  const allowed = writeHosts(routine.flow, values, policy);
+  assertRecipeHosts(recipe, allowed, policy);
 
   const paths = sessionPaths(session);
   ensurePrivateDir(paths.root);
-  return withSessionLock(`${paths.cookies}.lock`, () => replayLocked(routine, session, values, secret, fetchImpl));
+  // One HTTP run per session at a time: two would start from the same cookies,
+  // and on a site that rotates them the first one logs the second out.
+  return withFileLock(`${paths.cookies}.lock`, () => replayLocked(routine, session, values, secret, allowed, policy, fetchImpl)).catch((err: unknown) => {
+    if (err instanceof SessionBusy) throw new RastroError(err.message, 'wait for the other run, or use another session with -s');
+    throw err;
+  });
 }
 
-/** One HTTP run per session at a time: two would start from the same cookies,
- * and on a site that rotates them the first one logs the second out. */
-async function withSessionLock<T>(file: string, fn: () => Promise<T>, waitMs = 60_000): Promise<T> {
-  for (const deadline = Date.now() + waitMs; ; await new Promise((r) => setTimeout(r, 100))) {
-    try {
-      writeFileSync(file, String(process.pid), { flag: 'wx', mode: 0o600 });
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      if (!alive(file)) rmSync(file, { force: true });
-      else if (Date.now() > deadline) throw new RastroError('another run of this session is still going; nothing was sent', 'wait for it, or use another session with -s');
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    rmSync(file, { force: true });
-  }
-}
-
-function alive(lock: string): boolean {
-  try {
-    process.kill(Number(readFileSync(lock, 'utf8')), 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-async function replayLocked(routine: Routine, session: string, values: Record<string, string>, secret: string[], fetchImpl?: typeof fetch): Promise<RoutineResult> {
+async function replayLocked(routine: Routine, session: string, values: Record<string, string>, secret: string[], allowed: string[], policy: Policy, fetchImpl?: typeof fetch): Promise<RoutineResult> {
   const link = routine.link!;
   const recipe = link.recipe!;
   const paths = sessionPaths(session);
-  const allowed = routine.tool.allowWrite ?? navigationHosts(routine.flow.steps, values);
   const jar = CookieJar.load(paths.cookies);
   const uploadDirs = [paths.uploads, ...(routine.tool.allowUpload ?? []).map((d) => resolve(expandHome(d)))];
 
@@ -110,12 +90,14 @@ async function replayLocked(routine: Routine, session: string, values: Record<st
     params: values,
     jar,
     assertUploadAllowed: (p) => assertInsideDirs(p, uploadDirs),
-    allowHost: (host) => hostAllowed(host, allowed),
-    ...(fetchImpl ? { fetchImpl } : {}),
+    allowHost: (host, method, url) =>
+      (policy.allowHosts === undefined || hostAllowed(host, policy.allowHosts)) && (isWriteMethod(method) ? requestAllowed(method, url, allowed) : hostAllowed(host, allowed)),
+    fetchImpl: fetchImpl ?? sessionFetch(paths),
   });
-  jar.save(paths.cookies);
-  if (http.ok) markVerified(link.hash!, link.file, 'verified-links');
-  else if (http.writes.length > 0) unmarkVerified(link.hash!, 'verified-links');
+  if (jar.changed) jar.save(paths.cookies);
+  // A good answer over HTTP proves nothing: the site can say yes to the wrong
+  // thing. Only browser runs verify a recipe; a write that went wrong starts that over.
+  if (!http.ok && http.writes.length > 0) forgetLinkRuns(link.hash!);
 
   const result: RoutineResult = {
     routine: routine.name,
@@ -126,29 +108,27 @@ async function replayLocked(routine: Routine, session: string, values: Record<st
     verified: routine.verified,
   };
   if (http.finalUrl) result.finalUrl = http.finalUrl;
+  if (http.notes.length > 0) result.notes = http.notes;
   if (!http.ok) {
     if (http.failedRequest) result.failedStep = http.failedRequest;
     result.reason = http.reason ?? 'unknown error';
+    if (link.verified && http.writes.length > 0) result.recipe = 'no longer trusted: auto uses the browser until two runs match it again, or link the flow again';
     result.retrySafe = http.beforeWrite === true || (routine.tool.effect === 'read' && http.writes.every((w) => w.xhr === true));
   }
 
   // Nothing a replay prints may carry a secret the routine resolved.
   const registry = new SecretRegistry();
   for (const name of secret) registry.add(values[name]!);
-  if (http.outputs) result.outputs = maskDeep(http.outputs, (t) => registry.mask(t)) as Record<string, unknown>;
-  if (result.reason) result.reason = registry.mask(result.reason);
+  if (http.outputs) result.outputs = maskDeep(http.outputs, (t) => registry.mask(t), { keys: true });
+  if (result.reason) result.reason = registry.mask(sanitize(result.reason));
   if (result.finalUrl) result.finalUrl = registry.mask(result.finalUrl);
+  for (const write of result.writes) {
+    write.path = registry.mask(write.path);
+    if (write.location) write.location = registry.mask(write.location);
+  }
 
   recordRun(routine.name, { at: new Date().toISOString(), ok: http.ok, engine: 'http', hash: link.hash!, ...(http.ok ? {} : { reason: result.reason ?? '' }) });
   return result;
-}
-
-function maskDeep(v: unknown, mask: (t: string) => string): unknown {
-  if (typeof v === 'string') return mask(v);
-  if (typeof v === 'number') { const m = mask(String(v)); return m === String(v) ? v : m; }
-  if (Array.isArray(v)) return v.map((x) => maskDeep(x, mask));
-  if (v !== null && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [mask(k), maskDeep(x, mask)]));
-  return v;
 }
 
 function asRpc(result: RoutineResult): RpcResult {
@@ -162,11 +142,16 @@ export async function dispatchRoutine(
   opts: DispatchOptions,
 ): Promise<RpcResult> {
   const link = routine.link;
-  const usable = link?.state === 'fresh' && link.recipe !== undefined;
+  const trustedOnly = opts.trustedOnly === true || loadPolicy().routines === 'trusted';
+  // `flow link` writes a recipe nobody has read: without a person's word on
+  // these bytes, a routine that needs trust goes through the browser.
+  const recipeOk = !trustedOnly || (link?.hash !== undefined && isRecipeTrusted(link.hash));
+  const usable = link?.state === 'fresh' && link.recipe !== undefined && link.mismatch === undefined && recipeOk;
+  if (trustedOnly) assertTrusted(routine);
 
   if (opts.engine === 'http') {
     if (!usable) {
-      const why = !link ? 'this routine has no recipe' : link.state === 'stale' ? 'its recipe is stale' : `its recipe is invalid: ${link.error ?? ''}`;
+      const why = !link ? 'this routine has no recipe' : link.state === 'stale' ? 'its recipe is stale' : link.mismatch !== undefined ? `its recipe is wrong: ${link.mismatch}` : !recipeOk ? 'nobody has approved its recipe (rastro routine trust)' : `its recipe is invalid: ${link.error ?? ''}`;
       throw new RastroError(`cannot run ${routine.name} over http: ${why}`, `rastro flow link ${routine.name}`);
     }
     return asRpc(await runOverHttp(routine, params, session, opts.fetchImpl));
@@ -179,7 +164,7 @@ export async function dispatchRoutine(
     fellBack = http.reason ?? 'unknown error';
   }
 
-  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params }, { timeoutMs: opts.timeoutMs });
+  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params, ...(trustedOnly ? { trustedOnly } : {}) }, { timeoutMs: opts.timeoutMs });
   if (fellBack === undefined) return browser;
   const data = browser.data as RoutineResult | null;
   if (!data) return browser;

@@ -6,6 +6,7 @@
 import type { Frame, Locator, Page } from 'playwright-core';
 import type { AriaNode, LocatorBundle } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
+import { MAX_NAME, nameOf } from './view.ts';
 
 type Locatable = Page | Frame;
 
@@ -70,8 +71,12 @@ export async function captureBundle(locator: Locator, node?: AriaNode): Promise<
   const captured = await locator.evaluate(captureInPage);
 
   const bundle: LocatorBundle = { css: captured.css };
-  if (node?.role) bundle.role = node.role;
-  if (node?.name) bundle.name = node.name;
+  // `generic` is no role to look an element up by, and its name is only text.
+  const name = node === undefined ? '' : nameOf(node);
+  if (node?.role && node.role !== 'generic') {
+    bundle.role = node.role;
+    if (name !== '' && name.length < MAX_NAME) bundle.name = name;
+  }
   if (captured.testId !== undefined) bundle.testId = captured.testId;
   if (captured.id !== undefined) bundle.id = captured.id;
   if (captured.label !== undefined) bundle.label = captured.label;

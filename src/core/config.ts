@@ -10,10 +10,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
+import { CONFIG_FILE } from './paths.ts';
 import { describeIssues } from './params.ts';
 import { RastroError } from './types.ts';
-
-export const CONFIG_FILE = 'rastro.config.yaml';
 
 const shape = {
   locale: z.string().optional(),

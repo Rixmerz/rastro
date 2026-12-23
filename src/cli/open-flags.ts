@@ -1,7 +1,7 @@
 // The flags of `rastro open` that say what the browser starts with.
 
 import type { ParseArgsConfig } from 'node:util';
-import { loadOpenDefaults } from '../core/config.ts';
+import type { OpenDefaults } from '../core/config.ts';
 import { splitList, UsageError } from './args.ts';
 
 export const SETTING_FLAGS = {
@@ -33,7 +33,7 @@ function parseHeaders(lines: string[]): Record<string, string> | undefined {
 
 /** `settings`, `attach` and `defaults` of the `open` call; what was not given
  * is left out, so the engine can tell "not said" from "emptied". */
-export function settingParams(values: Values, cwd: string): Record<string, unknown> {
+export function settingParams(values: Values, projectDefaults: OpenDefaults | undefined): Record<string, unknown> {
   const text = (name: string): string | undefined => (typeof values[name] === 'string' ? values[name] : undefined);
   const headers = values.header;
   const settings = Object.fromEntries(
@@ -51,7 +51,7 @@ export function settingParams(values: Values, cwd: string): Record<string, unkno
   );
   const attach = text('attach');
   // Their browser, as they have it: a project's settings do not apply.
-  const defaults = attach === undefined ? loadOpenDefaults(cwd) : undefined;
+  const defaults = attach === undefined ? projectDefaults : undefined;
   return {
     ...(Object.keys(settings).length > 0 ? { settings } : {}),
     ...(attach !== undefined ? { attach } : {}),

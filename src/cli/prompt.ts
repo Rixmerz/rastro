@@ -44,7 +44,9 @@ export function promptSecret(label: string): string {
  * This is the "open a terminal to ask" path: the agent's own process has no
  * tty, and piping the value in would defeat the point of the prompt. */
 export function promptInTerminal(argv: string[]): never {
-  const term = TERMINALS.find((t) => spawnSync('sh', ['-c', `command -v ${t}`], { stdio: 'ignore' }).status === 0);
+  // Without a display every one of them fails, with an error of its own.
+  const display = process.platform === 'darwin' || process.env.DISPLAY || process.env.WAYLAND_DISPLAY;
+  const term = !display ? undefined : TERMINALS.find((t) => spawnSync('sh', ['-c', `command -v ${t}`], { stdio: 'ignore' }).status === 0);
   if (!term) {
     throw new RastroError('no terminal to ask in, and this process has no tty', `run it yourself: rastro ${argv.join(' ')}`);
   }
@@ -57,6 +59,24 @@ export function promptInTerminal(argv: string[]): never {
   const hold = ['sh', '-c', '"$@"; printf "\\n[enter] "; read _', 'sh'];
   const res = spawnSync(term, [...open, ...hold, process.execPath, self, ...argv], { stdio: 'inherit' });
   process.exit(res.status ?? 1);
+}
+
+/**
+ * For what only a person may decide: asks at the controlling terminal, which
+ * a program driving this command with pipes does not have. It keeps an agent
+ * from doing it by itself; it does not stop one that can open terminals.
+ */
+export function requirePerson(what: string, details: string[] = []): void {
+  if (!hasTty()) throw new RastroError(`${what} needs a person at a terminal`, 'run the command yourself in a terminal');
+  const fd = openSync('/dev/tty', 'r+');
+  try {
+    writeSync(fd, `${[...details, `${what}? [y/N] `].join('\n')}`);
+    const buf = Buffer.alloc(256);
+    const answer = buf.subarray(0, readSync(fd, buf, 0, 256, null)).toString('utf8').trim().toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') throw new RastroError(`${what}: not confirmed`);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function readSecretInteractively(label: string, argv: string[]): string {

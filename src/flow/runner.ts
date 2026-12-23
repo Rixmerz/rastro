@@ -13,9 +13,11 @@ import { matchesRequestPattern, parseRequestPattern, stepKind, substitute } from
 import { resolveBundle } from '../perception/locators.ts';
 import { readText } from '../perception/read.ts';
 import { project, selectJson } from './json-path.ts';
+import { captureMorePages } from './pages.ts';
 import { quote } from '../format/text.ts';
 import type { Session } from '../engine/session.ts';
-import type { SecretRegistry } from '../security/redact.ts';
+import { maskDeep, type SecretRegistry } from '../security/redact.ts';
+import { playwrightError } from '../perception/pw-error.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
 import type { RunActionInput } from '../engine/engine.ts';
 
@@ -26,10 +28,16 @@ export interface FlowRunnerCore {
   readonly secrets: SecretRegistry;
   readonly store: { requests(q: { actionId?: number; since?: number }): RequestRecord[] };
   readonly timeoutMs: number;
+  /** Time limit and cancellation for a Playwright call. */
+  limits(timeout?: number): { timeout: number; signal?: AbortSignal };
+  /** Whoever asked for this run is gone: waits must not go on. */
+  readonly isCancelled: boolean;
   /** Session clock (ms since the session started), the one requests carry. */
   now(): number;
   readBody(hash: string): Buffer | null;
   open(params: Record<string, unknown>): Promise<RpcResult>;
+  /** The address, checked: a flow may not open what `goto` would refuse. */
+  navigable(url: string): string;
   runAction(input: RunActionInput): Promise<RpcResult>;
   /** The upload sandbox, shared with `act` rather than reimplemented: one rule
    * in one place is how the symlink case stays covered in both. */
@@ -64,12 +72,21 @@ function matchesUrlPattern(pathname: string, pattern: string): boolean {
   return new RegExp(`^${escaped}$`).test(pathname);
 }
 
-async function waitForUrlPattern(page: Page, pattern: string, timeoutMs: number): Promise<void> {
+/** A pause that a cancelled run cuts short. */
+async function pause(core: FlowRunnerCore, ms: number): Promise<void> {
+  for (const end = Date.now() + ms; Date.now() < end; ) {
+    if (core.isCancelled) throw new Error('cancelled');
+    await new Promise((resolve) => setTimeout(resolve, Math.min(100, end - Date.now())));
+  }
+}
+
+async function waitForUrlPattern(core: FlowRunnerCore, page: Page, pattern: string): Promise<void> {
+  const timeoutMs = core.timeoutMs;
   const start = Date.now();
   for (;;) {
     if (matchesUrlPattern(new URL(page.url()).pathname, pattern)) return;
     if (Date.now() - start >= timeoutMs) throw new Error(`timed out waiting for url ${pattern}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await pause(core, 50);
   }
 }
 
@@ -252,12 +269,7 @@ interface RunCtx {
 
 /** A value leaves the run masked, whatever its shape. */
 function maskValue(core: FlowRunnerCore, value: unknown): unknown {
-  // Value by value: masking the JSON text breaks it when a secret is a number, and misses one that JSON escapes.
-  if (typeof value === 'string') return core.secrets.mask(value);
-  if (typeof value === 'number') return core.secrets.mask(String(value)) === String(value) ? value : core.secrets.mask(String(value));
-  if (Array.isArray(value)) return value.map((v) => maskValue(core, v));
-  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [core.secrets.mask(k), maskValue(core, v)]));
-  return value;
+  return maskDeep(value, (t) => core.secrets.mask(t), { keys: true });
 }
 
 async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<StepOutcome> {
@@ -276,7 +288,7 @@ async function runRead(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
     ctx.lines.push(`[${label}] read ${step.as!} · ${result.chars} chars from ${result.region}`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -299,6 +311,15 @@ async function runCapture(ctx: RunCtx, step: FlowStep, label: string): Promise<S
       } catch {
         return { ok: false, message: `capture ${step.as!}: ${match.id} did not answer JSON` };
       }
+      if (spec.pages !== undefined && spec.pages > 1) {
+        try {
+          const more = await captureMorePages(requirePage(ctx.core), match, json, spec.pages, ctx.core.timeoutMs);
+          json = more.json;
+          if (more.note) ctx.lines.push(`[${label}] capture ${step.as!}: ${more.note}`);
+        } catch (err) {
+          return { ok: false, message: `capture ${step.as!}: ${err instanceof Error ? err.message : String(err)}` };
+        }
+      }
       let value = spec.json === undefined ? json : selectJson(json, spec.json);
       if (value === undefined) return { ok: false, message: `capture ${step.as!}: ${spec.json!} selected nothing in ${match.id}` };
       if (spec.fields) value = project(value, spec.fields);
@@ -308,6 +329,7 @@ async function runCapture(ctx: RunCtx, step: FlowStep, label: string): Promise<S
       return { ok: true };
     }
     if (Date.now() >= deadline) return { ok: false, message: `capture ${step.as!}: no ${pattern} with a JSON body in this run` };
+    if (ctx.core.isCancelled) return { ok: false, message: 'cancelled' };
     await new Promise((r) => setTimeout(r, 100));
   }
 }
@@ -324,24 +346,17 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     switch (kind) {
       case 'open':
       case 'goto': {
-        const url = substitute(raw[kind] as string, paramValues);
-        if (!core.session) {
-          // A flow is a script the caller chose to run, not an agent probing
-          // an unfamiliar site: allow writes to the host it opens, the same
-          // way `rastro open --allow-write` would for an interactive session.
-          let allowWrite: string[] = [];
-          try {
-            allowWrite = [new URL(url).hostname];
-          } catch {
-            // malformed URL: runAction below will fail on the goto itself.
-          }
-          await core.open({ allowWrite });
-        }
+        const target = substitute(raw[kind] as string, paramValues);
+        // A flow is a script the caller chose to run, not an agent probing an
+        // unfamiliar site: allow writes to the host it opens, the same way
+        // `rastro open --allow-write` would for an interactive session.
+        if (!core.session) await core.open({ allowWrite: URL.canParse(target) ? [new URL(target).hostname].filter(Boolean) : [], implied: true });
+        const url = core.navigable(target);
         result = await core.runAction({
           kind,
           source: 'flow',
           perform: async (page) => {
-            await page.goto(url, { timeout: core.timeoutMs });
+            await page.goto(url, { ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -351,7 +366,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           kind: 'back',
           source: 'flow',
           perform: async (page) => {
-            await page.goBack({ timeout: core.timeoutMs });
+            await page.goBack({ ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -360,7 +375,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           kind: 'forward',
           source: 'flow',
           perform: async (page) => {
-            await page.goForward({ timeout: core.timeoutMs });
+            await page.goForward({ ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -369,7 +384,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           kind: 'reload',
           source: 'flow',
           perform: async (page) => {
-            await page.reload({ timeout: core.timeoutMs });
+            await page.reload({ ...core.limits(), waitUntil: 'domcontentloaded' });
           },
         });
         break;
@@ -386,12 +401,12 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           targetName: targetLabel(target),
           perform: async (page) => {
             const locator = await resolve(page, target);
-            const timeout = core.timeoutMs;
-            if (kind === 'click') await locator.click({ timeout });
-            else if (kind === 'dblclick') await locator.dblclick({ timeout });
-            else if (kind === 'hover') await locator.hover({ timeout });
-            else if (kind === 'check') await locator.check({ timeout });
-            else await locator.uncheck({ timeout });
+            const limits = core.limits();
+            if (kind === 'click') await locator.click(limits);
+            else if (kind === 'dblclick') await locator.dblclick(limits);
+            else if (kind === 'hover') await locator.hover(limits);
+            else if (kind === 'check') await locator.check(limits);
+            else await locator.uncheck(limits);
           },
         });
         break;
@@ -408,7 +423,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           value,
           perform: async (page) => {
             const locator = await resolve(page, target);
-            await locator.setInputFiles(value, { timeout: core.timeoutMs });
+            await locator.setInputFiles(value, core.limits());
           },
         });
         break;
@@ -427,13 +442,13 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           secret,
           perform: async (page) => {
             const locator = await resolve(page, target);
-            const timeout = core.timeoutMs;
-            if (kind === 'fill') await locator.fill(value, { timeout });
-            else if (kind === 'type') await locator.pressSequentially(value, { timeout });
+            const limits = core.limits();
+            if (kind === 'fill') await locator.fill(value, limits);
+            else if (kind === 'type') await locator.pressSequentially(value, limits);
             else {
               // A recording keeps the option's text, which can also be another option's value: the text wins.
-              const byLabel = await locator.evaluate((el, v) => el instanceof HTMLSelectElement && [...el.options].some((o) => o.text.trim() === v.trim()), value, { timeout });
-              await locator.selectOption(byLabel ? { label: value } : value, { timeout });
+              const byLabel = await locator.evaluate((el, v) => el instanceof HTMLSelectElement && [...el.options].some((o) => o.text.trim() === v.trim()), value, limits);
+              await locator.selectOption(byLabel ? { label: value } : value, limits);
             }
           },
         });
@@ -449,7 +464,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
           perform: async (page) => {
             if (target) {
               const locator = await resolve(page, target);
-              await locator.press(key, { timeout: core.timeoutMs });
+              await locator.press(key, core.limits());
             } else {
               await page.keyboard.press(key);
             }
@@ -475,8 +490,7 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     if (expect) return checkExpect(core, expect, requests);
     return { ok: true };
   } catch (err) {
-    const message = err instanceof RastroError ? err.message : err instanceof Error ? err.message : String(err);
-    return { ok: false, message };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -484,18 +498,18 @@ async function runWait(ctx: RunCtx, step: FlowStep, label: string): Promise<Step
   const wait = (step as unknown as Record<string, unknown>)['wait'] as { text?: string; url?: string; ms?: number };
   try {
     if (wait.text !== undefined) {
-      await requirePage(ctx.core).getByText(wait.text).first().waitFor({ state: 'visible', timeout: ctx.core.timeoutMs });
+      await requirePage(ctx.core).getByText(wait.text).first().waitFor({ state: 'visible', ...ctx.core.limits() });
     }
     if (wait.url !== undefined) {
-      await waitForUrlPattern(requirePage(ctx.core), wait.url, ctx.core.timeoutMs);
+      await waitForUrlPattern(ctx.core, requirePage(ctx.core), wait.url);
     }
     if (wait.ms !== undefined) {
-      await new Promise((resolve) => setTimeout(resolve, wait.ms));
+      await pause(ctx.core, wait.ms);
     }
     ctx.lines.push(`[${label}] wait`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 
@@ -517,7 +531,7 @@ async function runAssert(ctx: RunCtx, step: FlowStep, label: string): Promise<St
     ctx.lines.push(`[${label}] assert`);
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: playwrightError(err) };
   }
 }
 

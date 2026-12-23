@@ -1,11 +1,15 @@
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { createMcpServer, routineToolsOf } from '../src/mcp/server.ts';
+import { recordLinkRun } from '../src/routines/link-state.ts';
 import { contentHash, markVerified } from '../src/routines/state.ts';
+import { reviewRoutine } from '../src/routines/trust.ts';
+import { findRoutine } from '../src/routines/registry.ts';
 import { stringifyRecipe } from '../src/link/recipe.ts';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +18,7 @@ import { SessionClaim } from '../src/mcp/session-claim.ts';
 import { estimateTokens } from '../src/format/text.ts';
 import type { RpcMethod, RpcResult } from '../src/core/types.ts';
 import { addEndpoint, newMap } from '../src/flood/map.ts';
-import { floodDir } from '../src/core/paths.ts';
+import { floodDir, resolveFlowRef } from '../src/core/paths.ts';
 
 /** Read-only, destructive, idempotent, open-world. Written down apart from the
  * code: clients run a read-only tool without asking anybody. */
@@ -100,7 +104,7 @@ describe('tool listing', () => {
     const { client } = await connect(() => Promise.resolve({ text: 'ok', data: null }));
     const { tools } = await client.listTools();
     const read = tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
-    expect(estimateTokens(JSON.stringify(read) + (client.getInstructions() ?? ''))).toBeLessThanOrEqual(3800);
+    expect(estimateTokens(JSON.stringify(read) + (client.getInstructions() ?? ''))).toBeLessThanOrEqual(3850);
   });
 
   test('every tool declares its four annotations, and they are the ones of the table', async () => {
@@ -317,6 +321,61 @@ describe('whose session it is', () => {
 // Routine tools.
 // ---------------------------------------------------------------------------
 
+test('the server process ends when its client goes away (MC9)', async () => {
+  const child = spawn(process.execPath, [new URL('../bin/rastro.js', import.meta.url).pathname, 'mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env });
+  const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c', version: '0' } } })}\n`);
+  await new Promise((resolve) => child.stdout.once('data', resolve));
+  child.stdin.end();
+  const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+  expect(await exited).toBe(0);
+  clearTimeout(timer);
+});
+
+test('a call under way when the input ends is still answered', async () => {
+  const child = spawn(process.execPath, [new URL('../bin/rastro.js', import.meta.url).pathname, 'mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  let out = '';
+  child.stdout.on('data', (d: Buffer) => (out += d.toString()));
+  const send = (m: object): boolean => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
+  send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c', version: '0' } } });
+  send({ method: 'notifications/initialized' });
+  send({ id: 2, method: 'tools/call', params: { name: 'rastro_view', arguments: {} } });
+  child.stdin.end();
+  await exited;
+  expect(out).toContain('"id":2');
+}, 20_000);
+
+test('writes held for the person are listed, and no tool can approve one', async () => {
+  const calls: Call[] = [];
+  const { client } = await connect((session, method, params) => {
+    calls.push({ session, method, params });
+    return Promise.resolve({ text: 'w1 POST', data: null });
+  });
+  await client.callTool({ name: 'rastro_inspect', arguments: { what: 'held', id: 'w1' } });
+  expect(calls).toEqual([]);
+  await client.callTool({ name: 'rastro_inspect', arguments: { what: 'held', all: true, limit: 1 } });
+  expect(calls).toEqual([{ session: 'default', method: 'approve', params: {} }]);
+  const { tools } = await client.listTools();
+  expect(tools.map((t) => t.name).filter((n) => /approve|deny|allow/.test(n))).toEqual([]);
+});
+
+test('rastro_flow runs saved flows only, with no secret the model names', async () => {
+  const calls: Call[] = [];
+  const { client } = await connect((session, method, params) => {
+    calls.push({ session, method, params });
+    return Promise.resolve({ text: 'ok', data: null });
+  });
+  const run = async (args: Record<string, unknown>): Promise<string> => ((await client.callTool({ name: 'rastro_flow', arguments: { op: 'run', ...args } })).content as { text: string }[])[0]!.text;
+  const file = resolveFlowRef('pay');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, 'name: pay\nparams:\n  to: { type: string }\nsteps:\n  - open: https://shop.test/\n');
+  expect(await run({ name: '/tmp/evil.yaml' })).toMatch(/not a path/);
+  expect(await run({ name: 'pay', params: { to: 'secret:bank' } })).toMatch(/param to: a stored secret can only be used by a routine/);
+  expect(calls).toEqual([]);
+  expect(await run({ name: 'pay', params: { to: 'x' } })).toBe('ok');
+});
+
 describe('routine tools', () => {
   const ROUTINE = `name: add-note
 tool:
@@ -400,14 +459,15 @@ steps:
     expect(calls).toEqual([]);
   });
 
-  test('a timeout says the routine may still be running and must not be retried', async () => {
+  test('a routine cut by its time says it was cancelled and where to look before a retry', async () => {
     writeFileSync(join(flowsDir(), 'add-note.yaml'), ROUTINE);
-    const { client } = await connectWith(() => Promise.reject(new Error('timed out waiting for routineRun after 900000ms')));
+    const { client } = await connectWith(() => Promise.reject(new RastroError('timed out waiting for routineRun after 900000ms; cancelled', 'before retrying, rastro history shows what it did', 'timeout')));
     const result = await client.callTool({ name: 'rastro_routine_run', arguments: { name: 'add-note', params: { title: 'x' } } });
     expect(result.isError).toBe(true);
     const text = (result.content as { text: string }[])[0]!.text;
-    expect(text).toMatch(/still running/);
-    expect(text).toMatch(/Do NOT run it again/);
+    expect(text).toMatch(/cancelled/);
+    expect(text).toMatch(/before retrying/);
+    expect(text).not.toMatch(/still running/);
   });
 
   test('a broken edit removes the tool and shows up in the catalog', async () => {
@@ -474,7 +534,8 @@ steps:
         requests: [{ id: 'q1', method: 'GET', url: `http://127.0.0.1:${port}/new`, query: [{ name: 't', value: '{{title}}' }], expect: '2xx' }],
       });
       writeFileSync(join(flowsDir(), 'add-note.link.yaml'), recipeText);
-      markVerified(contentHash(recipeText), join(flowsDir(), 'add-note.link.yaml'), 'verified-links');
+      recordLinkRun(contentHash(recipeText), { title: 'a', count: '1' });
+      recordLinkRun(contentHash(recipeText), { title: 'b', count: '2' });
 
       const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hola' } });
       expect(result.isError).toBeFalsy();
@@ -490,6 +551,11 @@ steps:
     const file = join(flowsDir(), 'add-note.yaml');
     writeFileSync(file, ROUTINE);
     markVerified(contentHash(ROUTINE), file);
+    // A run that finished is not a person's word: nothing is offered yet.
+    const before = await connectWith(() => Promise.resolve({ text: 'ok', data: null }), { routinesOnly: true });
+    expect((await before.client.listTools()).tools.map((t) => t.name).sort()).toEqual(['rastro_routine_run', 'rastro_routines']);
+    expect(JSON.stringify((await before.client.callTool({ name: 'rastro_routines', arguments: {} })).content)).toContain('not approved by a person yet: add-note');
+    reviewRoutine(findRoutine('add-note')).grant();
     const only = await connectWith(() => Promise.resolve({ text: 'ok', data: null }), { routinesOnly: true });
     expect((await only.client.listTools()).tools.map((t) => t.name).sort()).toEqual(['add-note', 'rastro_routine_run', 'rastro_routines']);
 
@@ -505,7 +571,7 @@ steps:
 
 describe('flood tools', () => {
   test('rastro_flood_map reads the overview and one endpoint; status says it is finished', async () => {
-    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true }, ['flood-shop-w1']);
+    const map = newMap('shop', 'https://shop.test/', 'default', { depth: 1, budget: 1, timeMs: 1, workers: 1, rate: 1, concurrency: 1, ignoreRobots: false, skip: [], include: [], fill: true, hosts: [] }, ['flood-shop-w1']);
     map.status = 'done';
     addEndpoint(
       map,

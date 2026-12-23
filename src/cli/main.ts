@@ -2,25 +2,24 @@
 // CLI entry point. Parses argv, calls the daemon, and applies the output
 // contract (text vs --json, long answers spill to a file).
 
-import { parseArgs } from 'node:util';
-import type { ParseArgsConfig } from 'node:util';
 import { writeFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { ACT_KINDS } from '../core/act-kinds.ts';
 import { errorKind, RastroError, type ErrorKind } from '../core/types.ts';
 import { closest } from '../core/suggest.ts';
 import { boundJson, INLINE_CHARS, jsonLimit, previewOf } from '../format/bound.ts';
 import { spill } from '../store/spill.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import type { RpcMethod } from '../core/types.ts';
-import { call, listSessions } from '../daemon/client.ts';
-import { ensurePrivateDir, removeSocket, resolveFlowRef, sessionPaths } from '../core/paths.ts';
+import { call, listSessions, type CallOptions } from '../daemon/client.ts';
+import { CONFIG_FILE, ensurePrivateDir, removeSocket, resolveFlowRef, sessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
-import { describeLink, findRoutine, loadRoutines, readLink } from '../routines/registry.ts';
-import { clientFileName, emitClient, envVars, type EmitLang } from '../link/emit.ts';
-import { dispatchRoutine, type EngineChoice } from '../routines/dispatch.ts';
-import { contentHash, lastRun } from '../routines/state.ts';
+import type { OpenDefaults } from '../core/config.ts';
+import type { EmitLang } from '../link/emit.ts';
+import type { EngineChoice } from '../routines/dispatch.ts';
+import type { McpLimits } from '../mcp/limits.ts';
 import { secretGet, secretList, secretRemove, secretSet } from '../security/vault.ts';
-import { readSecretInteractively } from './prompt.ts';
+import { readSecretInteractively, requirePerson } from './prompt.ts';
 import {
   UsageError,
   USAGE,
@@ -29,13 +28,30 @@ import {
   parseKeyValues,
   resolvePath,
   splitList,
+  takeTimeout,
   toNumber,
 } from './args.ts';
 import type { Dispatch } from './args.ts';
+import { atMost, dispatchAct, dispatchDialog, dispatchDrag, dispatchFill, dispatchPress, dispatchScroll, dispatchSteps, dispatchTabs, dispatchWait, isRef, sub, str, bool, list } from './surface.ts';
 import { VERSION } from '../version.ts';
-import { runFloodCommand } from './flood.ts';
 import { SETTING_FLAGS, settingParams } from './open-flags.ts';
-import { doctorPassed, formatDoctor, runDoctor } from './doctor.ts';
+
+/** What only `flow` and `routine` commands need. They bring the YAML and
+ * schema libraries, half of the start-up time of a plain `click`. */
+async function loadRoutineModules() {
+  const [registry, emit, dispatcher, state, trust, format] = await Promise.all([
+    import('../routines/registry.ts'),
+    import('../link/emit.ts'),
+    import('../routines/dispatch.ts'),
+    import('../routines/state.ts'),
+    import('../routines/trust.ts'),
+    import('../flow/format.ts'),
+  ]);
+  return { ...registry, ...emit, ...dispatcher, ...state, ...trust, ...format };
+}
+let routines: Awaited<ReturnType<typeof loadRoutineModules>>;
+/** Loaded only by the commands that ask it here: the daemon applies it to the rest. */
+let policy: typeof import('../security/policy.ts');
 
 /** Version of the `--json` envelope. Bumped when its shape, or the shape of a
  * command's `data`, changes in a way a parser would notice. */
@@ -56,29 +72,6 @@ function printJson(data: unknown, ok = true, spillTo?: { session: string; name: 
   }
   const file = spill(spillTo.session, spillTo.name, JSON.stringify(data), 'json');
   console.log(JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, ok, data: bounded.data, truncated: { file, chars: bounded.chars } }));
-}
-
-function sub(argv: string[], options: ParseArgsConfig['options']): { values: Record<string, string | boolean | (string | boolean)[] | undefined>; positionals: string[] } {
-  try {
-    const result = parseArgs({ args: argv, options, allowPositionals: true, strict: true });
-    return { values: result.values, positionals: result.positionals };
-  } catch (err) {
-    throw new UsageError(err instanceof Error ? err.message : String(err));
-  }
-}
-
-function str(v: string | boolean | (string | boolean)[] | undefined): string | undefined {
-  return typeof v === 'string' ? v : undefined;
-}
-
-function bool(v: string | boolean | (string | boolean)[] | undefined): boolean | undefined {
-  return typeof v === 'boolean' ? v : undefined;
-}
-
-function list(v: string | boolean | (string | boolean)[] | undefined): string[] {
-  if (v === undefined) return [];
-  const arr = Array.isArray(v) ? v : [v];
-  return arr.filter((x): x is string => typeof x === 'string');
 }
 
 function requirePositional(positionals: string[], index: number, name: string, usage: string): string {
@@ -104,6 +97,11 @@ function jsonObject(text: string): Record<string, unknown> {
   throw new UsageError(`expected a JSON object, got ${text.slice(0, 40)}\nusage: ${USAGE['page-tool'] ?? ''}`);
 }
 
+const isActKind = (kind: string): boolean => (ACT_KINDS as readonly string[]).includes(kind);
+
+/** What the project's rastro.config.yaml says, for `open`. */
+let openDefaults: OpenDefaults | undefined;
+
 /** Maps one CLI command + its remaining args to an RPC method and params. */
 function dispatch(command: string, argv: string[]): Dispatch {
   switch (command) {
@@ -112,6 +110,9 @@ function dispatch(command: string, argv: string[]): Dispatch {
         headed: { type: 'boolean' },
         'allow-write': { type: 'string' },
         'allow-upload': { type: 'string' },
+        'allow-file': { type: 'string' },
+        'allow-hosts': { type: 'string' },
+        'approve-writes': { type: 'boolean' },
         dialogs: { type: 'string' },
         'pw-trace': { type: 'boolean' },
         'quiet-ms': { type: 'string' },
@@ -123,6 +124,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         mobile: { type: 'boolean' },
         ...SETTING_FLAGS,
       });
+      atMost(positionals, 1, 'open', 'one address');
       return {
         method: 'open',
         params: {
@@ -130,6 +132,9 @@ function dispatch(command: string, argv: string[]): Dispatch {
           headed: bool(values.headed),
           allowWrite: splitList(str(values['allow-write'])),
           allowUpload: splitList(str(values['allow-upload']))?.map((p) => resolvePath(p)),
+          allowFiles: splitList(str(values['allow-file']))?.map((p) => resolvePath(p)),
+          allowHosts: splitList(str(values['allow-hosts'])),
+          approveWrites: bool(values['approve-writes']),
           dialogs: str(values.dialogs),
           pwTrace: bool(values['pw-trace']),
           quietMs: toNumber(str(values['quiet-ms']), '--quiet-ms'),
@@ -139,16 +144,18 @@ function dispatch(command: string, argv: string[]): Dispatch {
           copy: bool(values.copy),
           viewport: str(values.viewport),
           mobile: bool(values.mobile),
-          ...settingParams(values, process.cwd()),
+          ...settingParams(values, openDefaults),
         },
       };
     }
     case 'goto': {
       const { positionals } = sub(argv, {});
+      atMost(positionals, 1, 'goto', 'one address');
       return { method: 'goto', params: { url: toNavigableUrl(requirePositional(positionals, 0, 'url', USAGE.goto ?? ''), process.cwd()) } };
     }
     case 'viewport': {
       const { values, positionals } = sub(argv, { mobile: { type: 'boolean' }, scale: { type: 'string' } });
+      atMost(positionals, 1, 'viewport', 'one size');
       return {
         method: 'viewport',
         params: { size: positionals[0], mobile: bool(values.mobile), scale: toNumber(str(values.scale), '--scale') },
@@ -157,22 +164,27 @@ function dispatch(command: string, argv: string[]): Dispatch {
     case 'back':
     case 'forward':
     case 'reload':
-      sub(argv, {});
+      atMost(sub(argv, {}).positionals, 0, command);
       return { method: command, params: {} };
     case 'view': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         region: { type: 'string' },
         all: { type: 'boolean' },
         urls: { type: 'boolean' },
         find: { type: 'string' },
+        from: { type: 'string' },
       });
+      atMost(positionals, 1, 'view', 'one region');
+      const [region = str(values.region)] = positionals;
+      // `view e12` asks about one element, which is another command.
+      if (region !== undefined && isRef(region)) return { method: 'detail', params: { ref: region } };
       return {
         method: 'view',
-        params: { region: str(values.region), all: bool(values.all), urls: bool(values.urls), find: str(values.find) },
+        params: { region, all: bool(values.all), urls: bool(values.urls), find: str(values.find), from: toNumber(str(values.from), '--from') },
       };
     }
     case 'read': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         region: { type: 'string' },
         ref: { type: 'string' },
         find: { type: 'string' },
@@ -181,65 +193,56 @@ function dispatch(command: string, argv: string[]): Dispatch {
         llms: { type: 'boolean' },
       });
       if (bool(values.markdown) && bool(values.llms)) throw new UsageError(`one of --markdown and --llms\nusage: ${USAGE.read ?? ''}`);
+      atMost(positionals, 1, 'read', 'one ref or region');
+      const [what] = positionals;
+      const ref = str(values.ref) ?? (what !== undefined && isRef(what) ? what : undefined);
       return {
         method: 'read',
-        params: { region: str(values.region), ref: str(values.ref), find: str(values.find), max: toNumber(str(values.max), '--max'), as: bool(values.markdown) ? 'markdown' : bool(values.llms) ? 'llms' : undefined },
+        params: { region: str(values.region) ?? (ref === undefined ? what : undefined), ref, find: str(values.find), max: toNumber(str(values.max), '--max'), as: bool(values.markdown) ? 'markdown' : bool(values.llms) ? 'llms' : undefined },
       };
     }
     case 'act': {
-      const { values, positionals } = sub(argv, { secret: { type: 'boolean' } });
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.act ?? '');
-      const kind = requirePositional(positionals, 1, 'kind', USAGE.act ?? '');
-      return { method: 'act', params: { ref, kind, value: positionals[2], secret: bool(values.secret) } };
+      const [ref, kind, ...more] = argv;
+      if (ref === undefined || kind === undefined) throw new UsageError(`act needs a ref and a kind\nusage: ${USAGE.act}`);
+      if (!isActKind(kind)) throw new UsageError(`unknown act kind "${kind}"\nusage: ${USAGE.act}`);
+      return dispatch(kind, [ref, ...more]);
     }
     case 'click':
     case 'dblclick':
     case 'check':
     case 'uncheck':
-    case 'hover': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE[command] ?? '');
-      return { method: 'act', params: { ref, kind: command } };
-    }
+    case 'hover':
+    case 'clear':
+    case 'type':
+    case 'select':
+    case 'upload':
+      return dispatchAct(command, argv);
     case 'fill':
-    case 'type': {
-      const { values, positionals } = sub(argv, { secret: { type: 'boolean' } });
-      const ref = requirePositional(positionals, 0, 'ref', USAGE[command] ?? '');
-      return { method: 'act', params: { ref, kind: command, value: positionals[1], secret: bool(values.secret) } };
-    }
-    case 'select': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.select ?? '');
-      const value = requirePositional(positionals, 1, 'value', USAGE.select ?? '');
-      return { method: 'act', params: { ref, kind: 'select', value } };
-    }
-    case 'press': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.press ?? '');
-      const key = requirePositional(positionals, 1, 'key', USAGE.press ?? '');
-      return { method: 'act', params: { ref, kind: 'press', value: key } };
-    }
-    case 'scroll': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.scroll ?? '');
-      return { method: 'act', params: { ref, kind: 'scroll', value: positionals[1] } };
-    }
-    case 'upload': {
-      const { positionals } = sub(argv, {});
-      const ref = requirePositional(positionals, 0, 'ref', USAGE.upload ?? '');
-      const file = requirePositional(positionals, 1, 'file', USAGE.upload ?? '');
-      return { method: 'act', params: { ref, kind: 'upload', value: resolvePath(file) } };
-    }
+      return dispatchFill(argv);
+    case 'press':
+      return dispatchPress(argv);
+    case 'scroll':
+      return dispatchScroll(argv);
+    case 'drag':
+      return dispatchDrag(argv);
+    case 'wait':
+      return dispatchWait(argv);
+    case 'dialog':
+      return dispatchDialog(argv);
+    case 'steps':
+      return dispatchSteps(argv, dispatch);
     case 'detail': {
       const { positionals } = sub(argv, {});
+      atMost(positionals, 1, 'detail', 'one ref');
       return { method: 'detail', params: { ref: requirePositional(positionals, 0, 'ref', USAGE.detail ?? '') } };
     }
     case 'history': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         limit: { type: 'string' },
         from: { type: 'string' },
         to: { type: 'string' },
       });
+      atMost(positionals, 0, 'history');
       return {
         method: 'history',
         params: {
@@ -251,17 +254,23 @@ function dispatch(command: string, argv: string[]): Dispatch {
     }
     case 'effects': {
       const { values, positionals } = sub(argv, { all: { type: 'boolean' } });
+      atMost(positionals, 1, 'effects', 'one action id');
       const id = requirePositional(positionals, 0, 'id', USAGE.effects ?? '');
       return { method: 'effects', params: { action: toNumber(id, 'id'), all: bool(values.all) } };
     }
     case 'trace': {
-      const { values } = sub(argv, {
+      const { values, positionals } = sub(argv, {
         action: { type: 'string' },
         since: { type: 'string' },
         type: { type: 'string' },
         bg: { type: 'boolean' },
         limit: { type: 'string' },
+        find: { type: 'string' },
+        url: { type: 'string' },
+        method: { type: 'string' },
+        status: { type: 'string' },
       });
+      atMost(positionals, 0, 'trace');
       return {
         method: 'trace',
         params: {
@@ -270,6 +279,10 @@ function dispatch(command: string, argv: string[]): Dispatch {
           type: splitList(str(values.type)),
           bg: bool(values.bg),
           limit: toNumber(str(values.limit), '--limit'),
+          find: str(values.find),
+          url: str(values.url),
+          method: str(values.method),
+          status: str(values.status),
         },
       };
     }
@@ -280,6 +293,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         curl: { type: 'boolean' },
         reveal: { type: 'boolean' },
       });
+      atMost(positionals, 1, 'request', 'one request id');
       const id = requirePositional(positionals, 0, 'id', USAGE.request ?? '');
       return {
         method: 'request',
@@ -288,42 +302,41 @@ function dispatch(command: string, argv: string[]): Dispatch {
     }
     case 'snapshot': {
       const { values, positionals } = sub(argv, { before: { type: 'boolean' }, after: { type: 'boolean' } });
+      atMost(positionals, 1, 'snapshot', 'one action id');
       const id = requirePositional(positionals, 0, 'id', USAGE.snapshot ?? '');
       const phase = bool(values.before) ? 'before' : 'after';
       return { method: 'snapshot', params: { action: toNumber(id, 'id'), phase } };
     }
     case 'screenshot': {
-      const { values, positionals } = sub(argv, { full: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { full: { type: 'boolean' }, force: { type: 'boolean' } });
+      atMost(positionals, 1, 'screenshot', 'one path');
       return {
         method: 'screenshot',
-        params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]), full: bool(values.full) },
+        params: { path: positionals[0] === undefined ? undefined : resolvePath(positionals[0]), full: bool(values.full), force: bool(values.force) },
       };
     }
     case 'console': {
-      const { values } = sub(argv, { errors: { type: 'boolean' }, limit: { type: 'string' } });
-      return { method: 'console', params: { errors: bool(values.errors), limit: toNumber(str(values.limit), '--limit') } };
+      const { values, positionals } = sub(argv, { errors: { type: 'boolean' }, limit: { type: 'string' }, all: { type: 'boolean' } });
+      atMost(positionals, 0, 'console');
+      return { method: 'console', params: { errors: bool(values.errors), limit: toNumber(str(values.limit), '--limit'), all: bool(values.all) } };
     }
     case 'cookies':
     case 'storage': {
-      const { values } = sub(argv, { reveal: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { reveal: { type: 'boolean' } });
+      atMost(positionals, 0, command);
       return { method: command, params: { reveal: bool(values.reveal) } };
     }
-    case 'tabs': {
-      const { values, positionals } = sub(argv, { select: { type: 'string' }, close: { type: 'string' } });
-      // `tabs use t2` used to list the tabs and ignore the rest without a word,
-      // so the tab never changed and nothing said why.
-      if (positionals.length > 0) {
-        throw new UsageError(`tabs takes no positional argument (got "${positionals[0]!}")\nusage: ${USAGE.tabs ?? ''}`);
-      }
-      return { method: 'tabs', params: { select: str(values.select), close: str(values.close) } };
-    }
+    case 'tabs':
+      return dispatchTabs(argv);
     case 'eval': {
       const { values, positionals } = sub(argv, { ref: { type: 'string' } });
+      atMost(positionals, 1, 'eval', 'one expression');
       const expr = requirePositional(positionals, 0, 'expr', USAGE.eval ?? '');
       return { method: 'eval', params: { expr, ref: str(values.ref) } };
     }
     case 'replay': {
       const { values, positionals } = sub(argv, { yes: { type: 'boolean' } });
+      atMost(positionals, 1, 'replay', 'one request id');
       const id = requirePositional(positionals, 0, 'requestId', USAGE.replay ?? '');
       return { method: 'replay', params: { id, yes: bool(values.yes) } };
     }
@@ -344,8 +357,28 @@ function dispatch(command: string, argv: string[]): Dispatch {
       if (what !== 'export' && what !== 'import') throw new UsageError(`unknown "session ${what}"\nusage: ${USAGE.session ?? ''}`);
       return { method: what === 'export' ? 'stateExport' : 'stateImport', params: { path: resolvePath(requirePositional(positionals, 1, 'file', USAGE.session ?? '')) } };
     }
+    case 'allow': {
+      const { values } = sub(argv, { write: { type: 'string' }, upload: { type: 'string' }, file: { type: 'string' }, host: { type: 'string' } });
+      return {
+        method: 'allow',
+        params: {
+          write: splitList(str(values.write)),
+          upload: splitList(str(values.upload))?.map((p) => resolvePath(p)),
+          file: splitList(str(values.file))?.map((p) => resolvePath(p)),
+          host: splitList(str(values.host)),
+        },
+      };
+    }
+    case 'approve':
+    case 'deny': {
+      const { positionals } = sub(argv, {});
+      const id = command === 'deny' ? requirePositional(positionals, 0, 'id', USAGE.deny ?? '') : positionals[0];
+      if (id !== undefined && policy.loadPolicy().approveWrites) requirePerson(`${command} ${id}`);
+      return { method: 'approve', params: { id, deny: command === 'deny' } };
+    }
     case 'export': {
-      const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' } });
+      const { values, positionals } = sub(argv, { bodies: { type: 'boolean' }, reveal: { type: 'boolean' }, force: { type: 'boolean' } });
+      atMost(positionals, 2, 'export', 'a format and a path');
       const format = requirePositional(positionals, 0, 'format', USAGE.export ?? '');
       return {
         method: 'export',
@@ -354,6 +387,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
           path: positionals[1] === undefined ? undefined : resolvePath(positionals[1]),
           bodies: bool(values.bodies),
           reveal: bool(values.reveal),
+          force: bool(values.force),
         },
       };
     }
@@ -368,13 +402,15 @@ function dispatchRecord(sub_: string, argv: string[]): Dispatch {
       continue: { type: 'string' },
       at: { type: 'string' },
     });
+    atMost(positionals, 1, 'record start', 'one address');
     return {
       method: 'recordStart',
       params: { url: positionals[0], continue: str(values.continue), at: toNumber(str(values.at), '--at') },
     };
   }
   if (sub_ === 'stop') {
-    const { values } = sub(argv, { save: { type: 'string' } });
+    const { values, positionals } = sub(argv, { save: { type: 'string' } });
+    atMost(positionals, 0, 'record stop');
     const save = str(values.save);
     return { method: 'recordStop', params: { save: save === undefined ? undefined : resolveFlowRef(save) } };
   }
@@ -388,6 +424,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
       to: { type: 'string' },
       name: { type: 'string' },
     });
+    atMost(positionals, 1, 'flow save', 'one name');
     const file = resolveFlowRef(requirePositional(positionals, 0, 'file', USAGE['flow save'] ?? ''));
     return {
       method: 'flowSave',
@@ -404,6 +441,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
       from: { type: 'string' },
       param: { type: 'string', multiple: true },
     });
+    atMost(positionals, 1, 'flow run', 'one name; parameters go as --param k=v');
     const file = resolveFlowRef(requirePositional(positionals, 0, 'file', USAGE['flow run'] ?? ''));
     return {
       method: 'flowRun',
@@ -420,6 +458,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
       from: { type: 'string' },
       to: { type: 'string' },
     });
+    atMost(positionals, 1, 'flow link', 'one name; parameters go as --param k=v');
     const ref = requirePositional(positionals, 0, 'file', USAGE['flow link'] ?? '');
     // A bare name links the routine `routine run` would run, so the recipe
     // lands next to the file that will use it (routine dirs, RASTRO_FLOWS).
@@ -436,6 +475,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
   }
   if (sub_ === 'export') {
     const { values, positionals } = sub(argv, { out: { type: 'string' }, playwright: { type: 'boolean' } });
+    atMost(positionals, 1, 'flow export', 'one name');
     const file = requirePositional(positionals, 0, 'file', USAGE['flow export'] ?? '');
     const out = str(values.out);
     return {
@@ -445,6 +485,7 @@ function dispatchFlow(sub_: string, argv: string[]): Dispatch {
   }
   if (sub_ === 'import') {
     const { positionals } = sub(argv, {});
+    atMost(positionals, 2, 'flow import', 'two files');
     const file = requirePositional(positionals, 0, 'chrome.json', USAGE['flow import'] ?? '');
     const out = requirePositional(positionals, 1, 'out.yaml', USAGE['flow import'] ?? '');
     return { method: 'flowImport', params: { file: resolvePath(file), out: resolvePath(out) } };
@@ -459,14 +500,14 @@ function sessionIsExplicit(argv: string[]): boolean {
 }
 
 function showRoutine(name: string, json: boolean): void {
-  const routine = findRoutine(name);
-  const run = lastRun(routine.name);
+  const routine = routines.findRoutine(name);
+  const run = routines.lastRun(routine.name);
   if (json) {
     printJson({ ...routine, lastRun: run ?? null });
     return;
   }
   const lines = [
-    `${routine.name} · ${routine.tool.effect} · ${routine.verified ? 'verified' : 'unverified'}`,
+    `${routine.name} · ${routine.tool.effect} · ${routine.verified ? 'verified' : 'unverified'} · ${routine.trusted ? 'trusted' : 'not trusted'}`,
     routine.tool.description,
     `file: ${routine.file}`,
   ];
@@ -474,7 +515,7 @@ function showRoutine(name: string, json: boolean): void {
   if (routine.tool.allowWrite) lines.push(`allow write: ${routine.tool.allowWrite.join(', ')}`);
   if (routine.tool.allowUpload) lines.push(`allow upload: ${routine.tool.allowUpload.join(', ')}`);
   if (routine.tool.login) lines.push(`login: ${routine.tool.login}`);
-  const link = describeLink(routine.link);
+  const link = routines.describeLink(routine.link);
   if (link) lines.push(`${link} (${routine.link!.file})`);
   for (const w of routine.link?.recipe?.warnings ?? []) lines.push(`link warning: ${w}`);
   for (const [param, def] of Object.entries(routine.flow.params ?? {})) {
@@ -488,16 +529,31 @@ function showRoutine(name: string, json: boolean): void {
   console.log(lines.join('\n'));
 }
 
+/** Shows what a routine can do and records that a person accepted it. */
+function trustRoutine(argv: string[]): void {
+  const { values, positionals } = sub(argv, { revoke: { type: 'boolean' } });
+  const routine = routines.findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine trust'] ?? ''));
+  if (bool(values.revoke)) {
+    routines.revokeTrust(routine);
+    console.log(`${routine.name}: no longer trusted`);
+    return;
+  }
+  const review = routines.reviewRoutine(routine);
+  requirePerson(`trust ${routine.name}`, review.lines);
+  review.grant();
+  console.log(`${routine.name}: trusted. Any edit to it asks again`);
+}
+
 function listRoutines(json: boolean): void {
-  const catalog = loadRoutines();
+  const catalog = routines.loadRoutines();
   if (json) {
     printJson(catalog);
     return;
   }
   const lines: string[] = [];
   for (const r of catalog.routines) {
-    const link = describeLink(r.link);
-    lines.push(`${r.name}  ${r.tool.effect}  ${r.verified ? 'verified' : 'unverified'}${link ? `  ${link}` : ''}  ${r.tool.description}`);
+    const link = routines.describeLink(r.link);
+    lines.push(`${r.name}  ${r.tool.effect}  ${r.verified ? 'verified' : 'unverified'}${r.trusted ? '  trusted' : ''}${link ? `  ${link}` : ''}  ${r.tool.description}`);
     for (const w of r.warnings) lines.push(`  warning: ${w}`);
   }
   if (catalog.routines.length === 0) lines.push('no routines (a flow becomes one with a tool: block)');
@@ -509,7 +565,7 @@ function listRoutines(json: boolean): void {
 /** A bare name means the routine `routine run` would run, else a flow file. */
 function flowFileFor(ref: string): string {
   try {
-    return ref.includes('/') || /\.ya?ml$/i.test(ref) ? resolveFlowRef(ref) : findRoutine(ref).file;
+    return ref.includes('/') || /\.ya?ml$/i.test(ref) ? resolveFlowRef(ref) : routines.findRoutine(ref).file;
   } catch {
     return resolveFlowRef(ref);
   }
@@ -527,15 +583,16 @@ function emitFlow(args: string[], json: boolean): void {
   if (lang !== 'ts' && lang !== 'py') throw new UsageError(`--lang expects ts or py, got "${lang}"`);
   const flowFile = resolvePath(flowFileFor(requirePositional(positionals, 0, 'name', USAGE['flow emit'] ?? '')));
   if (!existsSync(flowFile)) throw new RastroError(`no flow ${flowFile}`);
-  const link = readLink(flowFile, contentHash(readFileSync(flowFile, 'utf8')));
+  const link = routines.readLink(flowFile, routines.contentHash(readFileSync(flowFile, 'utf8')));
   if (!link) throw new RastroError(`${basename(flowFile)} is not linked`, `run: rastro flow link ${basename(flowFile).replace(/\.ya?ml$/i, '')} --param ...`);
   if (link.state === 'invalid') throw new RastroError(`the recipe cannot be read: ${link.error ?? ''}`, `fix ${link.file} or link again`);
   if (link.state === 'stale') throw new RastroError('the recipe is stale: the flow changed since it was linked', 'run flow link again, then emit');
   const recipe = link.recipe!;
-  const out = str(values.out) === undefined ? join(dirname(link.file), clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
-  writeFileSync(out, emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified }), { mode: 0o600 });
+  const { params } = routines.parseFlow(readFileSync(flowFile, 'utf8'));
+  const out = str(values.out) === undefined ? join(dirname(link.file), routines.clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
+  writeFileSync(out, routines.emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified, ...(params ? { params } : {}) }), { mode: 0o600 });
 
-  const env = Object.values(envVars(recipe));
+  const env = Object.values(routines.envVars(recipe));
   const paginated = recipe.requests.filter((r) => r.paginate).map((r) => r.id);
   const data = { file: out, lang, flow: recipe.flow, verified: link.verified, params: recipe.params, env, paginated, warnings: recipe.warnings ?? [] };
   if (json) {
@@ -546,7 +603,7 @@ function emitFlow(args: string[], json: boolean): void {
   if (env.length > 0) lines.push(`from the environment (keyring params): ${env.join(', ')}`);
   if (paginated.length > 0) lines.push(`follows pages: ${paginated.join(', ')}`);
   lines.push('session: pass a Cookie header (--cookie / $COOKIE) or a Rastro cookies.json (--cookie-file / $RASTRO_COOKIES)');
-  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run: rastro routine run ${recipe.flow} --engine http`);
+  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run the routine in the browser with other values`);
   for (const w of recipe.warnings ?? []) lines.push(`link warning: ${w}`);
   console.log(lines.join('\n'));
 }
@@ -715,6 +772,8 @@ function runSecret(args: string[], json: boolean): void {
     if (extra !== undefined && !extra.startsWith('--')) {
       throw new RastroError('the value cannot be passed as an argument', `run: rastro secret set ${name}`);
     }
+    // Asked for only when there is somewhere to keep it.
+    secretGet(name);
     secretSet(name, readSecretInteractively(`value for ${name}`, ['secret', 'set', name]));
     if (json) printJson({ name, stored: true });
     else console.log(`stored ${name}`);
@@ -730,6 +789,7 @@ function runSecret(args: string[], json: boolean): void {
 
   if (sub === 'get') {
     if (!reveal) throw new RastroError('refusing to print a secret', 'add --reveal if you really mean it (human use only)');
+    policy.assertMethodAllowed(policy.loadPolicy(), 'secret', { reveal });
     const value = secretGet(name);
     if (value === null) throw new RastroError(`no secret ${name}`);
     if (json) printJson({ name, value });
@@ -738,6 +798,12 @@ function runSecret(args: string[], json: boolean): void {
   }
 
   throw new RastroError(`unknown secret subcommand "${sub}"`, USAGE.secret);
+}
+
+/** `flow --help` has no usage line of its own: the ones of its subcommands. */
+function family(command: string): string | undefined {
+  const lines = Object.entries(USAGE).filter(([key]) => key.startsWith(`${command} `)).map(([, usage]) => usage);
+  return lines.length === 0 ? undefined : lines.join('\n       ');
 }
 
 async function main(): Promise<void> {
@@ -750,11 +816,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  const [command, ...args] = rest;
+  const [command, ...allArgs] = rest;
+  const args = allArgs;
 
   if (help || command === undefined) {
-    if (command !== undefined && USAGE[command] !== undefined) {
-      console.log(`usage: ${USAGE[command]}`);
+    const two = `${command ?? ''} ${args[0] ?? ''}`;
+    const usage = USAGE[two] ?? (command === undefined ? undefined : (USAGE[command] ?? family(command)));
+    if (usage !== undefined) {
+      console.log(`usage: ${usage}`);
     } else {
       console.log(TOP_LEVEL_HELP);
     }
@@ -763,7 +832,7 @@ async function main(): Promise<void> {
 
   if ((command === 'record' || command === 'flow' || command === 'routine' || command === 'flood') && (args[0] === undefined || args.includes('-h') || args.includes('--help'))) {
     const key = args[0] === undefined ? command : `${command} ${args[0]}`;
-    console.log(`usage: ${USAGE[key] ?? (command === 'flood' ? USAGE.flood : undefined) ?? TOP_LEVEL_HELP}`);
+    console.log(`usage: ${USAGE[key] ?? USAGE[command] ?? family(command) ?? TOP_LEVEL_HELP}`);
     return;
   }
 
@@ -780,6 +849,7 @@ async function main(): Promise<void> {
 
   if (command === 'doctor') {
     try {
+      const { doctorPassed, formatDoctor, runDoctor } = await import('./doctor.ts');
       const checks = await runDoctor(session);
       if (json) printJson(checks, doctorPassed(checks));
       else console.log(formatDoctor(checks));
@@ -789,6 +859,8 @@ async function main(): Promise<void> {
     }
     return;
   }
+
+  if (command === 'secret' || command === 'approve' || command === 'deny') policy = await import('../security/policy.ts');
 
   if (command === 'secret') {
     try {
@@ -801,7 +873,26 @@ async function main(): Promise<void> {
 
   if (command === 'flood') {
     try {
+      const { runFloodCommand } = await import('./flood.ts');
       await runFloodCommand(session, args, json, argv);
+    } catch (err) {
+      process.exitCode = printError(err, json);
+    }
+    return;
+  }
+
+  if (command === 'gc' || command === 'purge') {
+    try {
+      // Loaded here only: it brings SQLite, which no other command needs, and
+      // with it a warning about Node that is not for whoever runs the command.
+      process.removeAllListeners('warning');
+      process.on('warning', (w) => {
+        if (w.name !== 'ExperimentalWarning') console.error(`${w.name}: ${w.message}`);
+      });
+      const { runGc, runPurge } = await import('./clean.ts');
+      const { text, data } = command === 'gc' ? await runGc(args) : await runPurge(args);
+      if (json) printJson(data);
+      else console.log(text);
     } catch (err) {
       process.exitCode = printError(err, json);
     }
@@ -850,6 +941,18 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'open') {
+    try {
+      // Loaded only when there is one: it brings the YAML library.
+      if (existsSync(CONFIG_FILE)) openDefaults = (await import('../core/config.ts')).loadOpenDefaults(process.cwd());
+    } catch (err) {
+      process.exitCode = printError(err, json);
+      return;
+    }
+  }
+
+  if (command === 'flow' || command === 'routine') routines = await loadRoutineModules();
+
   if (command === 'flow' && args[0] === 'emit') {
     try {
       emitFlow(args.slice(1), json);
@@ -859,9 +962,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === 'routine' && (args[0] === 'list' || args[0] === 'show')) {
+  if (command === 'routine' && (args[0] === 'list' || args[0] === 'show' || args[0] === 'trust')) {
     try {
-      if (args[0] === 'list') listRoutines(json);
+      if (args[0] === 'trust') trustRoutine(args.slice(1));
+      else if (args[0] === 'list') listRoutines(json);
       else showRoutine(requirePositional(args, 1, 'name', USAGE['routine show'] ?? ''), json);
     } catch (err) {
       process.exitCode = printError(err, json);
@@ -873,6 +977,7 @@ async function main(): Promise<void> {
     let routines: string | undefined;
     let routinesOnly: boolean | undefined;
     let http: { host?: string; port?: number } | undefined;
+    const limits: McpLimits = {};
     try {
       const { values } = sub(args, {
         routines: { type: 'string' },
@@ -880,7 +985,17 @@ async function main(): Promise<void> {
         http: { type: 'boolean' },
         host: { type: 'string' },
         port: { type: 'string' },
+        'allow-write': { type: 'string' },
+        'allow-hosts': { type: 'string' },
+        'allow-upload': { type: 'string' },
+        'allow-file': { type: 'string' },
+        'allow-profile': { type: 'string' },
       });
+      const flags = { allowWrite: 'allow-write', allowHosts: 'allow-hosts', allowUpload: 'allow-upload', allowFiles: 'allow-file', profiles: 'allow-profile' } as const;
+      for (const [key, flag] of Object.entries(flags) as [keyof McpLimits, string][]) {
+        const given = splitList(str(values[flag]));
+        if (given !== undefined) limits[key] = given;
+      }
       routines = str(values.routines);
       routinesOnly = bool(values['routines-only']);
       if (routines !== undefined && routines !== 'tools' && routines !== 'catalog' && routines !== 'off') {
@@ -905,7 +1020,7 @@ async function main(): Promise<void> {
       return;
     }
     try {
-      type McpOpts = { session?: string; routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
+      type McpOpts = { session?: string; limits: McpLimits; routines?: 'tools' | 'catalog' | 'off'; routinesOnly?: boolean; http?: { host?: string; port?: number } };
       // Not a literal specifier: avoids a compile-time dependency on a module
       // owned by src/engine's parallel build (src/mcp/server.ts). The extension
       // has to track this file's own: `.ts` unbuilt, `.js` once shipped.
@@ -914,7 +1029,7 @@ async function main(): Promise<void> {
       const mod = (await import(specifier)) as {
         runMcpServer: (opts: McpOpts) => Promise<void>;
       };
-      const opts: McpOpts = named ? { session } : {};
+      const opts: McpOpts = named ? { session, limits } : { limits };
       if (routines !== undefined) opts.routines = routines as 'tools' | 'catalog' | 'off';
       if (routinesOnly) opts.routinesOnly = true;
       if (http) opts.http = http;
@@ -928,6 +1043,8 @@ async function main(): Promise<void> {
 
   try {
     let target: Dispatch;
+    // `open` keeps its own: there it is the session's default.
+    const { args, timeoutMs: actionTimeoutMs } = command === 'open' ? { args: allArgs, timeoutMs: undefined } : takeTimeout(allArgs);
     if (command === 'record') {
       const [sub_, ...subArgs] = args;
       target = dispatchRecord(sub_ ?? '', subArgs);
@@ -942,9 +1059,10 @@ async function main(): Promise<void> {
       if (engine !== 'auto' && engine !== 'browser' && engine !== 'http') {
         throw new UsageError(`--engine expects auto, browser or http, got "${engine}"`);
       }
-      const routine = findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine run'] ?? ''));
+      atMost(positionals, 1, 'routine run', 'one name; parameters go as --param k=v');
+      const routine = routines.findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine run'] ?? ''));
       const runSession = sessionIsExplicit(argv) ? session : (routine.tool.session ?? session);
-      const result = await dispatchRoutine(routine, parseKeyValues(list(values.param), '--param') ?? {}, runSession, {
+      const result = await routines.dispatchRoutine(routine, parseKeyValues(list(values.param), '--param') ?? {}, runSession, {
         engine: engine as EngineChoice,
         callFn: call,
         timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000,
@@ -957,8 +1075,14 @@ async function main(): Promise<void> {
     }
     const method: RpcMethod = target.method;
     // A whole flow is given the time a routine is: the daemon would go on writing after the caller gave up.
-    const wholeFlow = method === 'flowRun' || method === 'flowLink';
-    const result = await call(session, method, target.params, wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {});
+    const wholeFlow = method === 'flowRun' || method === 'flowLink' || method === 'steps';
+    if (method === 'wait' && actionTimeoutMs !== undefined) target.params.timeoutMs = actionTimeoutMs;
+    // A wait may be longer than the time any other call is given.
+    const waiting = method === 'wait' ? Number(target.params.timeoutMs ?? target.params.ms ?? 0) : 0;
+    const callOptions: CallOptions =
+      waiting > 60_000 ? { timeoutMs: waiting + 60_000 } : wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {};
+    if (actionTimeoutMs !== undefined) callOptions.actionTimeoutMs = actionTimeoutMs;
+    const result = await call(session, method, target.params, callOptions);
     printResult(session, command, json, result);
     if ((result.data as { ok?: boolean } | null)?.ok === false) process.exitCode = 1;
   } catch (err) {

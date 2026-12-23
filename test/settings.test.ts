@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
 import { createEngine } from '../src/engine/engine.ts';
-import { describeSettings, mergeSettings, resolveSettings } from '../src/engine/settings.ts';
+import { mergeSettings, resolveSettings } from '../src/engine/settings.ts';
 import { loadOpenDefaults } from '../src/core/config.ts';
 import { settingParams } from '../src/cli/open-flags.ts';
 import { startAgentSite, startProxy, type AgentSite } from './fixtures/agent-site.ts';
@@ -50,23 +50,15 @@ describe('settings as values', () => {
     expect(() => resolveSettings({ httpAuth: 'nocolon' })).toThrow(/bad HTTP login/);
   });
 
-  test('a proxy password is a secret and never part of an error or a description', () => {
-    const { options, secrets } = resolveSettings({ proxy: 'http://ana:p%40ss@10.0.0.1:3128' });
-    expect(options.proxy).toEqual({ server: 'http://10.0.0.1:3128', username: 'ana', password: 'p@ss' });
-    expect(secrets).toEqual(['p@ss']);
-    expect(describeSettings({ proxy: 'http://ana:p%40ss@10.0.0.1:3128' })).toBe('proxy http://10.0.0.1:3128');
-    expect(() => resolveSettings({ proxy: 'ftp://ana:hunter2@x' })).toThrow(expect.not.objectContaining({ message: expect.stringContaining('hunter2') as string }) as Error);
-  });
-
   test('an empty value takes a setting away, an absent one keeps it', () => {
     expect(mergeSettings({ locale: 'es-CL', timezone: 'Europe/Madrid' }, { locale: '' })).toEqual({ timezone: 'Europe/Madrid' });
     expect(mergeSettings({ headers: { a: '1' } }, { headers: {} })).toEqual({});
   });
 
   test('flags become settings, and only the ones given', () => {
-    expect(settingParams({ locale: 'es-CL', header: ['X-Test: a: b'] }, home)).toEqual({ settings: { locale: 'es-CL', headers: { 'X-Test': 'a: b' } } });
-    expect(settingParams({}, home)).toEqual({});
-    expect(() => settingParams({ header: ['nope'] }, home)).toThrow(/Name: value/);
+    expect(settingParams({ locale: 'es-CL', header: ['X-Test: a: b'] }, undefined)).toEqual({ settings: { locale: 'es-CL', headers: { 'X-Test': 'a: b' } } });
+    expect(settingParams({}, undefined)).toEqual({});
+    expect(() => settingParams({ header: ['nope'] }, undefined)).toThrow(/Name: value/);
   });
 });
 

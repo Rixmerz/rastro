@@ -152,8 +152,10 @@ describe('profile discovery', () => {
     expect((caught as { hint?: string }).hint).toContain('Profile 1 ("Work")');
   });
 
-  test.runIf(existsSync('/usr/bin/brave-origin'))('matches a profile by its display name, case-insensitively', () => {
-    const binding = resolveProfileRef('brave-origin:work', { XDG_CONFIG_HOME: fakeConfig() });
+  test('matches a profile by its display name, case-insensitively', () => {
+    const bin = tempDir('rastro-bin-');
+    writeFileSync(join(bin, 'brave-origin'), '');
+    const binding = resolveProfileRef('brave-origin:work', { XDG_CONFIG_HOME: fakeConfig(), PATH: bin });
     expect(binding).toMatchObject({ browser: 'brave-origin', profileDirectory: 'Profile 1', profileName: 'Work' });
   });
 

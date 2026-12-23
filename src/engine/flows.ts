@@ -22,7 +22,9 @@ import { runFlow, type FlowRunnerCore } from '../flow/runner.ts';
 import { contentHash, markVerified } from '../routines/state.ts';
 import { recipeFileHosts, recipePathFor } from '../link/recipe.ts';
 import { formatOutputs } from '../routines/result.ts';
+import { resolveRunValues } from '../routines/params.ts';
 import type { EngineCore } from './engine.ts';
+import { checkRecipe } from './link-run.ts';
 
 const RecordStartSchema = z.object({
   url: z.string().optional(),
@@ -162,7 +164,7 @@ export class FlowController {
       // auto-launch (see runner.ts). The host comes from `url` when given,
       // else from the continued flow's own first navigation.
       const host = params.url ? hostOf(params.url) : firstNavigationHost(this.continuedSteps);
-      await this.core.open({ headed, allowWrite: host ? [host] : [] });
+      await this.core.open({ headed, allowWrite: host ? [host] : [], implied: true });
     } else if (headed) {
       // A session opened earlier is headless, and a human cannot drive what
       // they cannot see. Switching costs a relaunch (headed is a property of
@@ -174,6 +176,9 @@ export class FlowController {
     this.recordedIds = [];
     this.framed = 0;
     this.lastHumanActionId = undefined;
+    // Whoever is recording sees the question and answers it; without a window
+    // nobody can, and the session's own policy does.
+    this.core.session!.personAnswers = headed;
     if (params.url) {
       // The initial navigation is "the first action recorded after start"
       // (recordStop's contract): a flow saved from this session needs it to
@@ -207,6 +212,7 @@ export class FlowController {
     // Drain first: gestures made before the stop are still queued behind a quiet-wait.
     await this.captureQueue;
     this.capturing = false;
+    if (this.core.session) this.core.session.personAnswers = false;
 
     const actions = this.recordedIds
       .map((id) => this.core.store.getAction(id))
@@ -386,13 +392,20 @@ export class FlowController {
     const opts: { from?: number; params?: Record<string, string> } = {};
     if (params.from !== undefined) opts.from = params.from;
     if (params.params !== undefined) opts.params = params.params;
+    const first = (this.core.store.lastAction()?.id ?? 0) + 1;
     const result = await runFlow({ core: this.core }, flow, opts);
+    const finished = this.core.now();
     // A whole run of these exact bytes is what a routine's probation waits
     // for; a partial one (`--from`) proves nothing about the start.
     if (result.ok && params.from === undefined) {
       markVerified(contentHash(text), params.file);
       const recipeFile = recipePathFor(params.file);
-      if (existsSync(recipeFile)) await this.core.exportCookieJar(recipeFileHosts(recipeFile));
+      if (existsSync(recipeFile)) {
+        await this.core.exportCookieJar(recipeFileHosts(recipeFile));
+        const last = this.core.store.lastAction()?.id ?? 0;
+        const checked = last >= first ? await checkRecipe(this.core, params.file, text, flow, resolveRunValues(flow, params.params ?? {}).values, { first, last, finished }) : undefined;
+        if (checked) result.lines.push(`recipe: ${checked}`);
+      }
     }
     return { text: [...result.lines, ...formatOutputs(result.outputs)].join('\n'), data: result };
   }

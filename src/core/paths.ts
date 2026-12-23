@@ -93,7 +93,7 @@ export function resolveFlowRef(arg: string): string {
   return join(flowsDir(), `${arg}.yaml`);
 }
 
-const FLOW_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const FLOW_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** Creates the directory (recursively) and restricts it to the owner. */
 export function ensurePrivateDir(dir: string): string {
@@ -180,3 +180,6 @@ export function assertSocketPathFits(socketPath: string, platform: NodeJS.Platfo
     );
   }
 }
+
+/** A project's own settings for `rastro open` (config.ts). */
+export const CONFIG_FILE = 'rastro.config.yaml';

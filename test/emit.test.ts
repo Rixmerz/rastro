@@ -9,7 +9,8 @@ import type { RequestRecord } from '../src/core/types.ts';
 import { compileRecipe, type CompileInput } from '../src/link/compile.ts';
 import { emitClient, envVars } from '../src/link/emit.ts';
 import { CookieJar } from '../src/link/jar.ts';
-import { detectPagination, nextPageUrl, withItems } from '../src/link/paginate.ts';
+import { detectPagination } from '../src/link/paginate.ts';
+import { nextPageUrl, withItems } from '../src/link/runtime/pages.ts';
 import { parseRecipe, stringifyRecipe, type Recipe } from '../src/link/recipe.ts';
 import { runRecipe } from '../src/link/run.ts';
 
@@ -26,9 +27,9 @@ describe('pagination detection', () => {
     expect(detectPagination('https://api.test/jobs', { results: [{ id: 1 }], next: 'https://evil.test/jobs?page=2' })).toBeUndefined();
   });
 
-  test('a page number steps by one, an offset by the limit', () => {
+  test('a page number steps by one, an offset by the items received', () => {
     expect(detectPagination('https://api.test/jobs?page=1', [{ id: 1 }])).toEqual({ query: 'page', next: { step: 1 }, items: '', maxPages: 10 });
-    expect(detectPagination('https://api.test/jobs?offset=0&limit=25', { hits: { hits: [{}, {}] } })).toMatchObject({ query: 'offset', next: { step: 25 }, items: 'hits.hits' });
+    expect(detectPagination('https://api.test/jobs?offset=0&limit=25', { hits: { hits: [{}, {}] } })).toMatchObject({ query: 'offset', next: { received: true }, items: 'hits.hits' });
   });
 
   test('nothing to page through: no list, or no way to ask for the next page', () => {
@@ -48,7 +49,11 @@ describe('pagination detection', () => {
     expect(withItems({ meta: { n: 1 }, data: { rows: [1] } }, 'data.rows', [1, 2, 3])).toEqual({ meta: { n: 1 }, data: { rows: [1, 2, 3] } });
   });
 
-  test('compile marks a paginated product request and says so', () => {
+  test('a timestamp called from is not an offset', () => {
+    expect(detectPagination('https://api.test/events?from=1700000000', [{ id: 1 }])).toBeUndefined();
+  });
+
+  test('compile follows pages only where the flow asks for them, and says so', () => {
     const r: RequestRecord = {
       id: 'r1',
       cdpId: 'c1',
@@ -79,9 +84,11 @@ describe('pagination detection', () => {
       cookies: [],
       containsSecret: () => false,
     };
-    const recipe = compileRecipe(input);
-    expect(recipe.requests[0]!.paginate).toEqual({ query: 'page', next: { step: 1 }, items: 'jobs', maxPages: 10 });
-    expect(recipe.warnings?.join('\n')).toMatch(/q1: looks like one page of a list and steps page by 1/);
+    expect(compileRecipe(input).requests[0]!.paginate).toBeUndefined();
+    const recipe = compileRecipe({ ...input, captures: [{ as: 'jobs', request: 'GET /jobs* 2xx', json: 'jobs', pages: 4 }] });
+    expect(recipe.requests[0]!.paginate).toEqual({ query: 'page', next: { step: 1 }, items: 'jobs', maxPages: 4 });
+    expect(recipe.outputs).toEqual([{ as: 'jobs', request: 'GET /jobs* 2xx', json: 'jobs' }]);
+    expect(recipe.warnings?.join('\n')).toMatch(/q1: steps page by 1, up to 4 pages/);
     expect(parseRecipe(stringifyRecipe(recipe))).toEqual(recipe);
   });
 
@@ -231,7 +238,7 @@ describe('emitted clients', () => {
 
   test('TypeScript: runs under node with the same result as the runner', async () => {
     state = site();
-    const file = join(dir, 'add-note.client.ts');
+    const file = join(dir, 'add-note.client.mts');
     writeFileSync(file, emitClient(recipeFor(origin), 'ts', { source: 'add-note.link.yaml', verified: true }));
     const { stdout } = await run(process.execPath, [file, '--title', 'Desde TS', '--cookie', 'sid=ok'], { env: { ...process.env, API_KEY: 'k-123' } });
     const result = JSON.parse(stdout) as Record<string, unknown>;
@@ -242,11 +249,11 @@ describe('emitted clients', () => {
 
   test('TypeScript: an expired session stops before the write', async () => {
     state = site();
-    const file = join(dir, 'add-note.client.ts');
+    const file = join(dir, 'add-note.client.mts');
     writeFileSync(file, emitClient(recipeFor(origin), 'ts', { source: 'add-note.link.yaml', verified: true }));
     const err = await run(process.execPath, [file, '--title', 'x'], { env: { ...process.env, API_KEY: 'k-123' } }).catch((e: { code: number; stderr: string }) => e);
     expect(err).toMatchObject({ code: 1 });
-    expect((err as { stderr: string }).stderr).toMatch(/q1 GET .*\/form answered 302 where 2xx was recorded/);
+    expect((err as { stderr: string }).stderr).toMatch(/q1 GET .*\/form answered 302 → \/login where 2xx was recorded/);
     expect(state.created).toEqual([]);
   });
 

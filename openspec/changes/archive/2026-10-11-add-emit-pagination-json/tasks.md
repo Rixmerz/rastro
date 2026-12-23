@@ -20,5 +20,5 @@
 
 ## 4. Docs and gates
 
-- [x] 4.1 README, README.es, CHANGELOG, skill reference.
+- [x] 4.1 README, CHANGELOG, skill reference.
 - [x] 4.2 `pnpm typecheck`, `pnpm lint`, unit tests green.

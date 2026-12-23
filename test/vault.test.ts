@@ -1,9 +1,8 @@
 // The vault and the flow home: the pure parts, the CLI's refusals (which are
-// the security-relevant behaviour), and one real keyring round trip that is
-// skipped where there is no keyring.
+// the security-relevant behaviour), and one keyring round trip.
 
-import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -101,14 +100,11 @@ describe('secret CLI refusals', () => {
   });
 });
 
-// The round trip against the real keyring. It writes and deletes one entry
-// under an obviously-ours name; skipped where there is no keyring, which is
-// most CI. This is the test that catches what unit tests could not: secret-tool
+// The round trip through secret-tool's own output format (a stand-in with the
+// real one's streams and exit codes, see test/bin). This is the test that catches what unit tests could not: secret-tool
 // prints entry attributes on stderr and values on stdout, so a lister that
 // reads only stdout finds nothing and reports an empty vault.
-const hasKeyring = spawnSync('sh', ['-c', 'command -v secret-tool'], { stdio: 'ignore' }).status === 0;
-
-describe.runIf(hasKeyring)('keyring round trip', () => {
+describe('keyring round trip', () => {
   const NAME = 'rastro.vault-test';
   afterEach(() => {
     secretRemove(NAME);
@@ -125,8 +121,9 @@ describe.runIf(hasKeyring)('keyring round trip', () => {
 });
 
 describe('no keyring', () => {
+  const TOOL = process.env.RASTRO_SECRET_TOOL;
   afterEach(() => {
-    delete process.env.RASTRO_SECRET_TOOL;
+    process.env.RASTRO_SECRET_TOOL = TOOL;
   });
 
   test('a missing secret-tool fails loudly and never falls back to a file', () => {
@@ -145,12 +142,18 @@ describe('asking for a value with no terminal', () => {
     // No tty (spawned by vitest) and nothing on PATH to open one: the command
     // must explain itself rather than silently read the agent's stdin, which
     // is the one thing the prompt exists to prevent.
+    // A keyring that answers and has no such entry: without one, `secret set`
+    // stops before it asks (surface-cli.test.ts).
+    const dir = mkdtempSync(join(tmpdir(), 'rastro-no-term-'));
+    const tool = join(dir, 'secret-tool');
+    writeFileSync(tool, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const child = spawn(process.execPath, [BIN, 'secret', 'set', 'test.no-term'], {
-      env: { ...process.env, PATH: '/nonexistent' },
+      env: { ...process.env, PATH: '/nonexistent', RASTRO_SECRET_TOOL: tool },
     });
     let stderr = '';
     child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
     const code = await new Promise<number | null>((r) => child.on('close', r));
+    rmSync(dir, { recursive: true, force: true });
 
     expect(code).toBe(1);
     expect(stderr).toContain('no terminal');

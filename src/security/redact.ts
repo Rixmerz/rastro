@@ -136,7 +136,7 @@ function maskLeaves(node: unknown): unknown {
 }
 
 function maskJsonNode(node: unknown): unknown {
-  if (typeof node === 'string') return looksLikeJsonObjectOrArray(node) ? maskJsonBody(node) : maskUrlSecrets(node);
+  if (typeof node === 'string') return looksLikeJsonObjectOrArray(node) ? maskJsonBody(node) : maskText(node);
   if (Array.isArray(node)) return node.map(maskJsonNode);
   if (node !== null && typeof node === 'object') {
     const out: Record<string, unknown> = {};
@@ -238,7 +238,7 @@ export function maskBody(
   if (lines.length > 1 && lines.every((l) => l.trim() === '' || looksLikeJsonObjectOrArray(l))) {
     return lines.map((l) => (l.trim() === '' ? l : maskJsonBody(l))).join('\n');
   }
-  return maskUrlSecrets(body);
+  return maskText(body);
 }
 
 const URL_SECRET_KEY = /^(?:code|state|sig|signature|jwt|auth|key|x-amz-(?:signature|credential|security-token))$/i;
@@ -253,6 +253,69 @@ export function maskUrlSecrets(text: string): string {
   });
 }
 
+/** A JWT is a credential wherever it shows up. */
+const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
+const SCHEME = /\b(Bearer|Basic)\s+([A-Za-z0-9._~+/-]{8,}=*)/g;
+/** `password: "…"`, `"token":"…"`, `\"token\":\"…\"`: JSON, GraphQL arguments, logged objects. */
+const QUOTE_OPENS = /(?<![\w-])([A-Za-z_][\w-]{0,63})(?:\\*["'])?\s*[:=]\s*(\\*["'])/g;
+
+function maskQuoted(text: string): string {
+  let out = '';
+  let done = 0;
+  for (const m of text.matchAll(QUOTE_OPENS)) {
+    const start = m.index + m[0].length;
+    if (m.index < done || !isSensitiveFieldName(m[1]!)) continue;
+    // The same quote closes it, one behind more backslashes is part of the value.
+    let end = text.indexOf(m[2]!, start);
+    while (end > start && text[end - 1] === '\\') end = text.indexOf(m[2]!, end + 1);
+    const value = end === -1 ? '' : text.slice(start, end);
+    if (value === '' || value.includes('\n') || value.includes(MASK) || /^(?:\{\{|secret:)/.test(value)) continue;
+    out += text.slice(done, start) + MASK;
+    done = end;
+  }
+  return out + text.slice(done);
+}
+
+/** `token=abc123`, `tok abc123`: a value counts only when it has the look of one. */
+const LOOSE = /\b(tok|token|secret|jwt|api[-_ ]?key|password|passwd|passcode|contrase[nñ]a)(\s*[:=]\s*|\s+)([A-Za-z0-9._~+/-]{8,}=*)/gi;
+
+function looksGenerated(value: string): boolean {
+  return /\d/.test(value) && /[A-Za-z]/.test(value);
+}
+
+/**
+ * Credentials in text with no structure to go by: a console line, an error, a
+ * GraphQL query. References (`secret:name`, `{{param}}`) and what is already
+ * masked stay readable.
+ */
+export function maskText(text: string): string {
+  const known = maskUrlSecrets(text)
+    .replace(JWT, MASK)
+    .replace(SCHEME, (all, scheme: string, value: string) => (looksGenerated(value) ? `${scheme} ${MASK}` : all));
+  return maskQuoted(known).replace(LOOSE, (all, name: string, sep: string, value: string) => (looksGenerated(value) ? `${name}${sep}${MASK}` : all));
+}
+
+/**
+ * Masks every string of a value, whatever its shape: the one way data leaves
+ * the daemon, a flow or a recipe. String by string, because masking the JSON
+ * text breaks it when a secret is a number. A number is masked only when it is
+ * the secret, not when it contains it. `keys` masks property names as well,
+ * for data a page made up; Rastro's own field names never hold a secret.
+ * `object` gets each object first, to mask by field.
+ */
+export function maskDeep<T>(value: T, mask: (text: string) => string, opts: { keys?: boolean; object?: (node: Record<string, unknown>) => Record<string, unknown> } = {}): T {
+  const walk = (node: unknown): unknown => {
+    if (typeof node === 'string') return mask(node);
+    if (typeof node === 'number') return mask(String(node)) === MASK ? MASK : node;
+    if (Array.isArray(node)) return node.map(walk);
+    if (node !== null && typeof node === 'object') {
+      return Object.fromEntries(Object.entries(opts.object?.(node as Record<string, unknown>) ?? node).map(([k, v]) => [opts.keys ? mask(k) : k, walk(v)]));
+    }
+    return node;
+  };
+  return walk(value) as T;
+}
+
 /**
  * Values seen in password fields or passed via --secret, kept in memory only
  * so they can be scrubbed from any output that happens to echo them back
@@ -260,12 +323,15 @@ export function maskUrlSecrets(text: string): string {
  */
 export class SecretRegistry {
   readonly #values = new Set<string>();
+  /** Longest first, so a secret inside another does not leave its rest behind. Rebuilt after an `add`. */
+  #forms: (string | RegExp)[] | undefined;
 
   // ponytail: values under 3 chars are ignored so common short page text
   // ("ok", "no") doesn't get mass-redacted; short secrets aren't realistic.
   add(value: string): void {
     if (value.length < 3) return;
     this.#values.add(value);
+    this.#forms = undefined;
   }
 
   has(value: string): boolean {
@@ -278,13 +344,17 @@ export class SecretRegistry {
 
   mask(text: string): string {
     if (!text || this.#values.size === 0) return text;
-    const byLengthDesc = [...this.#values].sort((a, b) => b.length - a.length);
-    return byLengthDesc.reduce((acc, value) => {
-      let next = acc;
-      for (const form of encodedForms(value)) next = next.replaceAll(form, MASK);
-      return next;
-    }, text);
+    this.#forms ??= [...this.#values].sort((a, b) => b.length - a.length).flatMap((v) => [...encodedForms(v), ...respaced(v)]);
+    return this.#forms.reduce<string>((acc, form) => acc.replaceAll(form, MASK), text);
   }
+}
+
+/** A secret of several lines (a private key) comes back from a page with its
+ * whitespace changed: match it whatever the spacing. */
+function respaced(value: string): RegExp[] {
+  const words = value.trim().split(/\s+/);
+  if (words.length < 2 || value.length < 8) return [];
+  return [new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(?:\\s|\\\\[nrt])+'), 'g')];
 }
 
 /** The shapes a value takes on its way through a request, a log or a file. */

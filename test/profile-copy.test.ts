@@ -13,6 +13,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest
 import { ensurePrivateDir, sessionPaths } from '../src/core/paths.ts';
 import { sweepProfileCopies } from '../src/core/profile-copy.ts';
 import { KNOWN_BROWSERS, saveBinding } from '../src/core/profiles.ts';
+import { runGc } from '../src/cli/clean.ts';
+import { purgeSession } from '../src/store/retention.ts';
 import { createEngine } from '../src/engine/engine.ts';
 import { resolveExecutablePath } from '../src/engine/session.ts';
 import type { MinimalView } from '../src/perception/view.ts';
@@ -207,7 +209,16 @@ test('a copy left by a session that was killed goes when another one opens', asy
   await until('the session to die', () => sweepProfileCopies(true).includes('copy-killed'));
   expect(copiesIn(paths.root)).toHaveLength(2);
 
+  // Asking what gc would do removes nothing; purging takes a copy kept elsewhere too.
+  expect((await runGc(['--dry-run'])).text).toContain('copy-killed: copied profile would be removed');
+  expect(copiesIn(paths.root)).toHaveLength(2);
   engine = await createEngine(`copy-${String(++seq)}`);
   await engine.open({});
   expect(copiesIn(paths.root)).toEqual([]);
+
+  const elsewhere = join(home, 'rastro-copy-copy-killed');
+  mkdirSync(elsewhere);
+  writeFileSync(join(paths.root, 'profile-copy.json'), JSON.stringify({ dir: elsewhere, pid, command: 'gone' }));
+  purgeSession('copy-killed');
+  expect(existsSync(elsewhere)).toBe(false);
 }, 120_000);

@@ -2,8 +2,9 @@
 // cookies, storage, tabs, element detail) for CLI output. Pure functions:
 // callers resolve the data, these only format it.
 
-import type { ActionRecord, CookieRecord, RequestRecord, TraceEvent } from '../core/types.ts';
-import { plural, quote, sanitize } from './text.ts';
+import type { ActionRecord, CookieRecord, EffectSummary, RequestRecord, TraceEvent } from '../core/types.ts';
+import { fence, plural, quote, sanitize, visible } from './text.ts';
+import { describeDialog, describeDownload, formatSent, formatSummary, stateText, wentOut } from './summary.ts';
 import {
   MASK,
   isSensitiveFieldName,
@@ -62,16 +63,18 @@ const SOURCE_PREFIX: Record<ActionRecord['source'], string> = {
 };
 
 function historyTarget(action: ActionRecord): string | undefined {
-  if (action.kind === 'open' || action.kind === 'goto') return action.urlAfter ?? action.urlBefore;
+  // One that failed went nowhere: show where it wanted to go.
+  if (action.kind === 'open' || action.kind === 'goto') return (action.error === undefined ? action.urlAfter : action.value) ?? action.urlBefore;
   if (action.targetName) return quote(action.targetName);
   return action.ref;
 }
 
-const VALUE_KINDS = new Set(['fill', 'type', 'select']);
+const VALUE_KINDS = new Set(['fill', 'type', 'select', 'press', 'scroll', 'upload']);
 
 function historyValue(action: ActionRecord, secrets: SecretRegistry): string | undefined {
-  if (!VALUE_KINDS.has(action.kind) || action.value === undefined) return undefined;
-  const raw = action.secret ? MASK : action.value;
+  const value = action.values?.join(', ') ?? action.value;
+  if (!VALUE_KINDS.has(action.kind) || value === undefined) return undefined;
+  const raw = action.secret ? MASK : value;
   return quote(secrets.mask(raw));
 }
 
@@ -87,6 +90,8 @@ function historyLine(action: ActionRecord, secrets: SecretRegistry): string {
 
   if (action.error) {
     parts.push(`✗ ${action.error}`);
+    const sent = action.summary ? formatSent(action.summary, action.urlBefore) : '';
+    if (sent) parts.push(sent);
     return parts.join(' · ');
   }
 
@@ -195,8 +200,7 @@ function dialogLines(events: TraceEvent[]): string[] {
   return events
     .filter((e) => e.type === 'dialog')
     .map((e) => {
-      const d = e.data as { message: string; handled: string };
-      return tagLine('dlg', `${quote(d.message)} ${d.handled}`);
+      return tagLine('dlg', describeDialog(e.data));
     });
 }
 
@@ -212,7 +216,7 @@ function tabLines(events: TraceEvent[], base: string): string[] {
 function downloadLines(events: TraceEvent[]): string[] {
   return events
     .filter((e) => e.type === 'download')
-    .map((e) => tagLine('dl', quote((e.data as { filename: string }).filename)));
+    .map((e) => tagLine('dl', describeDownload(e.data).replace(/^download /, '')));
 }
 
 function blockedLines(events: TraceEvent[]): string[] {
@@ -223,6 +227,11 @@ function blockedLines(events: TraceEvent[]): string[] {
       const body = d.body === undefined ? '' : ` · body ${sanitize(d.body, 160)}`;
       return tagLine('blk', `${d.method} ${shortUrl(d.url)}${body}`);
     });
+}
+
+function describeDom(added: number, removed: number, attributes: number): string {
+  const nodes = [added > 0 ? `+${added}` : '', removed > 0 ? `-${removed}` : ''].filter(Boolean);
+  return [nodes.length > 0 ? `${nodes.join(' ')} nodes` : '', attributes > 0 ? `~${attributes} attrs` : ''].filter(Boolean).join(' ');
 }
 
 function domLine(events: TraceEvent[]): string | undefined {
@@ -237,12 +246,31 @@ function domLine(events: TraceEvent[]): string | undefined {
     attributes += d.attributes;
   }
   if (added === 0 && removed === 0 && attributes === 0) return undefined;
-  const parts: string[] = [];
-  if (added > 0) parts.push(`+${added}`);
-  if (removed > 0) parts.push(`-${removed}`);
-  const attrsPart = attributes > 0 ? ` ~${attributes} attrs` : '';
-  return tagLine('dom', `${parts.join(' ')} nodes${attrsPart}`);
+  return tagLine('dom', describeDom(added, removed, attributes));
 }
+
+/** What left without a request of the page to show for it. */
+function outsideLines(summary: EffectSummary | undefined): string[] {
+  const lines = [...new Set(summary?.otherWrites ?? [])].map((host) => tagLine('wr', `write sent from another frame or worker (${host})`));
+  for (const host of new Set(summary?.wsOpened ?? [])) lines.push(tagLine('ws', `opened ${host}`));
+  if (summary?.wsSent?.length) lines.push(tagLine('ws', `${plural(summary.wsSent.length, 'message')} sent (${[...new Set(summary.wsSent)].join(', ')})`));
+  for (const tabId of summary?.tabsClosed ?? []) lines.push(tagLine('tab', `${tabId} closed`));
+  if (summary?.crashed) lines.push(tagLine('page', 'crashed'));
+  return lines;
+}
+
+/** What the page shows differently, in full: the summary line cuts it. */
+function pageLines(summary: EffectSummary | undefined): string[] {
+  if (!summary) return [];
+  const lines: string[] = [];
+  for (const text of summary.says ?? []) lines.push(tagLine('says', quote(text, 200)));
+  for (const text of summary.gone ?? []) lines.push(tagLine('gone', quote(text, 200)));
+  for (const s of summary.states ?? []) lines.push(tagLine('ctl', stateText(s)));
+  for (const e of summary.appeared ?? []) lines.push(tagLine('new', `[${e.ref}] ${e.role} ${quote(e.name)}`));
+  return lines.length > MAX_PAGE_LINES ? [...lines.slice(0, MAX_PAGE_LINES), `… ${String(lines.length - MAX_PAGE_LINES)} more (rastro snapshot)`] : lines;
+}
+
+const MAX_PAGE_LINES = 20;
 
 export function formatEffects(
   input: {
@@ -252,6 +280,8 @@ export function formatEffects(
     hiddenBackground: number;
     hiddenUnattributed: number;
     all: boolean;
+    /** The details were dropped to keep the trace under its size cap. */
+    pruned?: boolean;
   },
   secrets: SecretRegistry,
 ): string {
@@ -263,7 +293,12 @@ export function formatEffects(
     lines.push(tagLine('nav', `→ ${shortUrl(action.summary.navigatedTo, base)}`));
   }
 
-  const attributed = requests.filter((r) => r.bucket === 'attributed');
+  if (input.pruned) {
+    const what = action.summary ? formatSummary(action.id, action.summary, { base, ...(action.error === undefined ? {} : { error: action.error }) }) : '';
+    return secrets.mask(`${what}\ndetails dropped to keep the trace small (RASTRO_TRACE_MAX_MB)`.trim());
+  }
+
+  const attributed = requests.filter((r) => r.bucket === 'attributed' && wentOut(r));
   const listed = attributed.filter((r) => LISTED_RESOURCE_TYPES.has(r.resourceType));
   const resourceTyped = attributed.filter((r) => !LISTED_RESOURCE_TYPES.has(r.resourceType));
   lines.push(...requestLines(listed, base, 'req'));
@@ -278,6 +313,8 @@ export function formatEffects(
   lines.push(...tabLines(events, base));
   lines.push(...downloadLines(events));
   lines.push(...blockedLines(events));
+  lines.push(...outsideLines(action.summary));
+  lines.push(...pageLines(action.summary));
   const dom = domLine(events);
   if (dom) lines.push(dom);
 
@@ -288,6 +325,8 @@ export function formatEffects(
     lines.push(`${hiddenBackground} background hidden (--all) · ${hiddenUnattributed} unattributed`);
   }
 
+  if (action.error !== undefined) lines.unshift(tagLine('err', action.error));
+  if (action.summary?.unread) lines.push(tagLine('page', `could not be read after the action: ${action.summary.unread}`));
   const text = lines.length > 0 ? lines.join('\n') : 'no effects';
   return secrets.mask(text);
 }
@@ -346,8 +385,8 @@ function traceEventBody(
       return { source: 'net', details: `ws → ${shortUrl(d.url, base)} ${quote(secrets.mask(d.payload))}` };
     }
     case 'navigation': {
-      const d = event.data as { url: string; frame: string };
-      return { source: 'page', details: `→ ${shortUrl(d.url, base)} (${d.frame})` };
+      const d = event.data as { url: string; frame: string; sameDocument?: boolean };
+      return { source: 'page', details: `→ ${shortUrl(d.url, base)} (${d.frame}${d.sameDocument ? ', same document' : ''})` };
     }
     case 'console': {
       const d = event.data as { level: string; text: string; url?: string; line?: number };
@@ -358,11 +397,12 @@ function traceEventBody(
       return { source: 'console', details: `error ${quote(secrets.mask(d.text))}${fileRef(d.url, d.line)}` };
     }
     case 'dialog': {
-      const d = event.data as { message: string; handled: string };
-      return { source: 'page', details: `${quote(d.message)} ${d.handled}` };
+      return { source: 'page', details: describeDialog(event.data) };
     }
     case 'download':
-      return { source: 'page', details: `download ${quote((event.data as { filename: string }).filename)}` };
+      return { source: 'page', details: describeDownload(event.data) };
+    case 'download_start':
+      return { source: 'page', details: `downloading ${quote((event.data as { filename: string }).filename)}` };
     case 'tab_open': {
       const d = event.data as { tabId: string; url: string };
       return { source: 'page', details: `opened ${d.tabId} → ${shortUrl(d.url, base)}` };
@@ -371,7 +411,7 @@ function traceEventBody(
       return { source: 'page', details: 'closed tab' };
     case 'dom_delta': {
       const d = event.data as { added: number; removed: number; attributes: number };
-      return { source: 'page', details: `+${d.added} -${d.removed} nodes` };
+      return { source: 'page', details: describeDom(d.added, d.removed, d.attributes) };
     }
     case 'cookie_diff': {
       const d = event.data as { added: string[]; changed: string[]; removed: string[] };
@@ -385,6 +425,14 @@ function traceEventBody(
       const d = event.data as { method: string; url: string };
       return { source: 'guard', details: `${d.method} ${shortUrl(d.url)}` };
     }
+    case 'blocked_request': {
+      const d = event.data as { method: string; url: string };
+      return { source: 'guard', details: `unreachable ${sanitize(d.method)} ${shortUrl(d.url)}` };
+    }
+    case 'held_write':
+      return { source: 'guard', details: `held ${String(event.data['what'])}` };
+    case 'permissions':
+      return { source: 'guard', details: `permissions (${sanitize(String(event.data['by']))}): ${sanitize(String(event.data['now']), 400)}` };
     case 'blocked_state':
       return { source: 'state', details: `blocked: ${String((event.data as { reason: string }).reason)}` };
     case 'crash':
@@ -440,7 +488,7 @@ export function formatRequest(
 ): string {
   const statusPart = r.failed ? `failed ${r.failed}` : `${r.status ?? ''} ${r.statusText ?? ''}`.trim();
   const lines = [
-    `${r.id} ${r.method} ${r.url} → ${statusPart} · ${r.resourceType} · ${requestDurationMs(r)} ms · ${attributionLabel(r)}`,
+    `${r.id} ${sanitize(r.method, 40)} ${sanitize(r.url, 2000)} → ${statusPart} · ${r.resourceType} · ${requestDurationMs(r)} ms · ${attributionLabel(r)}`,
   ];
 
   if (r.initiator.type === 'script') {
@@ -448,21 +496,21 @@ export function formatRequest(
   }
 
   const requestHeaders = maskHeaders(pickHeaders(r.requestHeaders, REQUEST_HEADER_ALLOW), opts.reveal);
-  for (const [name, value] of Object.entries(requestHeaders)) lines.push(`> ${name}: ${value}`);
+  for (const [name, value] of Object.entries(requestHeaders)) lines.push(`> ${sanitize(name)}: ${sanitize(value, 2000)}`);
 
   if (r.responseHeaders) {
     const responseHeaders = maskHeaders(pickHeaders(r.responseHeaders, RESPONSE_HEADER_ALLOW), opts.reveal);
-    for (const [name, value] of Object.entries(responseHeaders)) lines.push(`< ${name}: ${value}`);
+    for (const [name, value] of Object.entries(responseHeaders)) lines.push(`< ${sanitize(name)}: ${sanitize(value, 2000)}`);
   }
 
   if (r.postData !== undefined) {
     const contentType = r.requestHeaders['content-type'] ?? r.requestHeaders['Content-Type'];
-    lines.push(`postData: ${maskBody(r.postData, contentType, opts.reveal)}`);
+    lines.push(`postData: ${visible(maskBody(r.postData, contentType, opts.reveal)).replace(/\r?\n/g, '\\n')}`);
   }
 
   if (opts.body) {
     lines.push(opts.body.truncated ? '--- body (truncated to 1 KB)' : '--- body');
-    lines.push(opts.body.text);
+    lines.push(fence(opts.body.text));
   }
 
   const text = lines.join('\n');
@@ -499,10 +547,10 @@ export function toCurl(r: RequestRecord, reveal: boolean, secrets: SecretRegistr
 
 export function formatConsole(events: TraceEvent[], secrets: SecretRegistry): string {
   return events
-    .filter((e) => (e.type === 'console' && (e.data as { level: string }).level === 'error') || e.type === 'exception')
+    .filter((e) => e.type === 'console' || e.type === 'exception')
     .map((e) => {
-      const d = e.data as { text: string; url?: string; line?: number };
-      return `error ${quote(secrets.mask(d.text))}${fileRef(d.url, d.line)}`;
+      const d = e.data as { level?: string; text: string; url?: string; line?: number };
+      return `${e.type === 'exception' ? 'error' : (d.level ?? 'log')} ${quote(secrets.mask(d.text))}${fileRef(d.url, d.line)}`;
     })
     .join('\n');
 }
@@ -513,7 +561,7 @@ export function formatCookies(cookies: CookieRecord[], reveal: boolean): string 
       const value = reveal ? c.value : MASK;
       const flags = [c.httpOnly ? 'httpOnly' : '', c.secure ? 'secure' : ''].filter(Boolean);
       const flagsPart = flags.length > 0 ? ` ${flags.join(' ')}` : '';
-      return `${c.name}=${value} ${c.domain} ${c.path}${flagsPart}`;
+      return `${sanitize(c.name)}=${sanitize(value, 5000)} ${sanitize(c.domain)} ${sanitize(c.path)}${flagsPart}`;
     })
     .join('\n');
 }
@@ -530,7 +578,7 @@ export function formatStorage(
 }
 
 export function formatTabs(tabs: { id: string; url: string; title: string; active: boolean }[]): string {
-  return tabs.map((t) => `${t.active ? '*' : ' '} ${t.id} ${quote(t.title)} ${t.url}`).join('\n');
+  return tabs.map((t) => `${t.active ? '*' : ' '} ${t.id} ${quote(t.title)} ${sanitize(t.url)}`).join('\n');
 }
 
 export function formatDetail(d: {
@@ -545,17 +593,28 @@ export function formatDetail(d: {
   testId?: string;
   css?: string;
   disabled?: boolean;
+  value?: string;
+  options?: string[];
+  help?: string;
+  row?: string;
+  hint?: string;
 }): string {
-  const parts = [`[${d.ref}] ${d.role} ${quote(d.name)}`];
+  // The one place that says it whole; `view` cuts at 80.
+  const parts = [`[${d.ref}] ${d.role} ${quote(d.name, 1000)}`];
+  if (d.value !== undefined) parts.push(`= ${quote(d.value, 500)}`);
+  if (d.options && d.options.length > 0) parts.push(`options: ${d.options.slice(0, 30).map((o) => quote(o, 60)).join(', ')}${d.options.length > 30 ? ` and ${d.options.length - 30} more` : ''}`);
+  if (d.help) parts.push(`help ${quote(d.help, 300)}`);
+  if (d.row) parts.push(`in ${quote(d.row, 200)}`);
+  if (d.hint) parts.push(`looks like ${quote(d.hint, 60)}`);
   if (d.tag) parts.push(`<${d.tag}>`);
   if (d.href) parts.push(`href ${sanitize(d.href)}`);
   if (d.formMethod || d.formAction) {
     const action = d.formAction !== undefined ? sanitize(d.formAction) : d.formAction;
     parts.push(`form ${[d.formMethod, action].filter(Boolean).join(' ')}`);
   }
-  if (d.inputType) parts.push(`type ${d.inputType}`);
-  if (d.css) parts.push(`css: ${d.css}`);
-  if (d.testId) parts.push(`testid: ${d.testId}`);
+  if (d.inputType) parts.push(`type ${sanitize(d.inputType)}`);
+  if (d.css) parts.push(`css: ${sanitize(d.css)}`);
+  if (d.testId) parts.push(`testid: ${sanitize(d.testId)}`);
 
   const text = parts.join(' · ');
   return d.disabled ? `${text} (disabled)` : text;

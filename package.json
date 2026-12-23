@@ -1,6 +1,6 @@
 {
   "name": "@rixmerz/rastro",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publishConfig": {
     "access": "public"
   },
@@ -30,8 +30,9 @@
     "crawler",
     "site-map"
   ],
+  "packageManager": "pnpm@10.28.0",
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.13"
   },
   "os": [
     "linux",
@@ -48,13 +49,15 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.check.json",
     "test": "vitest run",
     "evals": "vitest run --config vitest.evals.config.ts",
     "evals:model": "node evals/model.ts",
     "lint": "eslint .",
-    "prepublishOnly": "npm run build"
+    "smoke": "node scripts/smoke-package.mjs",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm run lint && node scripts/check-versions.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/node": "^2.1.3",

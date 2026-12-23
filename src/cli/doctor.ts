@@ -22,7 +22,7 @@ export interface Check {
   fix?: string;
 }
 
-const MIN_NODE = [22, 5] as const;
+const MIN_NODE = [22, 13] as const;
 /** Playwright drives browsers a little older than its own; far older ones lack
  * protocol calls it relies on. */
 const MAX_MAJORS_BEHIND = 8;

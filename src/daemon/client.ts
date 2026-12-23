@@ -4,21 +4,26 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createConnection } from 'node:net';
-import { existsSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResponse, RpcResult } from '../core/types.ts';
+import { VERSION } from '../version.ts';
 import { assertSocketPathFits, ensurePrivateDir, rastroHome, removeSocket, runtimeDir, sessionPaths } from '../core/paths.ts';
+import { openPrivateLog } from '../core/files.ts';
 
 export interface CallOptions {
   /** Set to false to fail instead of spawning a daemon (used by `close`, `status`). */
   spawn?: boolean;
   timeoutMs?: number;
+  /** Limit for the action itself, applied by the session (`--timeout-ms`). */
+  actionTimeoutMs?: number;
+  /** Aborting it hangs up, which cancels the call in the session too. */
+  signal?: AbortSignal;
 }
 
 let nextId = 1;
-
 
 function defaultCallTimeoutMs(): number {
   return Number(process.env.RASTRO_CALL_TIMEOUT_MS) || 120_000;
@@ -29,26 +34,47 @@ function daemonMainPath(): string {
   return fileURLToPath(new URL(`./main${ext}`, import.meta.url));
 }
 
+const warned = new Set<string>();
+
+/** After an update, the sessions already open keep running the old code: it
+ * does not know the new options and ignores them without a word. */
+function warnOtherVersion(session: string, version: string | undefined): void {
+  if (warned.has(session)) return;
+  warned.add(session);
+  console.error(`warning: session ${session} still runs ${version === undefined ? 'an older rastro' : `rastro ${version}`} and this is ${VERSION}: rastro -s ${session} close, then open it again`);
+}
+
 /** One request/response round trip over an already-open socket. */
-function roundTrip(socketPath: string, method: RpcMethod, params: Record<string, unknown>, timeoutMs: number): Promise<RpcResult> {
+function roundTrip(session: string, method: RpcMethod, params: Record<string, unknown>, opts: CallOptions): Promise<RpcResult> {
+  const timeoutMs = opts.timeoutMs ?? defaultCallTimeoutMs();
+  const paths = sessionPaths(session);
   return new Promise((resolve, reject) => {
-    const socket = createConnection(socketPath);
+    const socket = createConnection(paths.socket);
     const id = nextId++;
     let buffer = '';
-    const timer = setTimeout(() => {
+    let connected = false;
+    // Hanging up is what cancels the call: the session stops what it was doing.
+    const hangUp = (reason: Error): void => {
+      reject(reason);
       socket.destroy();
-      reject(new RastroError(`timed out waiting for ${method} after ${timeoutMs}ms; the session is still working on it`, 'do not retry yet: rastro history shows what it did', 'timeout'));
+    };
+    const timer = setTimeout(() => {
+      hangUp(new RastroError(`timed out waiting for ${method} after ${timeoutMs}ms; cancelled`, 'before retrying, rastro history shows what it did', 'timeout'));
     }, timeoutMs);
+    const onAbort = (): void => hangUp(new RastroError(`${method} cancelled`));
+    if (opts.signal?.aborted) onAbort();
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
 
     socket.on('connect', () => {
-      socket.write(`${JSON.stringify({ id, method, params })}\n`);
+      connected = true;
+      const timeout = opts.actionTimeoutMs === undefined ? {} : { timeoutMs: opts.actionTimeoutMs };
+      socket.write(`${JSON.stringify({ id, method, params, ...timeout })}\n`);
     });
     socket.setEncoding('utf8');
     socket.on('data', (chunk: string) => {
       buffer += chunk;
       const newline = buffer.indexOf('\n');
       if (newline === -1) return;
-      clearTimeout(timer);
       const line = buffer.slice(0, newline);
       socket.end();
       let response: RpcResponse;
@@ -58,15 +84,16 @@ function roundTrip(socketPath: string, method: RpcMethod, params: Record<string,
         reject(new Error(`invalid daemon response: ${String(err)}`));
         return;
       }
-      if (response.ok) {
-        resolve(response.result);
-      } else {
-        reject(new RastroError(response.error.message, response.error.hint, response.error.kind));
-      }
+      if (response.version !== VERSION) warnOtherVersion(session, response.version);
+      if (response.ok) resolve(response.result);
+      else reject(new RastroError(response.error.message, response.error.hint, response.error.kind));
     });
-    socket.on('error', (err) => {
+    socket.on('error', reject);
+    // After an answer or an error this changes nothing: the promise is settled.
+    socket.on('close', () => {
       clearTimeout(timer);
-      reject(err);
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (connected) reject(new RastroError(`the daemon of session ${session} stopped before answering ${method}`, `see ${paths.root}/daemon.log; rastro history shows what it did`));
     });
   });
 }
@@ -74,7 +101,7 @@ function roundTrip(socketPath: string, method: RpcMethod, params: Record<string,
 function waitForReady(child: ChildProcess, logPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new RastroError('daemon did not become ready in time', `see ${logPath}, or run rastro doctor`));
+      reject(new RastroError('daemon did not become ready in time', `on a busy machine it may still be starting: run the command again; or see ${logPath}, or rastro doctor`));
     }, 20_000);
     let buffer = '';
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -98,7 +125,7 @@ function waitForReady(child: ChildProcess, logPath: string): Promise<void> {
 async function spawnDaemon(session: string): Promise<void> {
   const paths = sessionPaths(session);
   ensurePrivateDir(paths.root);
-  const logFd = openSync(`${paths.root}/daemon.log`, 'a');
+  const logFd = openPrivateLog(`${paths.root}/daemon.log`);
   const child = spawn(process.execPath, [daemonMainPath(), session], {
     stdio: ['ignore', 'pipe', logFd],
     detached: true,
@@ -162,18 +189,17 @@ export async function call(
 ): Promise<RpcResult> {
   const paths = sessionPaths(session);
   assertSocketPathFits(paths.socket);
-  const timeoutMs = opts.timeoutMs ?? defaultCallTimeoutMs();
   const allowSpawn = opts.spawn !== false;
 
   try {
-    return await roundTrip(paths.socket, method, params, timeoutMs);
+    return await roundTrip(session, method, params, opts);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (!allowSpawn || (code !== 'ENOENT' && code !== 'ECONNREFUSED')) {
       throw err;
     }
     await startOnce(session, paths.socket);
-    return roundTrip(paths.socket, method, params, timeoutMs);
+    return roundTrip(session, method, params, opts);
   }
 }
 

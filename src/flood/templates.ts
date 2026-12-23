@@ -35,9 +35,13 @@ function restKey(host: string, segments: string[], i: number): string {
 
 export class PathLearner {
   private readonly values = new Map<string, Set<string>>();
-  private readonly pinned = new Set<string>();
-  /** Grows when a fold appears or is undone: caches keyed by template are stale. */
-  version = 0;
+  /** Families that looking proved to be different screens; kept in the map, so
+   * that a resume does not have to find out again. */
+  readonly pinned: Set<string>;
+
+  constructor(pinned: Iterable<string> = []) {
+    this.pinned = new Set(pinned);
+  }
 
   observe(url: string): void {
     const parts = split(url);
@@ -49,10 +53,7 @@ export class PathLearner {
       const key = restKey(host, segments, i);
       let set = this.values.get(key);
       if (!set) this.values.set(key, (set = new Set()));
-      if (set.size < MIN_VALUES) {
-        set.add(seg);
-        if (set.size === MIN_VALUES) this.version += 1;
-      }
+      if (set.size < MIN_VALUES) set.add(seg);
     });
   }
 
@@ -64,7 +65,6 @@ export class PathLearner {
       const key = restKey(parts.host, parts.segments, i);
       if ((this.values.get(key)?.size ?? 0) >= MIN_VALUES) this.pinned.add(key);
     });
-    this.version += 1;
   }
 
   /** A screen's `host/path`: ids and learned slugs folded, `index.html` dropped. */

@@ -20,6 +20,9 @@ export interface RateOptions {
   /** ± fraction of the interval added at random. */
   jitter?: number;
   random?: () => number;
+  /** How many floods are on this host right now, this one included: they share
+   * the rate a site was promised, whatever each was started with. */
+  sharers?: (host: string) => number;
 }
 
 interface HostState {
@@ -80,7 +83,7 @@ export class HostLimiter {
     this.recover(h);
     const now = this.clock.now();
     const slot = Math.max(now, h.nextAt, h.pausedUntil);
-    const interval = 1000 / h.rate;
+    const interval = (1000 / h.rate) * Math.max(1, this.opts.sharers?.(name) ?? 1);
     const spread = interval * this.jitter * (this.random() * 2 - 1);
     h.nextAt = slot + Math.max(0, interval * cost + spread);
     const previous = h.turn;

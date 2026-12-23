@@ -120,8 +120,8 @@ describe('the macOS keychain', () => {
 
 describe('rastro doctor', () => {
   test('knows an old Node from a new one', () => {
-    for (const v of ['v22.5.0', 'v22.24.0', 'v26.0.0']) expect(checkNode(v).state).toBe('ok');
-    for (const v of ['v18.20.0', 'v20.11.1', 'v22.4.9']) expect(checkNode(v)).toMatchObject({ state: 'fail', fix: expect.stringContaining('22.5') as string });
+    for (const v of ['v22.13.0', 'v22.24.0', 'v26.0.0']) expect(checkNode(v).state).toBe('ok');
+    for (const v of ['v18.20.0', 'v20.11.1', 'v22.12.9']) expect(checkNode(v)).toMatchObject({ state: 'fail', fix: expect.stringContaining('22.13') as string });
   });
 
   test('warns about a browser far older than the one Playwright is made for', () => {
@@ -138,8 +138,8 @@ describe('rastro doctor', () => {
   });
 
   test('says how to fix what fails, and a warning is not a failure', () => {
-    const checks = [checkNode('v22.5.0'), { name: 'keyring', state: 'warn' as const, detail: 'locked', fix: 'unlock it' }];
-    expect(formatDoctor(checks)).toBe('✓ node: v22.5.0\n! keyring: locked\n    unlock it');
+    const checks = [checkNode('v22.13.0'), { name: 'keyring', state: 'warn' as const, detail: 'locked', fix: 'unlock it' }];
+    expect(formatDoctor(checks)).toBe('✓ node: v22.13.0\n! keyring: locked\n    unlock it');
     expect(doctorPassed(checks)).toBe(true);
     expect(doctorPassed([checkNode('v18.0.0')])).toBe(false);
   });
@@ -149,7 +149,7 @@ describe('rastro doctor', () => {
     // Node lets process.versions.node be redefined, which is as old as this machine gets.
     const pretend = `data:text/javascript,Object.defineProperty(process.versions,'node',{value:'18.20.0'})`;
     const { status, stderr } = spawnSync(process.execPath, ['--import', pretend, bin, 'status'], { encoding: 'utf8' });
-    expect(stderr).toMatch(/^error: Rastro needs Node 22\.5 or newer/);
+    expect(stderr).toMatch(/^error: rastro needs Node 22\.\d+ or newer/);
     expect(status).toBe(1);
   });
 });

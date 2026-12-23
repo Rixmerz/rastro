@@ -19,6 +19,8 @@ import { RastroError } from '../core/types.ts';
 export interface AttachTarget {
   endpoint: string;
   label: string;
+  /** What a policy's `profiles` calls it: the whole browser, not one profile. */
+  ref: string;
 }
 
 const HOW_TO =
@@ -31,14 +33,14 @@ export function resolveAttach(spec: string, env: NodeJS.ProcessEnv = process.env
   if (/^\d+$/.test(text)) {
     const port = Number(text);
     if (port < 1 || port > 65535) throw new RastroError(`bad port ${text}`, undefined, 'usage');
-    return { endpoint: `http://127.0.0.1:${text}`, label: `port ${text}` };
+    return { endpoint: `http://127.0.0.1:${text}`, label: `port ${text}`, ref: `port ${text}` };
   }
   if (text.includes('://')) {
     const url = URL.canParse(text) ? new URL(text) : undefined;
     if (url === undefined || !['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) throw new RastroError('bad endpoint', 'a port, http://127.0.0.1:9222 or ws://127.0.0.1:9222/devtools/browser/…', 'usage');
     // Whoever answers at the other end sees everything the session types.
     if (!isLoopback(url.hostname)) throw new RastroError(`${url.hostname} is another machine`, 'attach only works with a browser on this one', 'usage');
-    return { endpoint: text, label: url.host };
+    return { endpoint: text, label: url.host, ref: url.host };
   }
   const id = text.toLowerCase();
   const browser = KNOWN_BROWSERS.find((b) => b.id === id);
@@ -54,7 +56,7 @@ export function resolveAttach(spec: string, env: NodeJS.ProcessEnv = process.env
   if (file === undefined) throw new RastroError(`${browser.label} is not accepting connections`, HOW_TO);
   const [port = '', path = ''] = readFileSync(file, 'utf8').split('\n').map((l) => l.trim());
   if (!/^\d+$/.test(port) || !/^\/devtools\/browser\/[\w-]+$/.test(path)) throw new RastroError(`${browser.label} left no usable address in ${file}`, HOW_TO);
-  return { endpoint: `ws://127.0.0.1:${port}${path}`, label: browser.label };
+  return { endpoint: `ws://127.0.0.1:${port}${path}`, label: browser.label, ref: id };
 }
 
 export async function connectAttached(target: AttachTarget, artifactsDir: string): Promise<Browser> {
@@ -131,6 +133,12 @@ export class RequestOwner {
       const origin = originOf(frame.url());
       if (origin !== undefined) this.origins.add(origin);
     }
+  }
+
+  /** A worker names only its site: it is ours when a tab of ours has been there. */
+  visited(url: string): boolean {
+    const origin = originOf(url);
+    return origin !== undefined && this.origins.has(origin);
   }
 
   /** The session's tab of a request when it is known without asking. */

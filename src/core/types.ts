@@ -20,12 +20,16 @@ export type EventType =
   | 'exception'
   | 'dialog'
   | 'download'
+  | 'download_start'
   | 'tab_open'
   | 'tab_close'
   | 'cookie_diff'
   | 'storage_diff'
   | 'dom_delta'
   | 'blocked_write'
+  | 'blocked_request'
+  | 'held_write'
+  | 'permissions'
   | 'blocked_state'
   | 'crash';
 
@@ -58,6 +62,8 @@ export interface Initiator {
   parentRequestId?: string;
 }
 
+/** `worker`: seen leaving the browser from a target the recorder is not
+ * attached to (a worker, a service worker), so its answer is unknown. */
 export type RequestOrigin = 'page' | 'worker' | 'other';
 
 export interface RequestTiming {
@@ -86,7 +92,11 @@ export interface RequestRecord {
   postData?: string;
   bodyHash?: string;
   bodySize?: number;
+  /** Why there is no stored body, when there should be one. */
+  bodyMissing?: string;
   mimeType?: string;
+  /** What the browser negotiated, as CDP spells it: `http/1.1`, `h2`, `h3`. */
+  protocol?: string;
   timing: RequestTiming;
   origin: RequestOrigin;
   /** Public id of the request this one was redirected from. */
@@ -130,15 +140,28 @@ export type ActionKind =
   | 'hover'
   | 'scroll'
   | 'upload'
+  | 'drag'
   | 'submit'
   /** A tool the page declares (WebMCP). */
   | 'tool'
-  | 'replay';
+  | 'replay'
+  | 'approve'
+  | 'deny';
 
 export interface CookieDiff {
   added: number;
   changed: number;
   removed: number;
+}
+
+/** A write an action sent, with what is known of its answer. */
+export interface SentWrite {
+  /** Id of its request in the trace. */
+  id: string;
+  method: string;
+  url: string;
+  status?: number;
+  failed?: boolean;
 }
 
 export interface EffectSummary {
@@ -151,12 +174,42 @@ export interface EffectSummary {
   dialogs: string[];
   tabsOpened: string[];
   downloads: string[];
+  /** The same files as printed: where each one was saved, and its size. */
+  downloadFiles?: string[];
+  /** Downloads that had not ended when the action did. */
+  downloading?: string[];
   blockedWrites: string[];
+  /** Hosts of requests of any kind to places pages may not reach. */
+  blockedRequests?: string[];
+  /** Writes waiting for `rastro approve`, one description each. */
+  heldWrites?: string[];
   /** Hosts a WebSocket message went out to, one entry per message. */
   wsSent?: string[];
   /** Hosts of writes the guard let out from somewhere the recorder does not
    * watch: another site's iframe, a worker, a page that was leaving. */
   otherWrites?: string[];
+  /** Writes the recorder watched leave; `otherWrites` has the rest. */
+  writes?: SentWrite[];
+  /** `+name`, `~name`, `-name` of local and session storage keys. */
+  storage?: string[];
+  tabsClosed?: string[];
+  /** Hosts the page opened a WebSocket to. */
+  wsOpened?: string[];
+  /** Only the fragment of the URL changed; this is the new one. */
+  hash?: string;
+  /** Text that appeared and text that went away, most important first. */
+  says?: string[];
+  gone?: string[];
+  /** The interactive elements that appeared, when few enough to name. */
+  appeared?: { ref: string; role: string; name: string }[];
+  removedElements?: number;
+  states?: { ref: string; role: string; name: string; state: string; text?: string }[];
+  /** The DOM changed. Said only when nothing above explains it. */
+  dom?: { added: number; removed: number; attributes: number };
+  /** The page's process died. */
+  crashed?: boolean;
+  /** Why the page could not be compared after the action. */
+  unread?: string;
   blocked?: string;
   /** Set when the quiet window hit maxWindowMs before the page settled. */
   windowCutMs?: number;
@@ -175,6 +228,16 @@ export interface ActionRecord {
   targetName?: string;
   /** Stored masked when secret is true. */
   value?: string;
+  /** Several options of a multiple select, or several files. */
+  values?: string[];
+  /** Drop target of a `drag`. */
+  to?: LocatorBundle;
+  button?: 'left' | 'right' | 'middle';
+  modifiers?: ('Alt' | 'Control' | 'Meta' | 'Shift')[];
+  /** `scroll`: until this text was on the page. */
+  until?: string;
+  /** How the question it opened (confirm, prompt, leave page) was answered. */
+  dialog?: { action: 'accept' | 'dismiss'; text?: string };
   secret: boolean;
   t0: number;
   t1?: number;
@@ -240,15 +303,25 @@ export interface RpcResult {
   files?: string[];
 }
 
+/** What the daemon tells the engine about the call it is about to make. */
+export interface CallContext {
+  /** Aborted when the client that asked goes away. */
+  signal: AbortSignal;
+  /** Per-call limit for actions and navigations (`--timeout-ms`). */
+  timeoutMs?: number;
+}
+
 export interface RpcRequest {
   id: number;
   method: string;
   params: Record<string, unknown>;
+  timeoutMs?: number;
 }
 
+/** `version` is the daemon's own; one that predates the field leaves it out. */
 export type RpcResponse =
-  | { id: number; ok: true; result: RpcResult }
-  | { id: number; ok: false; error: { message: string; hint?: string; kind?: ErrorKind } };
+  | { id: number; ok: true; result: RpcResult; version?: string }
+  | { id: number; ok: false; error: { message: string; hint?: string; kind?: ErrorKind }; version?: string };
 
 /** What went wrong, for a caller that decides by program: take another look
  * (`stale_ref`), wait (`timeout`), ask the person (`blocked`), fix the call
@@ -283,6 +356,9 @@ export interface OpenParams {
   allowWrite?: string[];
   /** Absolute directories `upload` may read from, besides the session uploads dir. */
   allowUpload?: string[];
+  allowHosts?: string[];
+  allowFiles?: string[];
+  approveWrites?: boolean;
   dialogs?: 'accept' | 'dismiss';
   pwTrace?: boolean;
   quietMs?: number;
@@ -295,13 +371,8 @@ export interface ViewParams {
   all?: boolean;
   urls?: boolean;
   find?: string;
-}
-
-export interface ActParams {
-  ref: string;
-  kind: ActionKind;
-  value?: string;
-  secret?: boolean;
+  /** First item to list of a region asked for by name, counted from 1. */
+  from?: number;
 }
 
 export type RpcMethod =
@@ -312,6 +383,10 @@ export type RpcMethod =
   | 'reload'
   | 'view'
   | 'act'
+  | 'fillForm'
+  | 'steps'
+  | 'wait'
+  | 'dialog'
   | 'detail'
   | 'history'
   | 'effects'
@@ -325,6 +400,8 @@ export type RpcMethod =
   | 'tabs'
   | 'eval'
   | 'replay'
+  | 'allow'
+  | 'approve'
   | 'export'
   | 'recordStart'
   | 'recordStop'
