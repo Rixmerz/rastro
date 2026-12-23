@@ -141,6 +141,22 @@ describe('settings in the browser', () => {
     expect(JSON.stringify([result, await e.trace({ bg: true })])).not.toContain('open sesame');
   });
 
+  test('an HTTP login is given to the site opened with it and to no other that asks', async () => {
+    const other = await startAgentSite();
+    try {
+      const e = await engine();
+      await expect(e.open({ settings: { httpAuth: 'ana:open sesame' } })).rejects.toThrow(/needs the site it is for/);
+      await e.open({ url: `${site.url}/login`, settings: { httpAuth: 'ana:open sesame' } });
+      await expect(e.goto({ url: `${other.url}/login` })).rejects.toThrow(/ERR_INVALID_AUTH_CREDENTIALS/);
+      expect(other.seen.some((r) => r.path === '/login')).toBe(true);
+      expect(other.seen.filter((r) => r.headers.authorization !== undefined)).toEqual([]);
+      await e.goto({ url: `${site.url}/login` });
+      expect((await e.read({})).text).toContain('Welcome Ana');
+    } finally {
+      await other.close();
+    }
+  });
+
   test('traffic goes through a proxy that asks for a password', async () => {
     const proxy = await startProxy(site.url, 'ana:pr0xyword');
     try {

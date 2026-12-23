@@ -25,7 +25,17 @@ export const settingsShape = {
 };
 
 export const SettingsSchema = z.strictObject(settingsShape);
-export type Settings = z.infer<typeof SettingsSchema>;
+/** `httpAuthOrigin` is worked out by `loginSite`, never asked for. */
+export type Settings = z.infer<typeof SettingsSchema> & { httpAuthOrigin?: string };
+
+/** Ties an HTTP login to the site being opened. Without that, the browser gives
+ * the password to any server that answers 401, a third party's frame included. */
+export function loginSite(settings: Settings, url: string | undefined): Settings {
+  if (!settings.httpAuth) return settings;
+  const origin = url !== undefined && /^https?:/.test(url) ? new URL(url).origin : undefined;
+  if (origin === undefined) throw new RastroError('an HTTP login needs the site it is for', 'rastro open <url> --http-auth user:secret:<name>', 'usage');
+  return { ...settings, httpAuthOrigin: origin };
+}
 
 /** `next` over `current`; an empty value takes a setting away. */
 export function mergeSettings(current: Settings, next: Settings): Settings {
@@ -36,6 +46,7 @@ export function mergeSettings(current: Settings, next: Settings): Settings {
     if (empty) delete out[key];
     else out[key] = value;
   }
+  if (out.httpAuth === undefined) delete out.httpAuthOrigin;
   return out as Settings;
 }
 
@@ -141,8 +152,10 @@ export function resolveSettings(s: Settings): ResolvedSettings {
     if (options.proxy.password) secrets.push(options.proxy.password);
   }
   if (s.httpAuth !== undefined) {
-    options.httpCredentials = parseHttpAuth(s.httpAuth);
-    secrets.push(options.httpCredentials.password);
+    const login = parseHttpAuth(s.httpAuth);
+    if (s.httpAuthOrigin === undefined) throw new RastroError('an HTTP login needs the site it is for', undefined, 'usage');
+    options.httpCredentials = { ...login, origin: s.httpAuthOrigin };
+    secrets.push(login.password);
   }
   return { options, secrets };
 }
@@ -159,6 +172,6 @@ export function describeSettings(s: Settings): string {
   if (s.userAgent !== undefined) parts.push(`user agent ${sanitize(s.userAgent, 40)}`);
   if (s.headers !== undefined) parts.push(`headers ${Object.keys(s.headers).join(',')}`);
   if (s.proxy !== undefined) parts.push(`proxy ${parseProxy(s.proxy).server}`);
-  if (s.httpAuth !== undefined) parts.push(`HTTP login ${s.httpAuth.slice(0, s.httpAuth.indexOf(':'))}`);
+  if (s.httpAuth !== undefined) parts.push(`HTTP login ${s.httpAuth.slice(0, s.httpAuth.indexOf(':'))} for ${s.httpAuthOrigin ?? 'no site'}`);
   return parts.join(' · ');
 }

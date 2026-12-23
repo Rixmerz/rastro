@@ -47,7 +47,7 @@ import { toPerfetto } from '../export/perfetto.ts';
 import { toReport } from '../export/report.ts';
 import { Session, type TabRecord } from './session.ts';
 import { describeViewport, parseViewport } from './viewport.ts';
-import { describeSettings, mergeSettings, resolveSettings, sameSettings, SettingsSchema, type Settings } from './settings.ts';
+import { describeSettings, loginSite, mergeSettings, resolveSettings, sameSettings, SettingsSchema, type Settings } from './settings.ts';
 import { resolveAttach } from './attach.ts';
 import { Recorder } from './recorder.ts';
 import { newText } from '../perception/text-diff.ts';
@@ -465,7 +465,7 @@ export class EngineCore implements Engine {
     const attach = params.attach === undefined ? undefined : resolveAttach(params.attach);
     if (attach !== undefined) this.checkAttach(params, attach.endpoint);
     const defaults = launching && attach === undefined ? params.defaults : undefined;
-    const settings = mergeSettings(launching ? (defaults?.settings ?? {}) : this.settings, params.settings ?? {});
+    const settings = mergeSettings(launching ? (defaults?.settings ?? {}) : this.settings, loginSite(params.settings ?? {}, params.url === undefined ? undefined : toNavigableUrl(params.url)));
     // Before anything starts or closes: a typo must not cost the open page.
     for (const secret of resolveSettings(settings).secrets) this.secrets.add(secret);
     let note = '';
