@@ -55,7 +55,7 @@ describe('tools a page declares (WebMCP)', () => {
   });
 
   test('with the host allowed it goes through, and is counted', async () => {
-    await engine.open({ allowWrite: ['127.0.0.1'] });
+    await engine.allow({ write: [new URL(site.url).hostname] });
     const result = await engine.pageTool({ name: 'add_to_cart', input: { product: 'lamp', qty: 2 } });
     expect(site.writes().map((w) => [w.path, w.body])).toEqual([['/cart', '{"product":"lamp","qty":2}']]);
     expect(result.text).toMatch(/1 req\b/);

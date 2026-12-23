@@ -110,8 +110,6 @@ const OpenParamsSchema = z.object({
   implied: z.boolean().optional(),
   dialogs: z.enum(['accept', 'dismiss']).optional(),
   pwTrace: z.boolean().optional(),
-  /** `http://user:password@host:port`, `socks5://…`, or `none`. */
-  proxy: z.string().optional(),
   quietMs: z.number().positive().optional(),
   maxWindowMs: z.number().positive().optional(),
   timeoutMs: z.number().positive().optional(),
@@ -792,14 +790,18 @@ export class EngineCore implements Engine {
       const restart = newProxy || needsRestart(this.settings, settings);
       if (restart || headed !== this.sessionHeaded) {
         const back = this.lastUrl;
+        let lost = '';
         await this.session.relaunch(headed, settings);
         this.sessionHeaded = headed;
         if (this.config.pwTrace) await this.startTracing();
         if (params.url === undefined && back !== undefined && /^https?:/.test(back)) {
           await this.ensureAlive();
-          await this.session.activePage().goto(back, { ...this.limits(), waitUntil: 'domcontentloaded' });
+          // The new browser stands even if the page does not load in it.
+          await this.session.activePage().goto(back, { ...this.limits(), waitUntil: 'domcontentloaded' }).catch((err: unknown) => {
+            lost = ` · could not go back to ${sanitize(back, 200)}: ${explainActionError(err, { kind: 'goto' }).message}`;
+          });
         }
-        if (restart) note = `browser restarted with: ${this.describeSetup(settings) || 'its own settings'}`;
+        if (restart || lost) note = `browser restarted with: ${this.describeSetup(settings) || 'its own settings'}${lost}`;
       } else if (changed) await this.session.applySettings(settings);
       this.settings = settings;
     }
