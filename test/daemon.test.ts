@@ -1,7 +1,8 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { call, listSessions } from '../src/daemon/client.ts';
 import { runDaemon } from '../src/daemon/server.ts';
 import { RastroError } from '../src/core/types.ts';
@@ -80,6 +81,27 @@ describe('daemon lifecycle', () => {
     // Whoever lost the race did not take the socket from the winner.
     await expect(runDaemon(session, await createFakeEngine(session))).rejects.toThrow('already served by another daemon');
     expect((await call(session, 'view', { a: 5 }, { spawn: false })).data).toEqual({ method: 'view', params: { a: 5 } });
+  });
+
+  test('a daemon of another version is said, once (FI12)', async () => {
+    const session = 'old-daemon';
+    const old = createServer((socket) => {
+      socket.on('data', (line) => {
+        const { id } = JSON.parse(line.toString()) as { id: number };
+        socket.end(`${JSON.stringify({ id, ok: true, result: { text: 'hi', data: null }, version: '0.0.1' })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => old.listen(socketPath(session), resolve));
+    const said = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect((await call(session, 'view', {})).text).toBe('hi');
+      await call(session, 'view', {});
+      expect(said.mock.calls).toHaveLength(1);
+      expect(said.mock.calls[0]![0]).toMatch(/still runs rastro 0\.0\.1 and this is .*: rastro -s old-daemon close/);
+    } finally {
+      said.mockRestore();
+      await new Promise((resolve) => old.close(resolve));
+    }
   });
 
   test('socket file is created with mode 0600', async () => {
