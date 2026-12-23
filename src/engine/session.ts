@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 import type { SessionPaths } from '../core/paths.ts';
 import { assertProfileFree, backupSavedSession, loadBinding, restoreSavedSession, type ProfileBinding } from '../core/profiles.ts';
+import { copyNotes, createProfileCopy, currentProfileCopy, removeProfileCopy, sweepProfileCopies } from '../core/profile-copy.ts';
+import { resolveSettings, type HttpAuth, type Settings } from './settings.ts';
+import { connectAttached, leaveDialogsAlone, RequestOwner, type AttachTarget } from './attach.ts';
 import { writePrivateFile } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
 import { dirsBeyond, NO_POLICY, type Policy } from '../security/policy.ts';
@@ -55,6 +58,10 @@ export interface SessionOptions {
   /** Hold a write outside the allowlist for a person instead of blocking it. */
   approveWrites?: boolean;
   dialogs?: 'accept' | 'dismiss';
+  /** Language, time zone, proxy…: what the browser starts with (settings.ts). */
+  settings?: Settings;
+  /** Work in this browser of the person's instead of launching one. */
+  attach?: AttachTarget;
 }
 
 /** The part of the options that says what the session may do. */
@@ -169,6 +176,10 @@ function extensionArgs(): string[] {
   return dirs.length ? [`--load-extension=${dirs.join(',')}`] : [];
 }
 
+/** WebMCP: tools a page declares for agents (page-tools.ts). A second
+ * --enable-features replaces Playwright's own, so its two go along. */
+const ENABLED_FEATURES = '--enable-features=WebMCP,CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies';
+
 export { hostAllowed };
 
 /** Whether a `file:` address is inside the session's directories and the policy's. */
@@ -236,7 +247,9 @@ export class Session {
   readonly held = new HeldWrites();
   dialogs: 'accept' | 'dismiss';
   activeTabId = '';
-  /** Set by a flood, asked before any request that is not a write goes out:
+  /** No write leaves, whatever the allowlist says: the caller of the run in progress is gone. */
+  writesHeld = false;
+  /** Set by a flood or a `flow check`, asked before any request that is not a write goes out:
    * `blocked` holds it as a write would be, `silent` holds it unrecorded. */
   refuse?: (request: { url: string; method: string; resourceType: string; mainFrame: boolean }) => 'blocked' | 'silent' | undefined;
   /** Overrides `dialogs` for the action in progress. */
@@ -247,8 +260,6 @@ export class Session {
   downloadsStarted = 0;
   /** A person is at the window (`record start`): they answer the dialogs. */
   personAnswers = false;
-  private geolocation: { latitude: number; longitude: number } | undefined;
-  private httpAuth: { username: string; password: string; origin: string } | undefined;
   /** Screen-size emulation every tab gets, new ones and relaunches included. */
   emulation: Emulation | null = null;
 
@@ -259,6 +270,11 @@ export class Session {
   private readonly hooks: SessionHooks;
   private readonly paths: SessionPaths;
   private headed: boolean;
+  private settings: Settings;
+  readonly attached: AttachTarget | undefined;
+  /** Tabs of the person's that they handed over: never closed by us. */
+  private readonly adopted = new Set<Page>();
+  private owner: RequestOwner | undefined;
   private nextTabSeq = 0;
   private closedByUs = false;
   private isDead = false;
@@ -280,6 +296,8 @@ export class Session {
     // account?» accepted by default did delete it.
     this.dialogs = opts.dialogs ?? 'dismiss';
     this.headed = opts.headed ?? false;
+    this.settings = opts.settings ?? {};
+    this.attached = opts.attach;
   }
 
   /** True after an unexpected context or browser close (not our own
@@ -289,14 +307,25 @@ export class Session {
   }
 
   static async launch(paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks, policy: Policy = NO_POLICY): Promise<Session> {
-    const context = await Session.createContext(paths, opts);
+    sweepProfileCopies();
+    const context = await Session.createContext(paths, opts, true);
     const session = new Session(context, paths, opts, hooks, policy);
     session.wireContext();
 
-    const initial = context.pages()[0] ?? (await context.newPage());
+    const initial = await session.firstPage();
     session.registerPage(initial, false);
     await session.whenWriteGuardReady(initial);
     return session;
+  }
+
+  /** The tab the session starts in. In the person's browser, always a new one. */
+  private async firstPage(): Promise<Page> {
+    if (this.attached !== undefined) {
+      // The guard first: here nothing else stands between the tab and a write.
+      await this.guardInstalled;
+      return this.context.newPage();
+    }
+    return this.context.pages()[0] ?? (await this.context.newPage());
   }
 
   /**
@@ -337,8 +366,9 @@ export class Session {
     }
   }
 
-  private static async createContext(paths: SessionPaths, opts: SessionOptions): Promise<BrowserContext> {
-    const borrowed = loadBinding(paths);
+  private static async createContext(paths: SessionPaths, opts: SessionOptions, first = false): Promise<BrowserContext> {
+    if (opts.attach !== undefined) return (await connectAttached(opts.attach, paths.downloads)).contexts()[0]!;
+    let borrowed = loadBinding(paths);
     if (borrowed === null) {
       Session.seedPreferences(paths.profile);
     } else {
@@ -347,8 +377,13 @@ export class Session {
       }
       // Checked on every launch, relaunches included: the user may have
       // reopened their browser while this session sat dead.
-      assertProfileFree(borrowed);
-      backupSavedSession(borrowed, paths.profileSessionsBackup);
+      if (borrowed.copy) {
+        // A relaunch goes on with the copy it has: the session's own logins are in it.
+        borrowed = (first ? undefined : currentProfileCopy(borrowed, paths)) ?? (await createProfileCopy(borrowed, paths));
+      } else {
+        assertProfileFree(borrowed);
+        backupSavedSession(borrowed, paths.profileSessionsBackup);
+      }
     }
     const headed = opts.headed ?? false;
     assertDisplay(headed);
@@ -364,6 +399,7 @@ export class Session {
       // host may be written to. (WebTransport: websocket-guard.ts.)
       ...(opts.allowWrite?.includes('*') ? [] : ['--webrtc-ip-handling-policy=disable_non_proxied_udp']),
       ...extensionArgs(),
+      ENABLED_FEATURES,
     ];
     /**
      * A borrowed profile's cookies and saved passwords are encrypted with the
@@ -376,9 +412,10 @@ export class Session {
      */
     const keyringArgs = borrowed === null ? [] : ['--password-store=basic', '--use-mock-keychain'];
     try {
-      return await Session.launchContext(paths, borrowed, headed, args, keyringArgs);
+      return await Session.launchContext(paths, borrowed, headed, args, keyringArgs, opts.settings ?? {});
     } catch (err) {
-      if (borrowed !== null) restoreSavedSession(borrowed, paths.profileSessionsBackup);
+      if (borrowed?.copy) removeProfileCopy(paths);
+      else if (borrowed !== null) restoreSavedSession(borrowed, paths.profileSessionsBackup);
       throw explainLaunchError(err);
     }
   }
@@ -389,6 +426,7 @@ export class Session {
     headed: boolean,
     args: string[],
     keyringArgs: string[],
+    settings: Settings,
   ): Promise<BrowserContext> {
     // Only the session's own: the environment's reaches Chromium by itself.
     const proxy = loadProxy(paths);
@@ -430,6 +468,7 @@ export class Session {
        * anyway and screenshots have to stay a predictable size.
        */
       viewport: headed ? null : { width: 1280, height: 900 },
+      ...resolveSettings(settings).options,
     });
   }
 
@@ -439,12 +478,22 @@ export class Session {
   private wireContext(): void {
     this.guardInstalled = this.installWriteGuard();
     this.guardInstalled.catch(() => undefined); // surfaced by whenWriteGuardReady
-    this.context.on('page', (page) => this.registerPage(page, this.openingTab === undefined, this.openingTab?.id));
-    this.context.on('close', () => {
-      if (this.closedByUs) return;
+    const gone = (): void => {
+      if (this.closedByUs || this.isDead) return;
       this.isDead = true;
       this.safeHook(() => this.hooks.onCrash(this.activeTabId));
-    });
+    };
+    if (this.attached !== undefined) {
+      // Tabs the person opens are theirs; only popups of ours are ours, and
+      // those are registered from the opener (wirePage).
+      this.owner = new RequestOwner(this.context, (page) => this.tabIdForPage(page), this.tabByTarget);
+      for (const page of this.context.pages()) leaveDialogsAlone(page);
+      this.context.on('page', leaveDialogsAlone);
+      this.context.browser()?.on('disconnected', gone);
+      return;
+    }
+    this.context.on('page', (page) => this.registerPage(page, this.openingTab === undefined, this.openingTab?.id));
+    this.context.on('close', gone);
   }
 
   /**
@@ -453,7 +502,7 @@ export class Session {
    * reinstalls the write guard, and re-registers tabs. The engine re-attaches
    * the recorder to the new active page afterwards by reading `activePage()`.
    */
-  async relaunch(headed?: boolean): Promise<void> {
+  async relaunch(headed?: boolean, settings?: Settings): Promise<void> {
     // Headed is a property of the browser process, so it can only change by
     // relaunching — which means the new value has to arrive here. It used to
     // be set on the engine and never handed over, so `record start` on an
@@ -462,11 +511,12 @@ export class Session {
     assertDisplay(headed ?? this.headed); // before closing the browser that does work
     const previous = this.headed;
     if (headed !== undefined) this.headed = headed;
+    if (settings !== undefined) this.settings = settings;
     // The old context may still be alive (e.g. a caller proactively
     // relaunching after a single tab crash without a context close): close it
     // ourselves so its 'close' handler doesn't fire a second, stale crash.
     this.closedByUs = true;
-    await this.context.close().catch(() => {});
+    await this.leave().catch(() => {});
     this.restoreBorrowedProfile();
 
     this.tabs.clear();
@@ -477,7 +527,13 @@ export class Session {
     this.isDead = false;
 
     this.held.clear();
-    const opts: SessionOptions = { headed: this.headed, dialogs: this.dialogs, ...this.permissions() };
+    const opts: SessionOptions = {
+      headed: this.headed,
+      dialogs: this.dialogs,
+      settings: this.settings,
+      ...this.permissions(),
+      ...(this.attached !== undefined ? { attach: this.attached } : {}),
+    };
     let failure: unknown;
     try {
       this.context = await Session.createContext(this.paths, opts);
@@ -491,9 +547,8 @@ export class Session {
       failure = err;
     }
     this.wireContext();
-    await this.applyAccess();
 
-    const initial = this.context.pages()[0] ?? (await this.context.newPage());
+    const initial = await this.firstPage();
     this.registerPage(initial, false);
     await this.whenWriteGuardReady(initial);
     if (failure !== undefined) throw failure;
@@ -526,7 +581,7 @@ export class Session {
 
   /** Whether a write may leave: the session's list says so and the policy does not object. */
   mayWrite(method: string, url: string): boolean {
-    return requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
+    return !this.writesHeld && requestAllowed(method, url, this.allowWrite) && this.underCeiling(method, url);
   }
 
   /** Whether a page may talk to `url` at all. */
@@ -536,29 +591,27 @@ export class Session {
     return [this.allowHosts, this.policy.allowHosts].every((list) => list === undefined || requestAllowed('GET', url, list));
   }
 
-  /** Where the browser says it is, for the pages that ask. */
-  async setGeolocation(geolocation: { latitude: number; longitude: number }): Promise<void> {
-    this.geolocation = geolocation;
-    await this.applyAccess();
+  /** Changes that need no new browser: a place, an HTTP login (settings.ts
+   * says which those are). */
+  async applySettings(settings: Settings): Promise<void> {
+    this.settings = settings;
+    const { options } = resolveSettings(settings);
+    if (options.permissions !== undefined) await this.context.grantPermissions(options.permissions);
+    if (options.geolocation !== undefined) await this.context.setGeolocation(options.geolocation);
   }
 
   /** User and password for a site that asks for them before showing any page.
-   * Only that origin gets them: any other can answer 401 too. */
-  setHttpAuth(httpAuth: { username: string; password: string; origin: string }): void {
-    this.httpAuth = httpAuth;
-  }
-
-  private async applyAccess(): Promise<void> {
-    if (this.geolocation !== undefined) {
-      await this.context.grantPermissions(['geolocation']);
-      await this.context.setGeolocation(this.geolocation);
-    }
+   * Only that origin gets them: any other can answer 401 too. The guard answers
+   * for it, as Playwright would intercept requests a second time. */
+  private get httpAuth(): HttpAuth | undefined {
+    return resolveSettings(this.settings).httpAuth;
   }
 
   /** The login for `url` as a header, for a request sent outside any page. */
   authHeader(url: string): Record<string, string> {
-    if (this.httpAuth === undefined || !URL.canParse(url) || new URL(url).origin !== this.httpAuth.origin) return {};
-    return { authorization: `Basic ${Buffer.from(`${this.httpAuth.username}:${this.httpAuth.password}`).toString('base64')}` };
+    const login = this.httpAuth;
+    if (login === undefined || !URL.canParse(url) || new URL(url).origin !== login.origin) return {};
+    return { authorization: `Basic ${Buffer.from(`${login.username}:${login.password}`).toString('base64')}` };
   }
 
   /** Sets (or with null, clears) the screen-size emulation on every open tab. */
@@ -626,6 +679,7 @@ export class Session {
     this.openingTab = { ...(id === undefined ? {} : { id }) };
     try {
       const page = await this.context.newPage(); // registered by the `page` listener
+      if (this.tabIdForPage(page) === undefined) this.registerPage(page, false, id); // there is none in the person's browser
       await this.whenWriteGuardReady(page);
       return this.tabs.get(this.activeTabId)!;
     } finally {
@@ -662,13 +716,61 @@ export class Session {
   async close(): Promise<void> {
     this.closedByUs = true;
     try {
-      const pid = await within(1000, this.browserPid(), () => new Error('no answer')).catch(() => undefined);
-      await within(CLOSE_MS, this.context.close(), () => new Error('no answer')).catch(() => {
-        if (pid !== undefined) process.kill(pid, 'SIGKILL');
-      });
+      await this.leave();
     } finally {
       this.restoreBorrowedProfile();
+      removeProfileCopy(this.paths);
     }
+  }
+
+  /** What to say of a copied profile, right after launching it. Its cookies are
+   * encrypted, so having them is not yet being able to read them. */
+  async describeCopy(): Promise<string> {
+    const notes = copyNotes(this.paths);
+    if (notes === undefined) return '';
+    const readable = Math.min((await this.context.cookies()).filter((c) => c.expires > 0).length, notes.cookies);
+    const logins = readable < notes.cookies ? `only ${String(readable)} of its ${String(notes.cookies)} saved cookies can be read here: some logins are missing` : `${String(readable)} saved cookies`;
+    const stores = notes.unsettled > 0 ? ` · ${String(notes.unsettled)} site stores kept changing while copied and may be incomplete` : '';
+    // The browser saves cookies every half minute, and only the disk is read.
+    return `${logins} (not those of the last half minute), no extensions${stores}`;
+  }
+
+  /** Closes the browser, by force when it does not go by itself; in the
+   * person's own, only our tabs, and we hang up. */
+  private async leave(): Promise<void> {
+    if (this.attached !== undefined) {
+      const mine = this.allTabs().map((t) => t.page).filter((p) => !this.adopted.has(p));
+      const gone = Promise.all(mine.map((page) => page.close().catch(() => undefined)));
+      await within(CLOSE_MS, gone, () => new Error('no answer')).catch(() => undefined);
+      await this.context.browser()?.close();
+      return;
+    }
+    const pid = await within(1000, this.browserPid(), () => new Error('no answer')).catch(() => undefined);
+    await within(CLOSE_MS, this.context.close(), () => new Error('no answer')).catch(() => {
+      if (pid !== undefined) process.kill(pid, 'SIGKILL');
+    });
+  }
+
+  /** The person's own tabs, by the name `tabs --select` takes. */
+  theirTabs(): TabRecord[] {
+    if (this.attached === undefined) return [];
+    return this.context.pages().filter((p) => this.tabIdForPage(p) === undefined).map((page, i) => ({ id: `p${String(i + 1)}`, page }));
+  }
+
+  isAdopted(page: Page): boolean {
+    return this.adopted.has(page);
+  }
+
+  /** Takes over a tab the person hands to the session; from here on it is
+   * guarded like the others. It is still theirs when the session closes. */
+  async adopt(page: Page): Promise<TabRecord> {
+    this.adopted.add(page);
+    page.removeAllListeners('dialog');
+    const tab = this.registerPage(page, false);
+    this.owner?.forget();
+    await guardLoadedPage(page);
+    await this.whenWriteGuardReady(page);
+    return tab;
   }
 
   private async browserPid(): Promise<number | undefined> {
@@ -684,7 +786,7 @@ export class Session {
   private restoreBorrowedProfile(): void {
     try {
       const borrowed = loadBinding(this.paths);
-      if (borrowed !== null) restoreSavedSession(borrowed, this.paths.profileSessionsBackup);
+      if (borrowed !== null && !borrowed.copy) restoreSavedSession(borrowed, this.paths.profileSessionsBackup);
     } catch {
       // Kept for the next launch; see backupSavedSession.
     }
@@ -753,6 +855,12 @@ export class Session {
   private readonly tabByTarget = new Map<string, string>();
 
   private wirePage(page: Page, id: string): Promise<void> {
+    if (this.owner !== undefined) {
+      this.owner.track(page);
+      page.on('popup', (popup) => {
+        if (this.tabIdForPage(popup) === undefined) this.registerPage(popup, true);
+      });
+    }
     page.on('crash', () => {
       // Only this page is gone: the browser, its other tabs and the session
       // cookies are still there, so `recover()` is enough.
@@ -868,6 +976,7 @@ export class Session {
     this.tabByTarget.set(targetInfo.targetId, id);
     await this.guardInstalled.catch(() => undefined); // it makes the socket guard
     if (this.sockets === undefined) return;
+    if (this.attached !== undefined) await guardWebSockets(page, this.sockets);
     await guardBlobWorkers(client, this.sockets);
     // A frame from another site runs in its own process, workers included.
     const sockets = this.sockets;
@@ -910,9 +1019,10 @@ export class Session {
     client.on('Fetch.authRequired', (event) => {
       const { requestId, authChallenge } = event as { requestId: string; authChallenge: { source?: string; origin: string } };
       const proxy = loadProxy(this.paths);
+      const site = this.httpAuth;
       const login =
         authChallenge.source === 'Proxy' ? (proxy?.username === undefined ? undefined : { username: proxy.username, password: proxy.password ?? '' })
-        : this.httpAuth?.origin === authChallenge.origin ? { username: this.httpAuth.username, password: this.httpAuth.password }
+        : site?.origin === authChallenge.origin ? { username: site.username, password: site.password }
         : undefined;
       // Once each: asked again for the same request, the login was wrong.
       const go = login !== undefined && !answered.has(requestId);
@@ -931,14 +1041,17 @@ export class Session {
       onWorkerSent: (url, message) => this.safeHook(() => this.hooks.onWorkerSocketSent?.(this.activeTabId, url, message)),
     };
     this.sockets = sockets;
-    await guardWebSockets(this.context, sockets);
+    // In the person's browser only our tabs are routed (wirePage).
+    if (this.attached === undefined) await guardWebSockets(this.context, sockets);
     this.workers = new WorkerGuard(await browser.newBrowserCDPSession(), sockets);
-    await this.workers.watch();
+    await this.workers.watch((url) => this.owner?.visited(url) ?? true);
     await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }], handleAuthRequests: true });
     // Workers already running (an extension's starts with the browser) keep the
     // unguarded loader they were born with: stop them, the next event starts
     // them again behind the guard.
     const page = this.context.pages()[0] ?? (await this.context.newPage());
+    // In the person's browser too: a site's worker is made to be stopped at
+    // any time, and one left running would write unseen for our tab.
     const local = await this.context.newCDPSession(page);
     await local.send('ServiceWorker.enable');
     await local.send('ServiceWorker.stopAllWorkers');
@@ -980,7 +1093,19 @@ export class Session {
   private async guardRequest(client: CDPSession, event: CdpFetchRequestPaused): Promise<void> {
     const { requestId, request } = event;
     const resourceType = event.resourceType.toLowerCase();
-    const tabId = (event.frameId === undefined ? undefined : this.tabByTarget.get(event.frameId)) ?? this.activeTabId;
+    let tabId = (event.frameId === undefined ? undefined : this.tabByTarget.get(event.frameId)) ?? this.activeTabId;
+    if (this.owner !== undefined) {
+      // The person's own browsing passes untouched and unrecorded. Only a
+      // write, or a worker that could write, is worth finding out whose it is.
+      const mine = isWriteMethod(request.method)
+        ? await this.owner.tabFor(event, this.activeTabId)
+        : (this.owner.known(event) ?? (isWorkerScript(event) && this.owner.visited(request.url) ? this.activeTabId : null));
+      if (mine === null) {
+        await client.send('Fetch.continueRequest', { requestId });
+        return;
+      }
+      tabId = mine;
+    }
     const seen = (): void => this.safeHook(() => this.hooks.onRequestSeen?.(tabId, request.method, request.url, resourceType, event.networkId));
 
     const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
@@ -1017,7 +1142,7 @@ export class Session {
       // Approving one write is a way past the session's list, never past the
       // policy's: a write beyond that one is blocked like any other.
       const navigation = resourceType === 'document' ? this.replayable(event) : undefined;
-      if (this.approveWrites && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
+      if (this.approveWrites && !this.writesHeld && !this.held.full && this.underCeiling(request.method, request.url) && (resourceType !== 'document' || navigation !== undefined)) {
         const write = this.held.add(
           { tabId, method: request.method, url: request.url, host, body, contentType, ...(navigation === undefined && event.networkId !== undefined ? { networkId: event.networkId } : {}) },
           async (go) => {
@@ -1047,6 +1172,20 @@ export class Session {
     // noted and lost with its page.
     this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType, event.networkId));
     await client.send('Fetch.continueRequest', { requestId });
+  }
+}
+
+/** A page loaded before the guard keeps fetching around it until something
+ * makes the browser build its loaders again; switching interception on and off
+ * in each of its targets does, without touching the page. */
+async function guardLoadedPage(page: Page): Promise<void> {
+  for (const frame of page.frames()) {
+    // Throws for a frame that shares its parent's target, which covers it.
+    const client = await page.context().newCDPSession(frame === page.mainFrame() ? page : frame).catch(() => undefined);
+    if (client === undefined) continue;
+    await client.send('Fetch.enable', { patterns: [] });
+    await client.send('Fetch.disable');
+    await client.detach();
   }
 }
 

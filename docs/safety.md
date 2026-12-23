@@ -71,23 +71,40 @@ reveal: false
 replay: false
 routines: trusted       # only routines approved with `rastro routine trust`
 approveWrites: true     # hold what is not allowed, for a person to approve
+secrets:                # where a stored secret may be typed, whatever it is tied to
+  shop.password: [shop.example]
 ```
 
 This file limits an agent that only has Rastro's tools. An agent with a free
-terminal runs as you and could edit it. Put it in `/etc/rastro/`, owned by root,
+terminal runs as you and could edit it, like the sites your secrets are tied to
+(`~/.config/rastro/secret-hosts.json`). Put it in `/etc/rastro/`, owned by root,
 or run the agent as another user.
 
 ## Secrets
 
 ```bash
-rastro secret set shop.password      # asks for the value with the echo off
-rastro secret list                   # names only
+rastro secret set shop.password --host shop.example   # asks for the value with the echo off
+rastro secret bind shop.password --host shop.example  # ties, or ties again, one already stored
+rastro secret list                                    # names and their sites
 rastro secret rm shop.password
 ```
 
 The value goes to the system keyring and never on a command line, where the shell
 history and the agent's transcript would keep it. Fields and flow parameters
-refer to it by name.
+refer to it by name: `rastro fill e6 secret:shop.password`, the same as
+`--from secret:shop.password`. For a value that is not stored, `rastro fill e6
+--stdin` reads it from a pipe.
+
+A stored secret is typed only into a page of the sites it is tied to: the
+document that owns the field counts, so a frame of another site does not get it.
+Over HTTP every request that carries it is checked, redirects included. It is
+never put in an address, a dialog or loose key presses. `bind` asks a person at a
+terminal, and there is no way to untie. The `secrets` key of the policy file sets
+the same limit from above. A secret tied to nothing is refused, unless a flow
+names it with `from:`; then it works and a line says to tie it.
+
+What the tie does not cover is what the page does with the value. With `eval`
+allowed, an agent can read the field back.
 
 Passwords, tokens, cookies, one-time codes and card numbers print as `•••` in
 every output: view, traces, HAR, reports, snapshots and MCP answers. `--reveal`
@@ -95,6 +112,14 @@ shows them, for a person who needs to.
 
 With the keyring unlocked, any program of yours can read those values, as happens
 with the passwords your browser saves.
+
+While a session is open, its trace holds the real values (files readable only by
+you), because `flow link`, `replay` and `--reveal` need them. `rastro close` takes
+passwords, cookies, tokens and bodies out of it. After that, requests from before
+the close cannot be replayed, revealed or linked; `rastro close --keep-raw` keeps
+them, and a plain `close` later cleans them. A session that was killed or went idle
+stays as it was until `close` or `gc`. Not cleaned: the browser profile and the
+session's saved cookies, which are the login, and files you exported.
 
 ## Text from the page
 

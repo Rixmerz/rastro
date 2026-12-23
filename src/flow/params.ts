@@ -4,7 +4,7 @@
 import { RastroError } from '../core/types.ts';
 import { secretInAddress, type VaultUse } from '../security/secret-use.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
-import { stepKind, type Flow, type FlowStep } from './format.ts';
+import { referencedParams, stepKind, visitStepTexts, type Flow, type FlowStep, type StepKind } from './format.ts';
 
 export interface RunValues {
   values: Record<string, string>;
@@ -45,20 +45,16 @@ export function resolveParamValues(flow: Flow, provided: Record<string, string> 
   return out;
 }
 
-const NAMES = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
-
-/** The params a text refers to. */
-export function referencedParams(text: string): string[] {
-  return [...text.matchAll(NAMES)].map((m) => m[1]!);
-}
-
 /** The stored secrets a text would put where it goes. */
 export function vaultUses(text: string, vault: ReadonlyMap<string, VaultUse>): VaultUse[] {
   return referencedParams(text).flatMap((name) => vault.get(name) ?? []);
 }
 
-/** Before the first step: a stored secret goes in a field, never in an
- * address, and never as keys pressed wherever the focus happens to be. */
+/** Steps that only look at the page: what they name is not sent anywhere. */
+const LOOKS = new Set<StepKind>(['wait', 'assert', 'read', 'capture', 'tab']);
+
+/** Before the first step: a stored secret goes in a field, never in an address,
+ * a dialog's answer or a file name, nor as keys pressed wherever the focus is. */
 export function assertSecretsInFields(steps: FlowStep[], vault: ReadonlyMap<string, VaultUse>): void {
   if (vault.size === 0) return;
   for (const step of steps) {
@@ -69,10 +65,19 @@ export function assertSecretsInFields(steps: FlowStep[], vault: ReadonlyMap<stri
       assertSecretsInFields((raw['else'] as FlowStep[] | undefined) ?? [], vault);
       continue;
     }
-    if (kind !== 'open' && kind !== 'goto' && kind !== 'press') continue;
-    const use = vaultUses(String(raw[kind]), vault)[0];
-    if (use === undefined) continue;
-    if (kind !== 'press') throw secretInAddress(use.entry);
-    throw new RastroError(`the secret ${use.entry} would be pressed as keys, wherever the focus is: refused`, 'use fill or type, which name the field');
+    if (LOOKS.has(kind)) continue;
+    const rest = { ...raw };
+    delete rest['expect'];
+    if (kind === 'fill' || kind === 'type' || kind === 'select') {
+      delete rest['value'];
+      delete rest['values'];
+    }
+    visitStepTexts(rest as unknown as FlowStep, (text) => {
+      const use = vaultUses(text, vault)[0];
+      if (use === undefined) return;
+      if (kind === 'open' || kind === 'goto') throw secretInAddress(use.entry);
+      if (kind === 'press') throw new RastroError(`the secret ${use.entry} would be pressed as keys, wherever the focus is: refused`, 'use fill or type, which name the field');
+      throw new RastroError(`the secret ${use.entry} is used in a ${kind} step outside its value: refused`, 'a stored secret only goes in the value of fill, type or select');
+    });
   }
 }

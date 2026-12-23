@@ -66,7 +66,7 @@ function typedOf(command: 'fill' | 'type', values: Values, rest: string[], missi
   if (from === undefined && !stdin) {
     if (rest.length === 0) fail(missing, command);
     if (rest.length > 1) fail(`${command} takes one ${command === 'fill' ? 'value' : 'text'} (got ${String(rest.length)}): quote it`, command);
-    if (values.secret === true) warnTyped();
+    if (values.secret === true) warnTyped(rest);
     return { value: rest[0], secret: bool(values.secret) };
   }
   if (from !== undefined && stdin) fail(`${command} takes --from or --stdin, not both`, command);
@@ -74,7 +74,8 @@ function typedOf(command: 'fill' | 'type', values: Values, rest: string[], missi
   return from !== undefined ? { from } : { value: readPiped(), secret: true };
 }
 
-const warnTyped = (): void => {
+const warnTyped = (typed: string[]): void => {
+  if (typed.every((value) => value.startsWith('secret:'))) return;
   console.error('warning: a value on the command line stays in the shell history, and other programs can read it: use --stdin, or --from secret:<name>');
 };
 
@@ -136,7 +137,7 @@ export function dispatchFill(argv: string[]): Dispatch {
   });
   if (positionals[0] !== undefined && FIELD.test(positionals[0])) {
     if (values.from !== undefined || values.stdin === true) fail('--from and --stdin fill one field: rastro fill <ref> --from secret:<name>', 'fill');
-    if (secret) warnTyped();
+    if (secret) warnTyped(positionals.map((p) => p.slice(p.indexOf('=') + 1)));
     const fields = new Map<string, string[]>();
     for (const p of positionals) {
       const [, ref, value] = FIELD.exec(p) ?? fail(`expected ref=value, got "${p}": quote values with spaces, e6="San José"`, 'fill');

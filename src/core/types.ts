@@ -119,6 +119,8 @@ export interface LocatorBundle {
   css?: string;
   tag?: string;
   inputType?: string;
+  /** Text of the list item or table row around it, when several elements go by the same name. */
+  row?: string;
   /** Frame URL when the element lives in a child frame. */
   frame?: string;
 }
@@ -144,6 +146,8 @@ export type ActionKind =
   | 'upload'
   | 'drag'
   | 'submit'
+  /** A tool the page declares (WebMCP). */
+  | 'tool'
   | 'replay'
   | 'approve'
   | 'deny';
@@ -323,15 +327,33 @@ export interface RpcRequest {
 /** `version` is the daemon's own; one that predates the field leaves it out. */
 export type RpcResponse =
   | { id: number; ok: true; result: RpcResult; version?: string }
-  | { id: number; ok: false; error: { message: string; hint?: string }; version?: string };
+  | { id: number; ok: false; error: { message: string; hint?: string; kind?: ErrorKind }; version?: string };
+
+/** What went wrong, for a caller that decides by program: take another look
+ * (`stale_ref`), wait (`timeout`), ask the person (`blocked`), fix the call
+ * (`usage`). Everything else is `runtime`. */
+export type ErrorKind = 'usage' | 'stale_ref' | 'timeout' | 'blocked' | 'runtime';
 
 export class RastroError extends Error {
   readonly hint: string | undefined;
-  constructor(message: string, hint?: string) {
+  readonly kind: ErrorKind | undefined;
+  constructor(message: string, hint?: string, kind?: ErrorKind) {
     super(message);
     this.name = 'RastroError';
     this.hint = hint;
+    this.kind = kind;
   }
+}
+
+/** The kind of any error: the one it carries, or the one its message gives away
+ * (Playwright and the socket client only have a message). */
+export function errorKind(err: unknown): ErrorKind {
+  if (err instanceof RastroError && err.kind !== undefined) return err.kind;
+  const message = err instanceof Error ? err.message : String(err);
+  if (/\bref \S+ not found\b/.test(message)) return 'stale_ref';
+  if (/^timed out|\btimeout \d+ms exceeded\b/i.test(message)) return 'timeout';
+  if (/^blocked\b|\bcaptcha\b/i.test(message)) return 'blocked';
+  return 'runtime';
 }
 
 export interface OpenParams {
@@ -391,6 +413,7 @@ export type RpcMethod =
   | 'recordStop'
   | 'flowSave'
   | 'flowRun'
+  | 'flowCheck'
   | 'routineRun'
   | 'flowLink'
   | 'read'
@@ -400,6 +423,11 @@ export type RpcMethod =
   | 'floodStep'
   | 'floodExport'
   | 'floodImport'
+  | 'pageTool'
+  | 'downloads'
+  | 'report'
+  | 'stateExport'
+  | 'stateImport'
   | 'status'
   | 'close';
 

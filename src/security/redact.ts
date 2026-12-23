@@ -243,14 +243,18 @@ export function maskBody(
 
 const URL_SECRET_KEY = /^(?:code|state|sig|signature|jwt|auth|key|x-amz-(?:signature|credential|security-token))$/i;
 
+const URL_PAIR = /([?&#])([^=&#\s"'<>]{1,64})=([^&#\s"'<>)\]»]+)/g;
+
+function isUrlSecretKey(key: string): boolean {
+  const name = safeDecodeURIComponent(key);
+  return isSensitiveFieldName(name) || URL_SECRET_KEY.test(name);
+}
+
 /** Masks credential-looking query and fragment values in any URL inside `text`. */
 export function maskUrlSecrets(text: string): string {
   // http://user:password@host
   const bare = text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@"'<>]*):[^\s/@"'<>]+@/gi, `$1:${MASK}@`);
-  return bare.replace(/([?&#])([^=&#\s"'<>]{1,64})=([^&#\s"'<>)\]»]+)/g, (all, sep: string, key: string) => {
-    const name = safeDecodeURIComponent(key);
-    return isSensitiveFieldName(name) || URL_SECRET_KEY.test(name) ? `${sep}${key}=${MASK}` : all;
-  });
+  return bare.replace(URL_PAIR, (all, sep: string, key: string) => (isUrlSecretKey(key) ? `${sep}${key}=${MASK}` : all));
 }
 
 /** A JWT is a credential wherever it shows up. */
@@ -332,7 +336,7 @@ function sensitiveLeaves(node: unknown, sensitive: boolean, found: (value: strin
 }
 
 /** The cookies, tokens and keys some traffic carries, to be masked wherever else they turn up. */
-export function credentialsIn(traffic: { headers: Record<string, string>[]; texts: string[] }): Set<string> {
+export function credentialsIn(traffic: { headers: Record<string, string>[]; texts: string[]; urls?: string[] }): Set<string> {
   const out = new Set<string>();
   const found = (value: string): void => {
     for (const v of [value.trim(), safeDecodeURIComponent(value.trim())]) if (standsAlone(v)) out.add(v);
@@ -349,6 +353,9 @@ export function credentialsIn(traffic: { headers: Record<string, string>[]; text
       else if (lower === 'authorization' || lower === 'proxy-authorization') found(value.replace(/^\S+\s+/, ''));
       else if (isSensitiveFieldName(name)) found(value);
     }
+  }
+  for (const url of [...(traffic.urls ?? []), ...traffic.headers.flatMap((h) => Object.values(h))]) {
+    for (const [, , key, value] of url.matchAll(URL_PAIR)) if (isUrlSecretKey(key!)) found(value!);
   }
   for (const text of traffic.texts) {
     if (looksLikeJsonObjectOrArray(text)) sensitiveLeaves(JSON.parse(text), false, found);

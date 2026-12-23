@@ -9,7 +9,7 @@
 // place before the script runs. A worker made from a blob has no request to
 // hold: what it sends in its first milliseconds can get out.
 
-import type { BrowserContext, CDPSession, WebSocketRoute } from 'playwright-core';
+import type { BrowserContext, CDPSession, Page, WebSocketRoute } from 'playwright-core';
 
 export interface WebSocketGuard {
   /** Asked for every message, so a list that changes applies to open sockets. */
@@ -26,7 +26,7 @@ function removeWebTransport(): void {
   delete (globalThis as { WebTransport?: unknown }).WebTransport;
 }
 
-export async function guardWebSockets(context: BrowserContext, guard: WebSocketGuard): Promise<void> {
+export async function guardWebSockets(context: BrowserContext | Page, guard: WebSocketGuard): Promise<void> {
   if (!guard.maySend('wss://any.invalid/')) await context.addInitScript(removeWebTransport);
   await context.routeWebSocket(/^/, (page: WebSocketRoute) => {
     const url = page.url();
@@ -163,10 +163,11 @@ export class WorkerGuard {
   }
 
   /** A service worker the browser starts from its own copy asks for no script:
-   * the best there is for it is to attach as soon as it shows up. */
-  async watch(): Promise<void> {
+   * the best there is for it is to attach as soon as it shows up. `ours`: in
+   * the person's browser, only those of sites the session is on. */
+  async watch(ours: (url: string) => boolean): Promise<void> {
     this.browser.on('Target.targetCreated', (event) => {
-      if (event.targetInfo.type === 'service_worker') void this.attach(event.targetInfo.targetId);
+      if (event.targetInfo.type === 'service_worker' && ours(event.targetInfo.url)) void this.attach(event.targetInfo.targetId);
     });
     await this.browser.send('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'service_worker' }] });
   }

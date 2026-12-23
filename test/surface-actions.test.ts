@@ -172,7 +172,11 @@ const ELSEWHERE: Record<string, string> = {
   routineRun: 'read-engine.test.ts',
   flowLink: 'read-engine.test.ts',
   close: 'surface-behaviour.test.ts',
-  allow: 'engine.test.ts',
+  report: 'page-tools.test.ts',
+  pageTool: 'page-tools.test.ts',
+  stateExport: 'settings.test.ts',
+  stateImport: 'settings.test.ts',
+  allow: 'guard.test.ts',
   approve: 'guard.test.ts',
 };
 
@@ -326,12 +330,20 @@ const METHODS: Record<string, () => Promise<void>> = {
     const [out] = (await e.flowExport({ file, format: 'playwright' })).files!;
     expect(readFileSync(out!, 'utf8')).toContain('/form');
   },
+  flowCheck: async () => {
+    const file = join(home, 'check.yaml');
+    writeFileSync(file, `name: check\nsteps:\n  - open: ${server.origin}/form\n  - fill: { label: Name }\n    value: Ana\n`);
+    expect((await e.flowCheck({ file })).text).toContain('still matches the site · 2 of 2 steps checked · nothing was sent');
+  },
   flowImport: async () => {
     const file = join(home, 'chrome.json');
     writeFileSync(file, JSON.stringify({ title: 'rec', steps: [{ type: 'navigate', url: `${server.origin}/form` }] }));
     const out = join(home, 'imported.yaml');
     await e.flowImport({ file, out });
     expect(readFileSync(out, 'utf8')).toContain('/form');
+  },
+  downloads: async () => {
+    expect((await e.downloads()).text).toMatch(/^no downloads$|bytes/);
   },
   status: async () => {
     expect((await e.status()).text).toContain('session open');
@@ -368,18 +380,19 @@ const COMMANDS: Record<string, string> = {
   'flow run': 'flowRun',
   'flow export': 'flowExport',
   'flow link': 'flowLink',
+  'flow check': 'flowCheck',
   'flow import': 'flowImport',
   'flow emit': 'emit.test.ts',
   kill: 'daemon.test.ts',
   secret: 'vault.test.ts',
   routine: 'routines.test.ts',
-  'routine list': 'surface-cli.test.ts',
-  'routine show': 'surface-cli.test.ts',
-  'routine run': 'routineRun',
   'routine trust': 'trust.test.ts',
   allow: 'allow',
   approve: 'approve',
   deny: 'approve',
+  'routine list': 'surface-cli.test.ts',
+  'routine show': 'surface-cli.test.ts',
+  'routine run': 'routineRun',
   flood: 'flood-engine.test.ts',
   'flood status': 'surface-cli.test.ts',
   'flood show': 'surface-cli.test.ts',
@@ -387,6 +400,11 @@ const COMMANDS: Record<string, string> = {
   'flood stop': 'surface-cli.test.ts',
   'flood rm': 'flood-life.test.ts',
   'flood list': 'surface-cli.test.ts',
+  'page-tool': 'page-tools.test.ts',
+  downloads: 'downloads',
+  report: 'page-tools.test.ts',
+  doctor: 'platform.test.ts',
+  session: 'settings.test.ts',
   profiles: 'profile-cli.test.ts',
   profile: 'profile-cli.test.ts',
   mcp: 'mcp.test.ts',

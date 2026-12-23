@@ -9,7 +9,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { writePrivateFile } from '../core/files.ts';
 import type { SessionPaths } from '../core/paths.ts';
 import { RastroError, type RequestRecord, type RpcResult } from '../core/types.ts';
-import { credentialsIn, maskBody, maskDeep, maskHeaders, maskText, SecretRegistry } from '../security/redact.ts';
+import { credentialsIn, maskBody, maskDeep, maskHeaders, maskText, maskUrlSecrets, SecretRegistry } from '../security/redact.ts';
 
 /** `bodyMissing` of a request whose body went away with its session. */
 const BODY_GONE = 'removed when the session was closed; rastro close --keep-raw keeps it';
@@ -51,7 +51,7 @@ function seal(db: DatabaseSync, paths: SessionPaths, opts: SealOptions): void {
       types.set(rec.bodyHash, rec.mimeType);
       texts.push(readText(join(paths.bodies, rec.bodyHash)) ?? '');
     }
-    for (const value of credentialsIn({ headers: [rec.requestHeaders, rec.responseHeaders ?? {}], texts })) secrets.add(value);
+    for (const value of credentialsIn({ headers: [rec.requestHeaders, rec.responseHeaders ?? {}], texts, urls: [rec.url] })) secrets.add(value);
   }
 
   /** As JSON, without the known secrets. The whole text is looked at first: most rows hold none. */
@@ -85,7 +85,8 @@ function seal(db: DatabaseSync, paths: SessionPaths, opts: SealOptions): void {
   for (const { id } of db.prepare('SELECT id FROM snapshots').all() as { id: number }[]) {
     const data = readSnapshot.get(id)!['data'];
     const json = typeof data === 'string' ? data : gunzipSync(data as Uint8Array).toString('utf8');
-    if (secrets.mask(json) !== json) updateSnapshot.run(gzipSync(clean(JSON.parse(json)), { level: 1 }), id);
+    const tidy = (text: string): string => maskUrlSecrets(secrets.mask(text));
+    if (tidy(json) !== json) updateSnapshot.run(gzipSync(JSON.stringify(maskDeep(JSON.parse(json), tidy, { numbers: false })), { level: 1 }), id);
   }
 
   if (opts.bodies !== 'mask' || !existsSync(paths.bodies)) return;

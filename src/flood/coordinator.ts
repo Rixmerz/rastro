@@ -716,7 +716,7 @@ class Flood {
     if (this.opts.quietMs !== undefined) open.quietMs = this.opts.quietMs;
     // The workers reach the site the way the session they start from does.
     const proxy = loadProxy(sessionPaths(this.opts.session));
-    if (proxy) open.proxy = proxyUrl(proxy);
+    if (proxy) open.settings = { proxy: proxyUrl(proxy) };
     await this.deps.call(w.name, 'open', open, { timeoutMs: 60_000 });
     const rules = { hosts: this.site, robots: this.robotsRules, startUrl: this.opts.url };
     await this.deps.call(w.name, 'floodImport', { state: this.seedState, rules, leaseMs: LEASE_MS, worker: w.name }, { timeoutMs: 60_000 });

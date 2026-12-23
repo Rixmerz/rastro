@@ -46,13 +46,13 @@ describe('inspectLock', () => {
   test('a hostname with dashes still splits at the last one', () => {
     const dir = tempDir('rastro-lock-');
     lockTo(dir, `my-laptop-1-${String(process.pid)}`);
-    expect(inspectLock(dir, 'my-laptop-1')).toMatchObject({ state: 'held', pid: process.pid });
+    expect(inspectLock(dir, undefined, 'my-laptop-1')).toMatchObject({ state: 'held', pid: process.pid });
   });
 
   test('a lock from another machine is reported as such', () => {
     const dir = tempDir('rastro-lock-');
     lockTo(dir, 'other-box-123');
-    expect(inspectLock(dir, 'this-box')).toEqual({ state: 'other-host', host: 'other-box' });
+    expect(inspectLock(dir, undefined, 'this-box')).toEqual({ state: 'other-host', host: 'other-box' });
   });
 });
 
@@ -114,6 +114,29 @@ describe('profile discovery', () => {
   test('discovers every profile of every browser present', () => {
     const refs = discoverProfiles({ XDG_CONFIG_HOME: fakeConfig() }).map((p) => p.ref);
     expect(refs).toEqual(['chromium:Default', 'brave-origin:Default', 'brave-origin:Profile 1']);
+  });
+
+  test.runIf(process.platform === 'linux')('finds the ones Snap and Flatpak keep elsewhere, under names of their own', () => {
+    const home = tempDir('rastro-home-');
+    for (const dir of ['snap/chromium/common/chromium', '.var/app/com.google.Chrome/config/google-chrome', '.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser']) {
+      mkdirSync(join(home, dir, 'Default'), { recursive: true });
+    }
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') };
+    expect(discoverProfiles(env).map((p) => p.ref).sort()).toEqual(['brave-flatpak:Default', 'chrome-flatpak:Default', 'chromium-snap:Default']);
+    let caught: unknown;
+    try {
+      resolveProfileRef('chrome', env);
+    } catch (err) {
+      caught = err;
+    }
+    expect((caught as { hint?: string }).hint).toContain('there is one of chrome-flatpak');
+  });
+
+  test("a Flatpak browser's lock names a process nobody here can look up", () => {
+    const dir = tempDir('rastro-lock-');
+    lockTo(dir, `${hostname()}-${String(DEAD_PID)}`);
+    expect(inspectLock(dir)).toEqual({ state: 'free' });
+    expect(inspectLock(dir, 'flatpak')).toEqual({ state: 'unknown' });
   });
 
   test('rejects an unknown browser and an unknown profile with what exists', () => {

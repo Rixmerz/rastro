@@ -161,6 +161,7 @@ test('what counts as a credential, and what is a word like any other', () => {
   const found = credentialsIn({
     headers: [{ Cookie: 'theme=dark; lang=es-CL; sid=a1b2c3d4e5; j=x%3A9y8z7w6v' }, { 'set-cookie': 'r=n0m3r3fr3sh; Path=/\nq="quoted12345"; Secure' }, { Authorization: 'Bearer abc12345', 'x-api-key': 'k3y-k3y-k3y' }],
     texts: ['{"user":"ann-smith-1984","tokens":["z1z2z3z4z5"],"n":1}', 'name=ann&password=hunter2hunter2', 'plain words'],
+    urls: ['https://a.test/home?token=u1u2u3u4u5&page=second-page-7'],
   });
-  expect([...found].sort()).toEqual(['a1b2c3d4e5', 'abc12345', 'hunter2hunter2', 'k3y-k3y-k3y', 'n0m3r3fr3sh', 'quoted12345', 'x%3A9y8z7w6v', 'x:9y8z7w6v', 'z1z2z3z4z5']);
+  expect([...found].sort()).toEqual(['a1b2c3d4e5', 'abc12345', 'hunter2hunter2', 'k3y-k3y-k3y', 'n0m3r3fr3sh', 'quoted12345', 'u1u2u3u4u5', 'x%3A9y8z7w6v', 'x:9y8z7w6v', 'z1z2z3z4z5']);
 });

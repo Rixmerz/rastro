@@ -7,7 +7,7 @@
 import { isAbsolute, normalize } from 'node:path';
 import { expandHome } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
-import type { Flow, FlowParam } from '../flow/format.ts';
+import { referencedParams, visitStepTexts, type Flow, type FlowParam } from '../flow/format.ts';
 import { resolveParamValues, type RunValues } from '../flow/params.ts';
 import { parseSecretRef } from '../security/vault.ts';
 
@@ -65,6 +65,49 @@ function coerce(name: string, def: FlowParam, raw: unknown): string {
   return value;
 }
 
+/** Every supplied value checked against its declaration; an unknown name is a typo, never something to ignore. */
+function coerceProvided(declared: Record<string, FlowParam>, provided: Record<string, unknown> | undefined, what: 'routine' | 'flow', opts: { declaredSecretsOnly?: boolean } = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, raw] of Object.entries(provided ?? {})) {
+    if (!Object.hasOwn(declared, name)) {
+      const known = Object.keys(declared).filter((k) => isCallerParam(declared[k]!));
+      throw new RastroError(`unknown param ${name}`, known.length > 0 ? `this ${what} takes: ${known.join(', ')}` : `this ${what} takes no params`);
+    }
+    const def = declared[name]!;
+    if (!isCallerParam(def)) {
+      throw new RastroError(`param ${name} comes from the keyring and cannot be supplied`);
+    }
+    if (raw === undefined) continue;
+    // The value of a stored secret is only known once the daemon has read the keyring.
+    const stored = typeof raw === 'string' && parseSecretRef(raw) !== null;
+    if (stored && opts.declaredSecretsOnly && def.secret !== true) {
+      throw new RastroError(`param ${name} does not take a stored secret`, 'only a param the routine declares with secret: true does');
+    }
+    out[name] = stored ? raw : coerce(name, def, raw);
+  }
+  return out;
+}
+
+/**
+ * The same check for a plain flow, which may use a param it never declared.
+ * What is missing is the runner's to say: a run that starts half-way
+ * (`--from`) does not need the params of the steps it skips.
+ */
+export function validateFlowParams(flow: Flow, provided: Record<string, unknown> | undefined): Record<string, string> {
+  return flow.tool ? validateRoutineParams(flow, provided) : coerceProvided(paramsOfFlow(flow), provided, 'flow');
+}
+
+/** Declared params, plus those a hand-written flow only uses. */
+export function paramsOfFlow(flow: Flow): Record<string, FlowParam> {
+  const params: Record<string, FlowParam> = { ...flow.params };
+  for (const step of flow.steps) {
+    visitStepTexts(step, (text) => {
+      for (const name of referencedParams(text)) if (!Object.hasOwn(params, name)) params[name] = {};
+    });
+  }
+  return params;
+}
+
 /**
  * Checks `provided` against `flow.params` and returns the values to hand the
  * runner. Refuses unknown names, keyring-sourced names (the caller must not be
@@ -78,24 +121,7 @@ export function validateRoutineParams(
   opts: { declaredSecretsOnly?: boolean } = {},
 ): Record<string, string> {
   const declared = flow.params ?? {};
-  const out: Record<string, string> = {};
-
-  for (const [name, raw] of Object.entries(provided ?? {})) {
-    const def = declared[name];
-    if (def === undefined) {
-      const known = Object.keys(declared).filter((k) => isCallerParam(declared[k]!));
-      throw new RastroError(`unknown param ${name}`, known.length > 0 ? `this routine takes: ${known.join(', ')}` : 'this routine takes no params');
-    }
-    if (!isCallerParam(def)) {
-      throw new RastroError(`param ${name} comes from the keyring and cannot be supplied`);
-    }
-    if (raw === undefined) continue;
-    out[name] = coerce(name, def, raw);
-    if (opts.declaredSecretsOnly && def.secret !== true && parseSecretRef(out[name]) !== null) {
-      throw new RastroError(`param ${name} does not take a stored secret`, 'only a param the routine declares with secret: true does');
-    }
-  }
-
+  const out = coerceProvided(declared, provided, 'routine', opts);
   const missing = Object.entries(declared)
     .filter(([name, def]) => isRequired(def) && out[name] === undefined)
     .map(([name]) => name);
@@ -111,5 +137,5 @@ export function validateRoutineParams(
  * not go through the browser runner (HTTP replay, the link compiler).
  */
 export function resolveRunValues(flow: Flow, provided: Record<string, unknown>): RunValues {
-  return resolveParamValues(flow, flow.tool ? validateRoutineParams(flow, provided) : Object.fromEntries(Object.entries(provided).map(([k, v]) => [k, String(v)])));
+  return resolveParamValues(flow, validateFlowParams(flow, provided));
 }

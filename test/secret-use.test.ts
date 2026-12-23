@@ -88,6 +88,22 @@ function flowFile(origin: string, params: string, value = '{{pw}}', steps?: stri
 const bodies = (site: Site): string[] => site.hits.filter((h) => h.method === 'POST').map((h) => h.body);
 const everything = (site: Site): string => JSON.stringify(site.hits);
 
+test('a flow with a secret anywhere but in a field stops before its first step', async () => {
+  bindSecret('bank.password', [bank.host]);
+  const steps = [
+    `  - click: { role: button, name: "{{pw}}" }\n`,
+    `  - click: { role: button, name: Enter }\n    dialog: { accept: "{{pw}}" }\n`,
+  ];
+  await withEngine(`${bank.origin}/login`, async (engine) => {
+    bank.reset();
+    for (const step of steps) {
+      const file = flowFile(bank.origin, 'params:\n  pw: { from: "secret:bank.password" }\n', '', `  - open: ${bank.origin}/login\n${step}`);
+      await expect(engine.flowRun({ file })).rejects.toThrow(/used in a click step outside its value: refused/);
+    }
+    expect(bank.hits).toEqual([]);
+  });
+}, 60_000);
+
 describe('the agent types a stored secret', () => {
   test('on its site: the server gets it and no output shows it', async () => {
     bindSecret('bank.password', [bank.host]);
@@ -117,6 +133,18 @@ describe('the agent types a stored secret', () => {
       const ref = /\[(\w+)\] textbox/.exec((await engine.view({})).text)?.[1] ?? 'none';
       await engine.fillForm({ fields: [{ ref, from: 'secret:bank.password' }], press: 'Enter' });
       expect(bodies(bank)).toEqual([`q=${PASSWORD}`, `q=${PASSWORD}`]);
+
+      // `fill e4=secret:<name>` and `fill e4 secret:<name>`: a reference, not text.
+      for (const how of ['form', 'act'] as const) {
+        await engine.goto({ url: `${bank.origin}/login` });
+        const again = /\[(\w+)\] textbox/.exec((await engine.view({})).text)?.[1] ?? 'none';
+        const said = how === 'form' ? await engine.fillForm({ fields: [{ ref: again, value: 'secret:bank.password' }] }) : await engine.act({ ref: again, kind: 'fill', value: 'secret:bank.password' });
+        expect(said.text).not.toContain(PASSWORD);
+        await engine.act({ text: 'Enter', kind: 'click' });
+      }
+      expect(bodies(bank)).toEqual(Array(4).fill(`q=${PASSWORD}`));
+      await engine.goto({ url: `${evil.origin}/login` });
+      await expect(engine.act({ text: 'Password', kind: 'fill', value: 'secret:bank.password' })).rejects.toThrow(`not for ${evil.host}`);
     });
   }, 60_000);
 
@@ -137,7 +165,7 @@ describe('the agent types a stored secret', () => {
     bindSecret('bank.password', [evil.host]);
     const engine = await EngineCore.create(`secret-use-${String(++seq)}`);
     try {
-      const open = (): Promise<unknown> => engine.open({ url: `${bank.origin}/basic`, httpAuth: 'ann:secret:bank.password', timeoutMs: 8000 });
+      const open = (): Promise<unknown> => engine.open({ url: `${bank.origin}/basic`, settings: { httpAuth: 'ann:secret:bank.password' }, timeoutMs: 8000 });
       await expect(open()).rejects.toThrow(`not for ${bank.host}`);
       expect(bank.hits.filter((h) => h.headers.authorization !== undefined)).toEqual([]);
       bindSecret('bank.password', [bank.host]);

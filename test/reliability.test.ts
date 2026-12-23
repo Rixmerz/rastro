@@ -254,7 +254,7 @@ describe('the session proxy (FI15)', () => {
 
   test('the browser, replay and HTTP recipes all go through it', async () => {
     proxied = [];
-    const { core } = await opened('/nothing', { proxy: `http://${address}`, allowWrite: ['shop.test'] });
+    const { core } = await opened('/nothing', { settings: { proxy: `http://${address}` }, allowWrite: ['shop.test'] });
     expect(proxied).toHaveLength(0); // loopback never does
     await core.goto({ url: 'http://shop.test/price' });
     await click(core, 'Load');

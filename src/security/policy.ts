@@ -238,5 +238,7 @@ export function assertProfileAllowed(policy: Policy, ref: string): void {
 export function assertMethodAllowed(policy: Policy, method: string, params: Record<string, unknown>): void {
   if (method === 'eval' && !policy.eval) throw policyError(policy, 'eval');
   if (method === 'replay' && !policy.replay) throw policyError(policy, 'replay');
+  // A saved session is every cookie in clear.
+  if (method === 'stateExport' && !policy.reveal) throw policyError(policy, 'session export');
   if (params['reveal'] === true && !policy.reveal) throw policyError(policy, '--reveal');
 }

@@ -10,6 +10,7 @@ import { sessionFetch } from '../core/proxy.ts';
 import { RastroError } from '../core/types.ts';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
+import { timedRun } from '../daemon/client.ts';
 import { CookieJar } from '../link/jar.ts';
 import { type Recipe } from '../link/recipe.ts';
 import { SessionBusy, withFileLock } from '../link/runtime/lock.ts';
@@ -41,6 +42,7 @@ export type CallFn = (
 export interface DispatchOptions {
   engine: EngineChoice;
   callFn: CallFn;
+  /** What the run itself may take; its caller waits a little longer. */
   timeoutMs: number;
   fetchImpl?: typeof fetch;
   /** Run only what a person trusted; also on when the policy says so. */
@@ -198,7 +200,8 @@ export async function dispatchRoutine(
     fellBack = http.reason ?? 'unknown error';
   }
 
-  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params, ...(trustedOnly ? { trustedOnly } : {}) }, { timeoutMs: opts.timeoutMs });
+  const run = timedRun(opts.timeoutMs);
+  const browser = await opts.callFn(session, 'routineRun', { file: routine.file, params, ...(trustedOnly ? { trustedOnly } : {}), ...run.params }, run.opts);
   if (fellBack === undefined) return browser;
   const data = browser.data as RoutineResult | null;
   if (!data) return browser;

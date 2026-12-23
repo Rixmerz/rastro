@@ -6,6 +6,9 @@
 import { z } from 'zod';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type { ActionKind, ActionRecord, LocatorBundle, RequestRecord } from '../core/types.ts';
+import { toNavigableUrl } from '../core/target.ts';
+import { isSensitiveFieldName } from '../security/redact.ts';
+import { isCredentialField, plainWords } from './credentials.ts';
 import { parseRequestPattern, pathnameOf } from './request-pattern.ts';
 
 export { matchesRequestPattern, parseRequestPattern, type RequestPattern } from './request-pattern.ts';
@@ -48,24 +51,55 @@ export interface CaptureSpec {
   pages?: number;
 }
 
+/** How the question a step opens (confirm, prompt, leave page) is answered; `accept` with a text fills a prompt. */
+export type DialogStep = 'accept' | 'dismiss' | { accept: string };
+export type MouseButton = 'left' | 'right' | 'middle';
+export type Modifier = 'Alt' | 'Control' | 'Meta' | 'Shift';
+
+/** What any step that acts can also say. */
+interface Acts {
+  expect?: Expect;
+  dialog?: DialogStep;
+}
+interface Presses extends Acts {
+  button?: MouseButton;
+  modifiers?: Modifier[];
+}
+
+export interface WaitSpec {
+  text?: string;
+  /** Text that has to go away. */
+  gone?: string;
+  url?: string;
+  /** Until the download the last action started has ended. */
+  download?: true;
+  ms?: number;
+}
+
 export type FlowStep = StepBase &
   (
-    | { open: string }
-    | { goto: string }
-    | { back: true }
-    | { forward: true }
-    | { reload: true }
-    | { click: Target; expect?: Expect }
-    | { dblclick: Target; expect?: Expect }
-    | { hover: Target; expect?: Expect }
-    | { check: Target; expect?: Expect }
-    | { uncheck: Target; expect?: Expect }
-    | { fill: Target; value: string; expect?: Expect }
-    | { type: Target; value: string; expect?: Expect }
-    | { select: Target; value: string; expect?: Expect }
-    | { upload: Target; value: string; expect?: Expect }
-    | { press: string; target?: Target; expect?: Expect }
-    | { wait: { text?: string; url?: string; ms?: number } }
+    | ({ open: string } & Acts)
+    | ({ goto: string } & Acts)
+    | ({ back: true } & Acts)
+    | ({ forward: true } & Acts)
+    | ({ reload: true } & Acts)
+    | ({ click: Target } & Presses)
+    | ({ dblclick: Target } & Presses)
+    | ({ hover: Target } & Acts)
+    | ({ check: Target } & Acts)
+    | ({ uncheck: Target } & Acts)
+    | ({ fill: Target; value: string } & Acts)
+    | ({ type: Target; value: string } & Acts)
+    /** The option goes by its text; `by: value` says it is the option's value (what a DevTools recording keeps). */
+    | ({ select: Target; value?: string; values?: string[]; by?: 'value' } & Acts)
+    | ({ upload: Target; value?: string; values?: string[] } & Acts)
+    | ({ press: string; target?: Target } & Acts)
+    | ({ drag: Target; to: Target } & Acts)
+    /** A direction, a place (`50%`) or `into view`, which needs a target. */
+    | ({ scroll: string; target?: Target; until?: string } & Acts)
+    /** Goes on in the newest tab of the run whose address fits. */
+    | { tab: { url: string } }
+    | { wait: WaitSpec }
     | { assert: Condition }
     | { if: Condition; then: FlowStep[]; else?: FlowStep[] }
     | { read: ReadSpec }
@@ -108,6 +142,9 @@ export interface Flow {
   name: string;
   tool?: ToolManifest;
   params?: Record<string, FlowParam>;
+  /** What a captcha, a one-time code or a bot wall does to a run. Stops it
+   * unless the flow says it deals with the page itself. */
+  onBlocked?: 'stop' | 'continue';
   steps: FlowStep[];
 }
 
@@ -127,15 +164,19 @@ export type StepKind =
   | 'select'
   | 'upload'
   | 'press'
+  | 'drag'
+  | 'scroll'
+  | 'tab'
   | 'wait'
   | 'assert'
   | 'if'
   | 'read'
   | 'capture';
 
-const STEP_KINDS: readonly StepKind[] = [
+export const STEP_KINDS: readonly StepKind[] = [
   'open', 'goto', 'back', 'forward', 'reload', 'click', 'dblclick', 'hover', 'check',
-  'uncheck', 'fill', 'type', 'select', 'upload', 'press', 'wait', 'assert', 'if', 'read', 'capture',
+  'uncheck', 'fill', 'type', 'select', 'upload', 'press',
+  'drag', 'scroll', 'tab', 'wait', 'assert', 'if', 'read', 'capture',
 ];
 
 export function stepKind(step: FlowStep): StepKind {
@@ -158,6 +199,7 @@ const targetSchema = z.strictObject({
   text: z.string().optional(),
   testId: z.string().optional(),
   id: z.string().optional(),
+  row: z.string().optional(),
   label: z.string().optional(),
   placeholder: z.string().optional(),
   css: z.string().optional(),
@@ -179,8 +221,16 @@ const conditionSchema = z.strictObject({
 
 const waitSchema = z.strictObject({
   text: z.string().optional(),
+  gone: z.string().optional(),
   url: z.string().optional(),
+  download: z.literal(true).optional(),
   ms: z.number().optional(),
+});
+
+const actsSchema = z.object({
+  dialog: z.union([z.enum(['accept', 'dismiss']), z.strictObject({ accept: z.string() })]).optional(),
+  button: z.enum(['left', 'right', 'middle']).optional(),
+  modifiers: z.array(z.enum(['Alt', 'Control', 'Meta', 'Shift'])).min(1).optional(),
 });
 
 const paramSchema = z.strictObject({
@@ -288,17 +338,44 @@ function parseCondition(raw: unknown, path: string): Condition {
   if (text === undefined && url === undefined && request === undefined) {
     throw new Error(`${path}: condition needs text, url or request`);
   }
+  if (request !== undefined) {
+    try {
+      parseRequestPattern(request);
+    } catch (err) {
+      throw new Error(`${path}.request: ${(err as Error).message}`, { cause: err });
+    }
+  }
   return parsed.data;
 }
 
-function parseWait(raw: unknown, path: string): { text?: string; url?: string; ms?: number } {
+function parseWait(raw: unknown, path: string): WaitSpec {
   const obj = requireObject(raw, path);
   const parsed = waitSchema.safeParse(obj);
   if (!parsed.success) throw new Error(`${path}: invalid wait (${parsed.error.issues[0]?.message ?? 'invalid'})`);
-  if (parsed.data.text === undefined && parsed.data.url === undefined && parsed.data.ms === undefined) {
-    throw new Error(`${path}: wait needs text, url or ms`);
+  if (Object.values(parsed.data).every((v) => v === undefined)) {
+    throw new Error(`${path}: wait needs text, gone, url, download or ms`);
   }
   return parsed.data;
+}
+
+/** One option or file as `value`, several as `values`. */
+function parseValues(obj: Record<string, unknown>, path: string): { value: string } | { values: string[] } {
+  if (obj['values'] === undefined) return { value: parseStringValue(obj['value'], `${path}.value`) };
+  if (obj['value'] !== undefined) throw new Error(`${path}: give value or values, not both`);
+  if (!Array.isArray(obj['values']) || obj['values'].length === 0) throw new Error(`${path}.values: expected a list of strings`);
+  return { values: obj['values'].map((v, i) => parseStringValue(v, `${path}.values[${i}]`)) };
+}
+
+export const INTO_VIEW = 'into view';
+
+function parseScrollStep(obj: Record<string, unknown>, path: string): FlowStep {
+  const scroll = parseStringValue(obj['scroll'], `${path}.scroll`);
+  if (scroll !== INTO_VIEW && !/^(?:up|down|left|right|top|bottom|\d{1,3}(?:\.\d+)?%)$/.test(scroll)) throw new Error(`${path}.scroll: expected up, down, left, right, top, bottom, a place like 50% or "${INTO_VIEW}"`);
+  const target = obj['target'] === undefined ? undefined : parseTarget(obj['target'], `${path}.target`);
+  const until = obj['until'] === undefined ? undefined : parseStringValue(obj['until'], `${path}.until`);
+  if (scroll === INTO_VIEW && target === undefined) throw new Error(`${path}.scroll: "${INTO_VIEW}" needs a target`);
+  if (scroll === INTO_VIEW && until !== undefined) throw new Error(`${path}.until: goes with a direction, not with "${INTO_VIEW}"`);
+  return { scroll, ...(target ? { target } : {}), ...(until === undefined ? {} : { until }) };
 }
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -354,10 +431,24 @@ function detectKind(obj: Record<string, unknown>, path: string): StepKind {
   return present[0]!;
 }
 
+const ACTS = ['dialog', 'expect'];
+/** Fields a step takes besides its kind, `id` and `note`. */
+const STEP_FIELDS: Record<StepKind, readonly string[]> = {
+  open: ACTS, goto: ACTS, back: ACTS, forward: ACTS, reload: ACTS,
+  click: ['button', 'modifiers', ...ACTS], dblclick: ['button', 'modifiers', ...ACTS], hover: ACTS, check: ACTS, uncheck: ACTS,
+  fill: ['value', ...ACTS], type: ['value', ...ACTS], select: ['value', 'values', 'by', ...ACTS], upload: ['value', 'values', ...ACTS],
+  press: ['target', ...ACTS], drag: ['to', ...ACTS], scroll: ['target', 'until', ...ACTS], tab: [], wait: [], assert: [], if: ['then', 'else'], read: ['as'], capture: ['as'],
+};
+
 function parseStep(raw: unknown, path: string): FlowStep {
   const obj = requireObject(raw, path);
   const kind = detectKind(obj, path);
   const stepPath = `${path}.${kind}`;
+
+  // A misspelt `expect` would be a check that never runs.
+  const fields = STEP_FIELDS[kind];
+  const unknown = Object.keys(obj).find((key) => key !== kind && key !== 'id' && key !== 'note' && key !== 'as' && !fields.includes(key));
+  if (unknown !== undefined) throw new Error(`${path}: a ${kind} step has no ${unknown} (it takes ${[...fields, 'id', 'note'].join(', ')})`);
 
   let step: FlowStep;
   switch (kind) {
@@ -398,11 +489,27 @@ function parseStep(raw: unknown, path: string): FlowStep {
       step = { type: parseTarget(obj['type'], stepPath), value: parseStringValue(obj['value'], `${path}.value`) };
       break;
     case 'select':
-      step = { select: parseTarget(obj['select'], stepPath), value: parseStringValue(obj['value'], `${path}.value`) };
+      step = { select: parseTarget(obj['select'], stepPath), ...parseValues(obj, path) };
+      if (obj['by'] !== undefined) {
+        if (obj['by'] !== 'value') throw new Error(`${path}.by: expected value`);
+        step.by = 'value';
+      }
       break;
     case 'upload':
-      step = { upload: parseTarget(obj['upload'], stepPath), value: parseStringValue(obj['value'], `${path}.value`) };
+      step = { upload: parseTarget(obj['upload'], stepPath), ...parseValues(obj, path) };
       break;
+    case 'drag':
+      step = { drag: parseTarget(obj['drag'], stepPath), to: parseTarget(obj['to'], `${path}.to`) };
+      break;
+    case 'scroll':
+      step = parseScrollStep(obj, path);
+      break;
+    case 'tab': {
+      const spec = requireObject(obj['tab'], stepPath);
+      if (Object.keys(spec).some((k) => k !== 'url')) throw new Error(`${stepPath}: a tab goes by its url alone`);
+      step = { tab: { url: parseStringValue(spec['url'], `${stepPath}.url`) } };
+      break;
+    }
     case 'press': {
       const key = parseStringValue(obj['press'], stepPath);
       const target = obj['target'] !== undefined ? parseTarget(obj['target'], `${path}.target`) : undefined;
@@ -450,6 +557,9 @@ function parseStep(raw: unknown, path: string): FlowStep {
     const expect = parseExpect(obj['expect'], `${path}.expect`);
     if (expect) (step as StepBase & { expect?: Expect }).expect = expect;
   }
+  const acts = actsSchema.safeParse(obj);
+  if (!acts.success) throw new Error(`${path}.${acts.error.issues[0]!.path.join('.')}: ${acts.error.issues[0]!.message}`);
+  for (const [key, value] of Object.entries(acts.data)) if (value !== undefined) (step as unknown as Record<string, unknown>)[key] = value;
   if (obj['id'] !== undefined) step.id = parseStringValue(obj['id'], `${path}.id`);
   if (obj['note'] !== undefined) step.note = parseStringValue(obj['note'], `${path}.note`);
 
@@ -480,6 +590,9 @@ export function parseFlow(text: string): Flow {
     params = parsed.data;
   }
 
+  const onBlocked = obj['onBlocked'];
+  if (onBlocked !== undefined && onBlocked !== 'stop' && onBlocked !== 'continue') throw new Error('onBlocked: expected stop or continue');
+
   const tool = obj['tool'] !== undefined ? parseTool(obj['tool']) : undefined;
 
   const stepsRaw = obj['steps'];
@@ -506,6 +619,7 @@ export function parseFlow(text: string): Flow {
   const flow: Flow = { name: obj['name'], steps };
   if (tool) flow.tool = tool;
   if (params) flow.params = params;
+  if (onBlocked !== undefined) flow.onBlocked = onBlocked;
   return flow;
 }
 
@@ -514,7 +628,7 @@ export function parseFlow(text: string): Flow {
 // ---------------------------------------------------------------------------
 
 // Keys other than the kind key itself, in the order they should appear.
-const REST_KEY_ORDER = ['target', 'value', 'then', 'else', 'expect', 'as', 'id', 'note'] as const;
+const REST_KEY_ORDER = ['target', 'to', 'value', 'values', 'by', 'until', 'button', 'modifiers', 'dialog', 'then', 'else', 'expect', 'as', 'id', 'note'] as const;
 
 function orderStep(step: FlowStep): Record<string, unknown> {
   const raw = step as unknown as Record<string, unknown>;
@@ -532,6 +646,7 @@ export function stringifyFlow(flow: Flow): string {
   const doc: Record<string, unknown> = { name: flow.name };
   if (flow.tool) doc['tool'] = flow.tool;
   if (flow.params) doc['params'] = flow.params;
+  if (flow.onBlocked) doc['onBlocked'] = flow.onBlocked;
   doc['steps'] = flow.steps.map(orderStep);
   return stringifyYaml(doc);
 }
@@ -547,6 +662,22 @@ export function substitute(value: string, params: Record<string, string>): strin
     if (!Object.hasOwn(params, name)) throw new Error(`unknown param ${name}`);
     return params[name]!;
   });
+}
+
+/** Names of the params a text refers to. */
+export function referencedParams(text: string): string[] {
+  return [...text.matchAll(PARAM_PLACEHOLDER)].map((m) => m[1]!);
+}
+
+/** Calls `visit` with every text a step acts on; `note` and `id` are for the reader. */
+export function visitStepTexts(step: FlowStep, visit: (text: string) => void): void {
+  const walk = (node: unknown): void => {
+    if (typeof node === 'string') visit(node);
+    else if (node !== null && typeof node === 'object') Object.values(node).forEach(walk);
+  };
+  const { then, else: otherwise } = step as { then?: FlowStep[]; else?: FlowStep[] };
+  walk(Object.entries(step).filter(([key]) => !['id', 'note', 'then', 'else'].includes(key)).map(([, v]) => v as unknown));
+  for (const inner of [...(then ?? []), ...(otherwise ?? [])]) visitStepTexts(inner, visit);
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +736,7 @@ export function expectationFromEffects(action: ActionRecord, attributed: Request
 }
 
 const INTERACTIVE_KINDS: ReadonlySet<ActionKind> = new Set([
-  'click', 'dblclick', 'hover', 'check', 'uncheck', 'fill', 'type', 'select', 'upload', 'press',
+  'click', 'dblclick', 'hover', 'check', 'uncheck', 'fill', 'type', 'select', 'upload', 'press', 'drag',
 ]);
 
 function withTarget(
@@ -631,26 +762,86 @@ function withPress(key: string, target: Target | undefined, expect: Expect | und
   return step as unknown as FlowStep;
 }
 
-function slugify(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
+/** A param name from a field's label: without accents, and never starting with a digit ("2FA code"). */
+export function paramNameFrom(label: string | undefined): string {
+  const slug = plainWords(label ?? '').replace(/ /g, '_').slice(0, 40).replace(/_+$/, '');
+  return slug === '' || !/^[0-9]/.test(slug) ? slug : `p_${slug}`;
+}
+
+/** Hands out one param per field, under the field's own name. */
+export class ParamNames {
+  readonly params: Record<string, FlowParam> = {};
+  private readonly owner = new Map<string, string>();
+
+  /** `owner` tells two fields with the same label apart. */
+  claim(wanted: string, fallback: string, owner: string, def: FlowParam): string {
+    const base = wanted || fallback;
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? base : `${base}${/\d$/.test(base) ? '_' : ''}${n}`;
+      if (this.owner.has(name) && this.owner.get(name) !== owner) continue;
+      this.owner.set(name, owner);
+      this.params[name] ??= def;
+      return `{{${name}}}`;
+    }
+  }
+}
+
+/** A one-use ticket or a token in an address is a param, not part of the flow. */
+export function addressWithParams(url: string, names: ParamNames): string {
+  const [, head = url, query = '', hash = ''] = /^([^?#]*)(\?[^#]*)?(#.*)?$/.exec(url) ?? [];
+  const hide = (part: string): string =>
+    part.replace(/([?&#])([^=&#]+)=([^&#]+)/g, (all, sep: string, key: string) => {
+      const name = safeDecode(key);
+      if (!isSensitiveFieldName(name) && !/^(?:ticket|code|sig|signature|jwt|auth|key|nonce)$/i.test(name)) return all;
+      return `${sep}${key}=${names.claim(paramNameFrom(name), 'secret', `url:${name}`, { secret: true, description: `the ${name} of the address` })}`;
+    });
+  return head + hide(query) + hide(hash);
+}
+
+function safeDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Text the page wrote with braces of its own ("{{title}}") would read as a param. */
+function withoutBraces(target: Target): Target {
+  const kept = Object.fromEntries(Object.entries(target).filter(([, v]) => !String(v).includes('{{'))) as Target;
+  return LOCATOR_FIELDS.some((f) => kept[f] !== undefined) ? kept : target;
+}
+
+export interface ToFlowOptions {
+  /** Whether a text carries a secret this session knows about. */
+  exposes?: (text: string) => boolean;
 }
 
 export function actionsToFlow(
   name: string,
   actions: ActionRecord[],
   attributedByAction: Map<number, RequestRecord[]>,
+  opts: ToFlowOptions = {},
 ): Flow {
-  const params: Record<string, FlowParam> = {};
+  const names = new ParamNames();
+  const exposes = opts.exposes ?? ((): boolean => false);
   const steps: FlowStep[] = [];
-  let secretCounter = 0;
-  let uploadCounter = 0;
   let stepIndex = 0;
 
+  const targetOf = (action: ActionRecord): Target => {
+    const target = withoutBraces(action.target!);
+    const clean = Object.fromEntries(Object.entries(target).filter(([, v]) => !exposes(String(v)))) as Target;
+    return LOCATOR_FIELDS.some((f) => clean[f] !== undefined) ? clean : target;
+  };
+
+  let tabId = actions.find((a) => a.error === undefined)?.tabId;
   for (const action of actions) {
     if (action.error !== undefined) continue;
+    if (action.tabId !== tabId) {
+      // Its number says nothing in another run: a tab goes by what it shows.
+      tabId = action.tabId;
+      if (/^https?:/.test(action.urlBefore)) steps.push({ tab: { url: generalizeIds(pathnameOf(action.urlBefore), '') }, id: `s${++stepIndex}` });
+    }
 
     const expect = INTERACTIVE_KINDS.has(action.kind)
       ? expectationFromEffects(action, attributedByAction.get(action.id) ?? [])
@@ -660,13 +851,16 @@ export function actionsToFlow(
 
     switch (action.kind) {
       case 'open':
-        step = { open: action.value ?? action.urlAfter ?? action.urlBefore };
+        step = { open: addressWithParams(action.value ?? action.urlAfter ?? action.urlBefore, names) };
         break;
       case 'goto':
-        step = { goto: action.value ?? action.urlAfter ?? action.urlBefore };
+        step = { goto: addressWithParams(action.value ?? action.urlAfter ?? action.urlBefore, names) };
         break;
       case 'back':
         step = { back: true };
+        break;
+      case 'forward':
+        step = { forward: true };
         break;
       case 'reload':
         step = { reload: true };
@@ -676,53 +870,79 @@ export function actionsToFlow(
       case 'hover':
       case 'check':
       case 'uncheck':
-        if (action.target) step = withTarget(action.kind, action.target, expect);
+        if (!action.target) break;
+        step = withTarget(action.kind, targetOf(action), expect);
+        if (action.button) (step as Presses).button = action.button;
+        if (action.modifiers?.length) (step as Presses).modifiers = action.modifiers;
+        break;
+      case 'drag':
+        if (action.target && action.to) step = { drag: targetOf(action), to: withoutBraces(action.to), ...(expect ? { expect } : {}) };
+        break;
+      case 'scroll':
+        // No expectations: how many pages a feed loads on the way changes from day to day.
+        step = {
+          scroll: action.value?.trim().toLowerCase() ?? (action.target && action.until === undefined ? INTO_VIEW : 'down'),
+          ...(action.target ? { target: targetOf(action) } : {}),
+          ...(action.until === undefined ? {} : { until: action.until }),
+        };
         break;
       case 'fill':
       case 'type':
       case 'select': {
         if (!action.target) break;
-        let value = action.value ?? '';
-        if (action.secret) {
-          const base = action.target.label ?? action.target.name;
-          const slug = base ? slugify(base) : '';
-          // A slug can start with a digit (a label like "2FA code"), which
-          // isn't a valid identifier — parseFlow's PARAM_NAME_RE would then
-          // reject the very flow this just generated.
-          const paramName = (slug && !/^[0-9]/.test(slug) ? slug : slug ? `p_${slug}` : '') || `secret${++secretCounter}`;
-          params[paramName] = action.vault === undefined ? { secret: true } : { secret: true, from: `secret:${action.vault}` };
-          value = `{{${paramName}}}`;
+        const target = targetOf(action);
+        const label = paramNameFrom(target.label ?? target.name ?? target.placeholder);
+        const owner = target.css ?? label;
+        if (action.values && !action.secret) {
+          const values = action.values.map((v) => (exposes(v) ? names.claim(label, 'secret', `${owner}:${v}`, { secret: true }) : v));
+          step = { select: target, values, ...(expect ? { expect } : {}) };
+          break;
         }
-        step = withValue(action.kind, action.target, value, expect);
+        let value = action.value ?? '';
+        const typed = action.kind !== 'select';
+        if (action.secret || exposes(value) || (typed && value !== '' && isCredentialField(target))) {
+          // One the keyring typed is asked of the keyring again.
+          const { vault } = action;
+          value = names.claim(label, 'secret', vault === undefined ? owner : `${owner}:secret:${vault}`, vault === undefined ? { secret: true } : { secret: true, from: `secret:${vault}` });
+        }
+        // Braces somebody typed are text, and only a param can carry them as text.
+        else if (value.includes('{{')) value = names.claim(label, 'text', owner, { default: value });
+        step = withValue(action.kind, target, value, expect);
         break;
       }
       case 'upload': {
         if (!action.target) break;
-        // The recording holds the file's *name*, never its path — a page is
-        // only ever shown `C:\fakepath\<name>`. So the path becomes a
-        // parameter the caller supplies, and the recorded name survives as the
-        // parameter's description so they know what was originally attached.
-        const paramName = `archivo${uploadCounter === 0 ? '' : String(uploadCounter + 1)}`;
-        uploadCounter += 1;
-        const recorded = action.value ?? '';
-        params[paramName] = recorded ? { description: `recorded as ${recorded}` } : {};
-        step = withValue('upload', action.target, `{{${paramName}}}`, expect);
+        // A recording holds the file's *name* — a page is only ever shown
+        // `C:\fakepath\<name>` — and an agent's upload the path on this
+        // machine, which is nobody else's business. Either way the path becomes
+        // a parameter the caller supplies, and the name survives as its
+        // description so they know what was originally attached.
+        const files = (action.values ?? [action.value ?? '']).map((path, i) => {
+          const recorded = path.split(/[\\/]/).at(-1)!;
+          return names.claim('file', 'file', `upload:${action.id}:${i}`, recorded ? { type: 'path', description: `recorded as ${recorded}` } : { type: 'path' });
+        });
+        step = files.length === 1 ? withValue('upload', targetOf(action), files[0]!, expect) : { upload: targetOf(action), values: files, ...(expect ? { expect } : {}) };
         break;
       }
       case 'press':
-        step = withPress(action.value ?? '', action.target, expect);
+        step = withPress(action.value ?? '', action.target ? targetOf(action) : undefined, expect);
         break;
       default:
-        // forward, scroll, submit and replay have no flow-step equivalent.
+        // submit and replay have no flow-step equivalent.
         break;
     }
 
     if (!step) continue;
+    if (action.dialog) {
+      const { action: answer, text } = action.dialog;
+      const secret = text !== undefined && (text.includes('•••') || exposes(text));
+      (step as Acts).dialog = text === undefined || answer === 'dismiss' ? answer : { accept: secret ? names.claim('answer', 'answer', `dialog:${action.id}`, { secret: true }) : text };
+    }
     step.id = `s${++stepIndex}`;
     steps.push(step);
   }
 
-  return Object.keys(params).length > 0 ? { name, params, steps } : { name, steps };
+  return Object.keys(names.params).length > 0 ? { name, params: names.params, steps } : { name, steps };
 }
 
 /** Hosts of a flow's own navigations: the default write allowlist of a
@@ -736,7 +956,7 @@ export function navigationHosts(steps: FlowStep[], values: Record<string, string
       const kind = stepKind(step);
       if (kind === 'open' || kind === 'goto') {
         try {
-          hosts.add(new URL(substitute(raw[kind] as string, values)).hostname);
+          hosts.add(new URL(toNavigableUrl(substitute(raw[kind] as string, values))).hostname);
         } catch {
           // an unsubstitutable or malformed URL fails on the step itself.
         }

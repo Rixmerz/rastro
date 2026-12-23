@@ -47,6 +47,14 @@ export function storedEntry(from: string): string {
   return entry;
 }
 
+/** `fill e6 secret:<name>`, the short way to say `from`: the name is a reference
+ * wherever it is typed, never the text a password field gets. */
+export function withStored(p: ActParams): ActParams {
+  if ((p.kind !== 'fill' && p.kind !== 'type') || p.value === undefined || p.from !== undefined || parseSecretRef(p.value) === null) return p;
+  const { value, ...rest } = p;
+  return { ...rest, from: value };
+}
+
 const NEEDS_VALUE: Partial<Record<ActKind, string>> = {
   fill: 'a value',
   type: 'a text',
