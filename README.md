@@ -153,8 +153,8 @@ policy file and what the guard cannot see.
 ## How it is measured
 
 Every change runs a table of actions with a known result, a table of ways to send
-a write, a table of outputs that could show a secret, and fifteen tasks done by a
-real MCP client. What counts in each is what the test server received. `pnpm
+a write, a table of outputs that could show a secret, and six tasks done by a real
+MCP client. What counts in each is what the test server received. `pnpm
 evals` prints the calls and the tokens. With a model and a key, `pnpm evals:model`
 compares Rastro with any other MCP browser server.
 

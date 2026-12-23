@@ -101,7 +101,7 @@ const SCENARIOS: Record<string, Scenario> = {
     expect(view.text).not.toContain('what grade did I get');
     const read = await a.call('rastro_read');
     expect(read.text).toContain('what grade did I get in EV.2?');
-    const found = await a.call('rastro_read', { find: 'Saludos' });
+    const found = await a.call('rastro_read', { find: 'Regards' });
     expect(found.text).toContain('Nicol');
   },
 
