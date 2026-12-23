@@ -153,7 +153,9 @@ function walk(node: AriaNode, state: WalkState, out: ViewItem[], extra?: ExtraCo
   const pointer = node.ref !== undefined && !INTERACTIVE_ROLES.has(node.role) && node.cursor === 'pointer';
   const holdsControls = hasControl(node, extra);
   // A pointer cursor on an element with no role is how most home-made controls look.
-  const homemade = known !== undefined || (state.clickables && pointer && !holdsControls);
+  // One that holds controls is a row or a card: shown as what groups them.
+  const pressable = pointer || known?.role === 'clickable';
+  const homemade = (known !== undefined && known.role !== 'clickable') || (state.clickables && pressable && !holdsControls);
   if (node.ref !== undefined && (INTERACTIVE_ROLES.has(node.role) || homemade)) {
     const item: ViewItem = { ref: node.ref, role: homemade ? (known?.role ?? 'clickable') : node.role, name: nameOf(node), region: state.region };
     if (node.url !== undefined) item.url = node.url;
@@ -174,13 +176,13 @@ function walk(node: AriaNode, state: WalkState, out: ViewItem[], extra?: ExtraCo
     if (state.row !== undefined) item.row = state.row;
     out.push(item);
   }
-  const next: WalkState = { ...state, region: LANDMARK_REGION[node.role] ?? state.region, clickables: state.clickables && !(homemade && known === undefined) };
+  const next: WalkState = { ...state, region: LANDMARK_REGION[node.role] ?? state.region, clickables: state.clickables && !homemade };
   if (LANDMARK_REGION[node.role] !== undefined) delete next.row;
-  if (node.ref !== undefined && holdsControls && (ROW_ROLES.has(node.role) || (state.clickables && pointer))) {
+  if (node.ref !== undefined && holdsControls && (ROW_ROLES.has(node.role) || (state.clickables && pressable))) {
     const text = textOf(node, (n) => (n.ref !== undefined && (INTERACTIVE_ROLES.has(n.role) || (extra?.byRef.has(n.ref) ?? false))));
-    if (text !== '' || pointer) {
+    if (text !== '' || pressable) {
       next.row = { text };
-      if (state.clickables && pointer) next.row.ref = node.ref;
+      if (state.clickables && pressable) next.row.ref = node.ref;
     }
   }
   for (const child of node.children ?? []) {

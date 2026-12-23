@@ -12,7 +12,7 @@ import { interactiveItems, INTERACTIVE_ROLES, LANDMARK_REGION, nameOf, type View
 const MAX_CONTROLS = 80;
 const MAX_FRAMES = 8;
 
-export type FoundRole = 'clickable' | 'summary' | 'editor' | 'checkbox' | 'radio';
+export type FoundRole = 'clickable' | 'summary' | 'editor' | 'draggable' | 'checkbox' | 'radio';
 
 interface FoundInPage {
   /** CSS path from its document, or from its shadow root after each ` >> `. */
@@ -59,7 +59,7 @@ export class ExtraRefs {
     if (extra === undefined || extra.frame.isDetached()) return null;
     const locator = extra.frame.locator(extra.path);
     if ((await locator.count()) !== 1) return null;
-    const text = await locator.evaluate((el) => ((el as HTMLElement).innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim());
+    const text = await locator.evaluate((el) => el.getAttribute('aria-label')?.trim() || ((el as HTMLElement).innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim());
     return squash(text) === squash(extra.text) || extra.role === 'editor' ? locator : null;
   }
 }
@@ -99,7 +99,7 @@ function scanInPage(max: number): FoundInPage[] {
     }
     return 'page';
   };
-  const textOf = (el: Element): string => ((el as HTMLElement).innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim();
+  const textOf = (el: Element): string => el.getAttribute('aria-label')?.trim() || ((el as HTMLElement).innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim();
   const visible = (el: Element): boolean => {
     const box = el.getBoundingClientRect();
     return box.width > 0 && box.height > 0 && getComputedStyle(el).visibility !== 'hidden';
@@ -114,7 +114,7 @@ function scanInPage(max: number): FoundInPage[] {
     if (el.hasAttribute('onclick') || el.hasAttribute('data-action')) return true;
     const own = getComputedStyle(el);
     const text = textOf(el);
-    return text !== '' && text.length <= 40 && el.children.length === 0 && own.display !== 'inline' && own.borderTopStyle !== 'none' && own.borderTopWidth !== '0px';
+    return text !== '' && text.length <= 40 && el.children.length === 0 && own.display !== 'inline' && !own.display.startsWith('table') && own.borderTopStyle !== 'none' && own.borderTopWidth !== '0px';
   };
   const visit = (root: Document | ShadowRoot): void => {
     for (const el of Array.from(root.querySelectorAll('*'))) {
@@ -136,6 +136,10 @@ function scanInPage(max: number): FoundInPage[] {
           add(el, control.type, { checked: control.checked });
           continue;
         }
+      }
+      if (el.getAttribute('draggable') === 'true' && !el.matches(NATIVE) && visible(el)) {
+        add(el, 'draggable');
+        continue;
       }
       if (getComputedStyle(el).cursor !== 'pointer' || el.matches(NATIVE) || el.closest(NATIVE) !== null) continue;
       if (tag === 'label' && (el as HTMLLabelElement).control !== null && (el as HTMLLabelElement).control!.checkVisibility()) continue;

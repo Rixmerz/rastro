@@ -58,6 +58,7 @@ import { detectBlocked } from './blocked.ts';
 import { VERSION } from '../version.ts';
 import { FlowController } from './flows.ts';
 import { assertInsideDirs } from '../security/sandbox.ts';
+import { parseSecretRef, secretGet } from '../security/vault.ts';
 import { readText, type ReadOptions } from '../perception/read.ts';
 import { CookieJar } from '../link/jar.ts';
 import { linkFlow } from './link.ts';
@@ -85,6 +86,10 @@ const OpenParamsSchema = z.object({
   profile: z.string().optional(),
   viewport: z.string().optional(),
   mobile: z.boolean().optional(),
+  /** `latitude,longitude` for the pages that ask where the browser is. */
+  geolocation: z.string().optional(),
+  /** `user:password` or `user:secret:<name>`, for the origin of `url` alone. */
+  httpAuth: z.string().optional(),
 });
 
 const ViewportParamsSchema = z.object({
@@ -211,6 +216,14 @@ function detailInPage(el: Element): {
   };
 }
 
+export function parseGeolocation(value: string): { latitude: number; longitude: number } {
+  const [latitude = NaN, longitude = NaN, ...more] = value.split(',').map((n) => (n.trim() === '' ? NaN : Number(n)));
+  if (more.length > 0 || !(Math.abs(latitude) <= 90) || !(Math.abs(longitude) <= 180)) {
+    throw new RastroError(`geolocation takes latitude,longitude (got ${quote(value, 40)})`, 'like -12.05,-77.04');
+  }
+  return { latitude, longitude };
+}
+
 /** R6: pure so a timed-out quiet window is testable without a real page. */
 export function withWindowCutNote(text: string, timedOut: boolean, maxWindowMs: number): string {
   return timedOut ? `${text} · window cut at ${maxWindowMs}ms` : text;
@@ -305,6 +318,7 @@ export class EngineCore implements Engine {
    * without it, and whether it is still going. */
   private readonly downloads = new Map<number, { running: boolean; lateFor?: number; endedAt?: number }>();
   private readonly downloadUrls = new Set<string>();
+  private actionRunning = false;
   private readonly secretsFile: string;
 
   private constructor(paths: SessionPaths) {
@@ -539,9 +553,11 @@ export class EngineCore implements Engine {
           },
           onDownloadStart: (tabId, key, filename, url) => {
             this.recorder.markActivity();
-            this.downloads.set(key, { running: true });
+            // One the server took its time to answer starts after its action.
+            const late = this.actionRunning ? undefined : this.store.lastAction()?.id;
+            this.downloads.set(key, { running: true, ...(late === undefined ? {} : { lateFor: late }) });
             this.downloadUrls.add(url);
-            this.store.addEvent({ t: this.now(), type: 'download_start', actionId: null, bucket: null, tabId, requestId: null, data: { key, filename, url } });
+            this.store.addEvent({ t: this.now(), type: 'download_start', actionId: late ?? null, bucket: late === undefined ? null : 'attributed', tabId, requestId: null, data: { key, filename, url } });
           },
           onDownload: (tabId, key, file) => {
             const lateFor = this.downloads.get(key)?.lateFor;
@@ -606,6 +622,19 @@ export class EngineCore implements Engine {
       await this.session!.setEmulation(parseViewport(params.viewport ?? 'mobile', { mobile: params.mobile }));
     }
     const url = params.url === undefined ? undefined : toNavigableUrl(params.url);
+    if (params.geolocation !== undefined) await this.session!.setGeolocation(parseGeolocation(params.geolocation));
+    if (params.httpAuth !== undefined) {
+      const at = url ?? page.url();
+      if (!/^https?:/.test(at)) throw new RastroError('--http-auth needs the address it is for', 'rastro open <url> --http-auth user:secret:name');
+      const colon = params.httpAuth.indexOf(':');
+      if (colon < 1) throw new RastroError('--http-auth takes user:password', 'or user:secret:<name> for one stored with rastro secret set');
+      const given = params.httpAuth.slice(colon + 1);
+      const stored = parseSecretRef(given);
+      const password = stored === null ? given : secretGet(stored);
+      if (password === null) throw new RastroError(`no secret ${stored!}`, `rastro secret set ${stored!}`);
+      this.secrets.add(password);
+      await this.session!.setHttpAuth({ username: params.httpAuth.slice(0, colon), password, origin: new URL(at).origin });
+    }
     const result: RpcResult = url
       ? await this.runAction({
           kind: 'open',
@@ -834,6 +863,28 @@ export class EngineCore implements Engine {
    * than through the source-'agent' RPC methods above. */
   async runAction(input: RunActionInput): Promise<RpcResult> {
     const page = await this.ensureAlive();
+    this.actionRunning = true;
+    try {
+      return await this.runActionOn(page, input);
+    } finally {
+      this.actionRunning = false;
+      this.claimDownloads();
+    }
+  }
+
+  /** One that started after its action's summary was made still belongs to it. */
+  private claimDownloads(): void {
+    const id = this.store.lastAction()?.id;
+    if (id === undefined) return;
+    for (const [key, download] of this.downloads) {
+      if (!download.running || download.lateFor !== undefined) continue;
+      download.lateFor = id;
+      const started = this.store.events({ since: this.store.lastAction()!.t0 }).filter((e) => e.type === 'download_start' && e.data['key'] === key);
+      this.store.setEventAttribution(started.map((e) => e.id), id, 'attributed');
+    }
+  }
+
+  private async runActionOn(page: Page, input: RunActionInput): Promise<RpcResult> {
     const news = this.drainNotices();
     const session = this.requireSession();
     const tabId = session.activeTabId;
@@ -847,6 +898,8 @@ export class EngineCore implements Engine {
     const id = this.store.nextActionId();
     const t0 = this.now();
     const urlBefore = page.url();
+    // Counted before the snapshot, which waits while a person has one open.
+    const dialogsBefore = session.seenDialogs.length;
 
     const beforeTree = await this.takeTree(page);
     // S3: snapshots are at-rest data; mask before storing, not before use —
@@ -877,7 +930,6 @@ export class EngineCore implements Engine {
 
     // An armed answer is for one action, used or not: left for later it would
     // answer a question nobody has seen.
-    const dialogsBefore = session.seenDialogs.length;
     session.dialogAnswer = input.dialog ?? this.armedDialog;
     this.armedDialog = undefined;
 
@@ -1006,7 +1058,8 @@ export class EngineCore implements Engine {
     }
 
     // What is attributed already is an earlier action's download that ended now.
-    const inWindowEvents = this.store.events({ since: t0, until: t1 }).filter((e) => e.actionId === null || e.actionId === id);
+    // A download that started while the page was being read is of this action too.
+    const inWindowEvents = this.store.events({ since: t0 }).filter((e) => (e.actionId === null || e.actionId === id) && (e.t <= t1 || e.type === 'download_start'));
     const eventBuckets = new Map<number, EventBucket>();
     for (const ev of inWindowEvents) {
       // R7: a request/response/redirect/... event takes its request's own

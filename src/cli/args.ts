@@ -78,7 +78,7 @@ export interface Dispatch {
 }
 
 export const USAGE: Record<string, string> = {
-  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--dialogs accept|dismiss] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile]',
+  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--dialogs accept|dismiss] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile] [--geolocation lat,lon] [--http-auth user:secret:name]',
   goto: 'rastro goto <url|host|file>',
   viewport: 'rastro viewport [WxH|mobile|tablet|desktop] [--mobile] [--scale n]',
   back: 'rastro back',
@@ -88,7 +88,7 @@ export const USAGE: Record<string, string> = {
   read: 'rastro read [region|ref] [--find text] [--max n]',
   act: 'rastro act <ref> <click|dblclick|fill|clear|type|press|select|check|uncheck|hover|scroll|upload|drag> [value] (same as rastro <kind> <ref> [value])',
   click: 'rastro click <ref>|--text "exact text" [--button right|middle] [--modifiers Control,Shift] [--dialog accept|dismiss] [--dialog-text t]',
-  fill: 'rastro fill <ref> <value> [--secret] | rastro fill <ref>=<value> <ref>=<value>... [--submit ref | --press Enter] [--secret] [--dialog accept|dismiss]',
+  fill: 'rastro fill <ref>|--text label <value> [--secret] | rastro fill <ref>=<value> <ref>=<value>... [--submit ref | --press Enter] [--secret] [--dialog accept|dismiss]',
   clear: 'rastro clear <ref>',
   type: 'rastro type <ref> <text> [--secret]',
   press: 'rastro press [ref] <key> (Enter, Escape, Control+k...)',
@@ -99,7 +99,7 @@ export const USAGE: Record<string, string> = {
   dblclick: 'rastro dblclick <ref>|--text "exact text" [--button right|middle] [--modifiers Control,Shift]',
   scroll: 'rastro scroll [ref] [up|down|left|right|top|bottom|50%] [--until text]',
   upload: 'rastro upload <ref> <file> [file...]',
-  drag: 'rastro drag <ref> <target ref>',
+  drag: 'rastro drag <ref> <target ref|"text">',
   wait: 'rastro wait <text> | --gone text | --url /path/* | --ref e5 | --download | --ms n [--timeout-ms n]',
   dialog: 'rastro dialog [accept [text] | dismiss] (answers what the next action asks)',
   steps: 'rastro steps "click e5" "wait Done" "read main" [--keep-going]',

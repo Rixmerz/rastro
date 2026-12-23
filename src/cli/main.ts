@@ -69,6 +69,8 @@ function dispatch(command: string, argv: string[]): Dispatch {
         profile: { type: 'string' },
         viewport: { type: 'string' },
         mobile: { type: 'boolean' },
+        geolocation: { type: 'string' },
+        'http-auth': { type: 'string' },
       });
       atMost(positionals, 1, 'open', 'one address');
       return {
@@ -86,6 +88,8 @@ function dispatch(command: string, argv: string[]): Dispatch {
           profile: str(values.profile),
           viewport: str(values.viewport),
           mobile: bool(values.mobile),
+          geolocation: str(values.geolocation),
+          httpAuth: str(values['http-auth']),
         },
       };
     }

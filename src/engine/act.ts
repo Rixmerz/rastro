@@ -25,7 +25,7 @@ export const ActParamsSchema = z.object({
   value: z.string().optional(),
   /** Several options of a multiple select, or several files. */
   values: z.array(z.string()).min(1).optional(),
-  /** Where a drag ends. */
+  /** Where a drag ends: a ref, or the exact text of something there. */
   to: z.string().optional(),
   /** Scroll until this text is on the page. */
   until: z.string().min(1).optional(),
@@ -273,6 +273,8 @@ function sayScroll(out: ScrollOutcome, step: ScrollStep): string {
   return `did not move: ${out.what} ${end}${place}`;
 }
 
+const SCROLL_UNTIL_MS = 40_000;
+
 async function scroll(page: Page, locator: Locator | undefined, params: ActParams, timeout: number): Promise<string> {
   if (params.value === undefined && params.until === undefined && locator !== undefined) {
     const before = await locator.evaluate((el: Element) => el.getBoundingClientRect().top);
@@ -290,7 +292,10 @@ async function scroll(page: Page, locator: Locator | undefined, params: ActParam
     return sayScroll(out, step);
   }
 
-  const deadline = Date.now() + timeout;
+  // Each turn makes progress, so this is not the session's time for a page that
+  // does not answer: a list of thousands takes its while.
+  const budget = Math.max(timeout, SCROLL_UNTIL_MS);
+  const deadline = Date.now() + budget;
   let turns = 0;
   let stuck = 0;
   for (;;) {
@@ -298,7 +303,7 @@ async function scroll(page: Page, locator: Locator | undefined, params: ActParam
       await page.getByText(params.until).filter({ visible: true }).first().scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => undefined);
       return `${quote(params.until)} is there after ${String(turns)} ${turns === 1 ? 'screen' : 'screens'}`;
     }
-    if (Date.now() >= deadline) throw new RastroError(`scrolled ${String(turns)} screens in ${String(Math.round(timeout / 1000))}s without finding ${quote(params.until)}`, 'go on with the same command, or jump: rastro scroll 50%');
+    if (Date.now() >= deadline) throw new RastroError(`scrolled ${String(turns)} screens in ${String(Math.round(budget / 1000))}s without finding ${quote(params.until)}`, 'go on with the same command, or jump: rastro scroll 50%');
     const out = await once();
     if (out === null) throw new RastroError(`nothing scrolls here, and ${quote(params.until)} is not on the page`);
     turns += 1;
@@ -440,7 +445,7 @@ export async function performAct(input: PerformInput): Promise<Performed> {
       await upload(page, locator, values, ref, timeout);
       return { note: `attached ${values.map((f) => quote(basename(f), 60)).join(', ')}` };
     case 'drag': {
-      const target = await input.resolve(params.to!);
+      const target = /^(?:(?:f\d+)?e|x)\d+$/.test(params.to!) ? await input.resolve(params.to!) : await locateByText(page, params.to!, 'drag');
       const to = await captureBundle(target).catch(() => undefined);
       const where = (): Promise<string> =>
         locator.evaluate((el: Element) => {

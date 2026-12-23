@@ -8,10 +8,17 @@ import { resolvePath, splitList, toNumber, USAGE, UsageError, type Dispatch } fr
 
 type Values = Record<string, string | boolean | (string | boolean)[] | undefined>;
 
+const NEGATIVE = /^-\.?\d/;
+
 export function sub(argv: string[], options: ParseArgsConfig['options']): { values: Values; positionals: string[] } {
   try {
-    const result = parseArgs({ args: argv, options, allowPositionals: true, strict: true });
-    return { values: result.values, positionals: result.positionals };
+    // `-5` and `-12.05,-77.04` are values, never options: the mark keeps
+    // `parseArgs` from taking them for one.
+    const result = parseArgs({ args: argv.map((a) => (NEGATIVE.test(a) ? `\0${a}` : a)), options, allowPositionals: true, strict: true });
+    const clean = <T>(v: T): T => (typeof v === 'string' ? (v.replace(/^\0/, '') as T) : v);
+    const values: Values = {};
+    for (const [k, v] of Object.entries(result.values as Values)) values[k] = Array.isArray(v) ? v.map(clean) : clean(v);
+    return { values, positionals: result.positionals.map(clean) };
   } catch (err) {
     throw new UsageError(err instanceof Error ? err.message : String(err));
   }
@@ -153,7 +160,7 @@ export function dispatchScroll(argv: string[]): Dispatch {
 
 export function dispatchDrag(argv: string[]): Dispatch {
   const { values, positionals } = sub(argv, DIALOG);
-  if (positionals.length !== 2) fail(`drag takes two refs, what and where (got ${String(positionals.length)})`, 'drag');
+  if (positionals.length !== 2) fail(`drag takes two arguments, what and where (got ${String(positionals.length)})`, 'drag');
   return { method: 'act', params: { ref: positionals[0], kind: 'drag', to: positionals[1], ...dialogOf(values) } };
 }
 

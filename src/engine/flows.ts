@@ -173,6 +173,9 @@ export class FlowController {
     this.recordedIds = [];
     this.framed = 0;
     this.lastHumanActionId = undefined;
+    // Whoever is recording sees the question and answers it; without a window
+    // nobody can, and the session's own policy does.
+    this.core.session!.personAnswers = headed;
     if (params.url) {
       // The initial navigation is "the first action recorded after start"
       // (recordStop's contract): a flow saved from this session needs it to
@@ -206,6 +209,7 @@ export class FlowController {
     // Drain first: gestures made before the stop are still queued behind a quiet-wait.
     await this.captureQueue;
     this.capturing = false;
+    if (this.core.session) this.core.session.personAnswers = false;
 
     const actions = this.recordedIds
       .map((id) => this.core.store.getAction(id))

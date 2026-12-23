@@ -204,6 +204,10 @@ export class Session {
   downloadsStarted = 0;
   /** Set by a flood: why a GET must not be sent, or undefined. */
   denyGet?: (url: string) => string | undefined;
+  /** A person is at the window (`record start`): they answer the dialogs. */
+  personAnswers = false;
+  private geolocation: { latitude: number; longitude: number } | undefined;
+  private httpAuth: { username: string; password: string; origin: string } | undefined;
   /** Screen-size emulation every tab gets, new ones and relaunches included. */
   emulation: Emulation | null = null;
 
@@ -417,6 +421,7 @@ export class Session {
     const opts: SessionOptions = { headed: this.headed, allowWrite: this.allowWrite, dialogs: this.dialogs };
     this.context = await Session.createContext(this.paths, opts);
     this.wireContext();
+    await this.applyAccess();
 
     const initial = this.context.pages()[0] ?? (await this.context.newPage());
     this.registerPage(initial, false);
@@ -428,6 +433,28 @@ export class Session {
     if (opts.allowWrite !== undefined) this.allowWrite = opts.allowWrite;
     if (opts.allowUpload !== undefined) this.uploadDirs = [this.paths.uploads, ...opts.allowUpload];
     if (opts.dialogs !== undefined) this.dialogs = opts.dialogs;
+  }
+
+  /** Where the browser says it is, for the pages that ask. */
+  async setGeolocation(geolocation: { latitude: number; longitude: number }): Promise<void> {
+    this.geolocation = geolocation;
+    await this.applyAccess();
+  }
+
+  /** User and password for a site that asks for them before showing any page.
+   * Only that origin gets them: any other can answer 401 too. */
+  async setHttpAuth(httpAuth: { username: string; password: string; origin: string }): Promise<void> {
+    this.httpAuth = httpAuth;
+    await this.applyAccess();
+  }
+
+  private async applyAccess(): Promise<void> {
+    if (this.geolocation !== undefined) {
+      await this.context.grantPermissions(['geolocation']);
+      await this.context.setGeolocation(this.geolocation);
+    }
+    // Deprecated for tests, which can start another context; a session cannot.
+    if (this.httpAuth !== undefined) await this.context.setHTTPCredentials(this.httpAuth);
   }
 
   /** Sets (or with null, clears) the screen-size emulation on every open tab. */
@@ -493,6 +520,23 @@ export class Session {
     await this.whenWriteGuardReady(page);
     this.recovery = crashed ? 'recovered: page crashed' : 'the last tab was closed: this is a new blank one';
     return page;
+  }
+
+  /** Learns how a person answered a dialog that was left to them. */
+  private async watchAnswer(page: Page, tabId: string, seen: SeenDialog): Promise<void> {
+    try {
+      const client = await page.context().newCDPSession(page);
+      client.once('Page.javascriptDialogClosed', (e) => {
+        if (e.result) seen.handled = 'accepted';
+        if (seen.kind === 'prompt' && e.result) seen.text = e.userInput;
+        this.seenDialogs.push(seen);
+        this.safeHook(() => this.hooks.onDialog(tabId, seen));
+        void client.detach().catch(() => undefined);
+      });
+      await client.send('Page.enable');
+    } catch (err) {
+      console.error('rastro: could not follow a dialog', err);
+    }
   }
 
   /** Reads and clears why the active page had to be replaced, if it was. */
@@ -615,6 +659,10 @@ export class Session {
 
     page.on('dialog', (dialog) => {
       const kind = dialog.type();
+      if (this.personAnswers) {
+        void this.watchAnswer(page, id, { kind, message: dialog.message(), handled: 'dismissed', ...(kind === 'prompt' ? { defaultText: dialog.defaultValue() } : {}) });
+        return;
+      }
       // An alert asks nothing: closing it is all there is to do.
       const answer: DialogAnswer = kind === 'alert' ? { action: 'accept' } : (this.dialogAnswer ?? { action: this.dialogs });
       const accept = answer.action === 'accept';
