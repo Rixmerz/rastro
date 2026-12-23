@@ -111,8 +111,10 @@ describe('in the browser the person has open', () => {
     await attach();
     expect(await click('Save')).toMatch(/blocked/);
     expect(await click('Save inside')).toMatch(/blocked/);
-    expect(await click('Open popup')).toMatch(/tab|blocked/);
-    await expect.poll(() => site.seen.some((s) => s.path === '/popup')).toBe(true);
+    // On a busy machine the popup can open after the click has settled, so the
+    // log is asked rather than the click's own line.
+    await click('Open popup');
+    await expect.poll(async () => JSON.stringify((await engine.trace({ bg: true, limit: 1000 })).data)).toMatch(/"blocked_write"[^}]*from=popup/);
     await expect.poll(async () => ((await engine.tabs({})).data as { theirs?: boolean }[]).filter((t) => !t.theirs).length).toBe(2);
     expect(site.writes()).toEqual([]);
   });

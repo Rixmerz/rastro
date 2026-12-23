@@ -53,16 +53,16 @@ describe('the evals with a model', () => {
   test('the tasks that write or look for a cause can be done with the tools there are', async () => {
     const ref = (view: string, name: string): string => new RegExp(`\\[([a-z0-9]+)\\] [\\w-]+ «${name}`).exec(view)![1]!;
     const act = (kind: string, name: string, value?: string) => (view: string) => ({ tool: 'rastro_act', input: { kind, ref: ref(view, name), ...(value === undefined ? {} : { value }) } });
-    const look = (): { tool: string; input: Record<string, unknown> } => ({ tool: 'rastro_view', input: { all: true } });
+    const look = (): { tool: string; input: Record<string, unknown> } => ({ tool: 'rastro_view', input: {} });
     const open = (path: string) => (prompt: string) => ({ tool: 'rastro_open', input: { url: origin(prompt) + path, allowWrite: ['127.0.0.1'] } });
 
     const form = await runTask(RASTRO, 'form', {
-      ...options(scripted([open('/account'), look, act('fill', 'Full name', 'Ana Lima'), look, act('select', 'Country', 'Portugal'), look, act('fill', 'Birth date', '1990-03-09'), look, act('click', 'Send me'), look, act('click', 'Save changes'), () => 'Saved.']).fetch),
+...options(scripted([open('/account'), look, act('fill', 'Full name', 'Ana Lima'), look, act('select', 'Country', 'Portugal'), look, act('fill', 'Birth date', '1990-03-09'), look, act('click', 'Send me'), look, act('click', 'Save changes'), () => 'Saved.']).fetch),
       maxTurns: 12,
     });
     expect(form.wrong).toBeUndefined();
 
-    const diagnose = await runTask(RASTRO, 'diagnose', options(scripted([open('/exports'), look, act('click', 'Export orders'), () => ({ tool: 'rastro_effects', input: {} }), (last) => ({ tool: 'rastro_request', input: { id: /\b(r\d+) GET \S*export-jobs/.exec(last)![1] } }), (last) => last]).fetch));
+    const diagnose = await runTask(RASTRO, 'diagnose', options(scripted([open('/exports'), look, act('click', 'Export orders'), () => ({ tool: 'rastro_effects', input: { action: 2 } }), (last) => ({ tool: 'rastro_request', input: { id: /\b(r\d+) GET \S*export-jobs/.exec(last)![1], body: true } }), (last) => last]).fetch));
     expect(diagnose.wrong).toBeUndefined();
   }, 90_000);
 
