@@ -35,6 +35,10 @@ describe('where to attach', () => {
       mkdirSync(join(config, 'chromium'));
       writeFileSync(join(config, 'chromium', 'DevToolsActivePort'), '41234\n/devtools/browser/0-1-2\n');
       expect(resolveAttach('chromium', env).endpoint).toBe('ws://127.0.0.1:41234/devtools/browser/0-1-2');
+      const flatpak = join(config, '.var/app/com.google.Chrome/config/google-chrome');
+      mkdirSync(flatpak, { recursive: true });
+      writeFileSync(join(flatpak, 'DevToolsActivePort'), '41235\n/devtools/browser/0-1-3\n');
+      expect(resolveAttach('chrome', env).endpoint).toBe('ws://127.0.0.1:41235/devtools/browser/0-1-3');
     } finally {
       rmSync(config, { recursive: true, force: true });
     }

@@ -141,11 +141,14 @@ async function checkSessions(): Promise<Check[]> {
   return [{ name: 'sessions', state: 'warn', detail: `started by another version: ${old.join(', ')}`, fix: 'rastro -s <name> close, and open them again' }];
 }
 
+/** The systems in package.json's `os`; elsewhere it runs only from a clone. */
+export function checkPlatform(platform: NodeJS.Platform): Check {
+  if (platform === 'linux' || platform === 'darwin') return { name: 'rastro', state: 'ok', detail: `${VERSION} on ${platform} ${process.arch}` };
+  return { name: 'rastro', state: 'warn', detail: `${VERSION} on ${platform}: not a supported system, nobody has tested it here`, fix: 'use Linux, the one that is tested' };
+}
+
 export async function runDoctor(session: string): Promise<Check[]> {
-  const platform: Check = ['linux', 'darwin'].includes(process.platform)
-    ? { name: 'rastro', state: 'ok', detail: `${VERSION} on ${process.platform} ${process.arch}` }
-    : { name: 'rastro', state: 'warn', detail: `${VERSION} on ${process.platform}: nobody has tested it here`, fix: 'Linux is the tested platform; please report what fails' };
-  return [platform, checkNode(process.version), ...(await checkBrowser()), checkDisplay(), checkKeyring(), ...checkDirs(session), ...(await checkSessions())];
+  return [checkPlatform(process.platform), checkNode(process.version), ...(await checkBrowser()), checkDisplay(), checkKeyring(), ...checkDirs(session), ...(await checkSessions())];
 }
 
 const MARK = { ok: '✓', warn: '!', fail: '✗' } as const;

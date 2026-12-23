@@ -82,6 +82,8 @@ const OpenParamsSchema = z.object({
   timeoutMs: z.number().positive().optional(),
   /** `browser[:profile]` to borrow an installed browser's profile, or `rastro` for the session's own. */
   profile: z.string().optional(),
+  /** Work on a temporary private copy of that profile. */
+  copy: z.boolean().optional(),
   viewport: z.string().optional(),
   mobile: z.boolean().optional(),
   settings: SettingsSchema.optional(),
@@ -469,21 +471,26 @@ export class EngineCore implements Engine {
     // Before anything starts or closes: a typo must not cost the open page.
     for (const secret of resolveSettings(settings).secrets) this.secrets.add(secret);
     let note = '';
+    let copied = '';
 
+    if (params.copy && (params.profile === undefined || params.profile.trim().toLowerCase() === OWN_PROFILE)) {
+      throw new RastroError('a copy of which profile?', 'rastro open --profile <browser[:profile]> --copy', 'usage');
+    }
     if (params.profile !== undefined) {
       const wanted = params.profile.trim().toLowerCase() === OWN_PROFILE ? null : resolveProfileRef(params.profile);
       if (this.session) {
         // The profile decides the browser process, like headed, but unlike
         // headed it cannot be switched under the agent's feet: the old one may
         // be the user's own browser profile, which has to be released first.
-        if (!sameProfile(loadBinding(this.paths), wanted)) {
+        const bound = loadBinding(this.paths);
+        if (!sameProfile(bound, wanted) || (params.copy && !bound?.copy)) {
           throw new RastroError(
             'this session is already running on another profile',
             'close it first (rastro close), or open the profile in another session (-s name)',
           );
         }
       } else {
-        saveBinding(this.paths, wanted);
+        saveBinding(this.paths, wanted !== null && params.copy ? { ...wanted, copy: true } : wanted);
       }
     }
 
@@ -550,6 +557,7 @@ export class EngineCore implements Engine {
       );
       this.session = session;
       this.settings = settings;
+      copied = await session.describeCopy();
       if (defaults !== undefined) note = `from ${defaults.source}: ${[describeSettings(defaults.settings), defaults.viewport].filter(Boolean).join(' · ') || 'nothing'}`;
       if (this.config.pwTrace) await session.context.tracing.start({ screenshots: true, snapshots: true });
     } else {
@@ -612,6 +620,10 @@ export class EngineCore implements Engine {
       // the browser by hand while Rastro holds its profile hands the new
       // window to Rastro's (often headless) instance instead of opening one.
       const writes = describeAllowWrite(this.session!.allowWrite);
+      if (borrowed.copy) {
+        result.text = `profile: a copy of ${describeBinding(borrowed)}, deleted on close · ${writes} · ${copied}\n${result.text}`;
+        return result;
+      }
       result.text = `profile: ${describeBinding(borrowed)} (the user's own) · ${writes} · ${borrowed.label} must stay closed until this session closes (rastro close)\n${result.text}`;
     }
     return result;
@@ -622,7 +634,7 @@ export class EngineCore implements Engine {
     if (this.session !== undefined && this.session.attached?.endpoint !== endpoint) {
       throw new RastroError('this session already has a browser', 'close it first (rastro close), or attach from another session (-s name)');
     }
-    const own = params.settings !== undefined ? 'settings' : params.profile !== undefined ? 'a profile' : params.headed !== undefined ? 'headed' : params.pwTrace ? 'pw-trace' : undefined;
+    const own = params.settings !== undefined ? 'settings' : params.profile !== undefined || params.copy ? 'a profile' : params.headed !== undefined ? 'headed' : params.pwTrace ? 'pw-trace' : undefined;
     if (own !== undefined) throw new RastroError(`attach cannot be combined with ${own}`, "it is the person's browser as they have it", 'usage');
   }
 
@@ -1537,7 +1549,8 @@ export class EngineCore implements Engine {
   async stateImport(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(z.object({ path: z.string() }), rawParams);
     const session = this.requireSession();
-    if (session.attached !== undefined || loadBinding(this.paths) !== null) {
+    const bound = loadBinding(this.paths);
+    if (session.attached !== undefined || (bound !== null && !bound.copy)) {
       throw new RastroError("this session runs on the person's own browser or profile", 'import into another session (-s name): it replaces the logins of the one it goes to');
     }
     let state: { cookies: unknown[]; origins: unknown[] };
@@ -1651,7 +1664,7 @@ export class EngineCore implements Engine {
       actions: this.store.actions().length,
       // Somebody may be sitting in front of it, however quiet it is here.
       attended: open && !this.session!.dead && (this.sessionHeaded || this.flows.recording),
-      // It keeps something of the person's from them.
+      // It keeps something of the person's from them, or a copy of their logins.
       borrowed: open && (this.session!.attached !== undefined || loadBinding(this.paths) !== null),
     };
     return { text: `session ${open ? 'open' : 'closed'}${open ? ` · ${data.url}` : ''}`, data };

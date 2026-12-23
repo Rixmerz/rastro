@@ -118,6 +118,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         'max-window-ms': { type: 'string' },
         'timeout-ms': { type: 'string' },
         profile: { type: 'string' },
+        copy: { type: 'boolean' },
         viewport: { type: 'string' },
         mobile: { type: 'boolean' },
         ...SETTING_FLAGS,
@@ -135,6 +136,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
           maxWindowMs: toNumber(str(values['max-window-ms']), '--max-window-ms'),
           timeoutMs: toNumber(str(values['timeout-ms']), '--timeout-ms'),
           profile: str(values.profile),
+          copy: bool(values.copy),
           viewport: str(values.viewport),
           mobile: bool(values.mobile),
           ...settingParams(values, process.cwd()),
@@ -630,7 +632,7 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
         profileName: p.profileName ?? null,
         userDataDir: p.userDataDir,
         installed: p.executable !== undefined,
-        lock: inspectLock(p.userDataDir),
+        lock: inspectLock(p.userDataDir, p.browser.confined?.by),
       }));
       printJson({ session, bound, profiles: rows });
     } else {
@@ -642,11 +644,11 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
     const bound = loadBinding(paths);
     if (json) printJson({ session, bound });
     else if (bound === null) console.log(`${session}: Rastro's own profile`);
-    else console.log(`${session}: ${describeBinding(bound)} (${bound.userDataDir}) · ${describeAllowWrite(bound.allowWrite)} by default`);
+    else console.log(`${session}: ${bound.copy ? 'a copy of ' : ''}${describeBinding(bound)} (${bound.userDataDir}) · ${describeAllowWrite(bound.allowWrite)} by default`);
     return;
   }
   if (action === 'use') {
-    const { values, positionals } = sub(refParts, { 'allow-write': { type: 'string' } });
+    const { values, positionals } = sub(refParts, { 'allow-write': { type: 'string' }, copy: { type: 'boolean' } });
     const ref = positionals.join(' ').trim();
     if (ref === '') throw new UsageError(`missing profile\nusage: ${USAGE.profile}`);
     const allowWrite = splitList(str(values['allow-write']));
@@ -658,7 +660,8 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
     if (resolved === null && allowWrite !== undefined) {
       throw new UsageError(`--allow-write is saved with a borrowed profile; for Rastro's own profile pass it to open\nusage: ${USAGE.profile}`);
     }
-    const binding = resolved === null ? null : { ...resolved, ...(allowWrite !== undefined ? { allowWrite } : {}) };
+    if (resolved === null && values.copy) throw new UsageError(`--copy is for another browser's profile\nusage: ${USAGE.profile}`);
+    const binding = resolved === null ? null : { ...resolved, ...(allowWrite !== undefined ? { allowWrite } : {}), ...(values.copy ? { copy: true } : {}) };
     ensurePrivateDir(paths.root);
     saveBinding(paths, binding);
     if (json) {
@@ -669,10 +672,14 @@ async function runProfile(session: string, args: string[], json: boolean): Promi
       console.log(`${session}: back on Rastro's own profile`);
       return;
     }
-    const lock = inspectLock(binding.userDataDir);
+    if (binding.copy) {
+      console.log(`${session}: a copy of ${describeBinding(binding)}, made at each open and deleted at close · ${describeAllowWrite(binding.allowWrite)} by default`);
+      return;
+    }
+    const lock = inspectLock(binding.userDataDir, binding.confined);
     const note =
       lock.state === 'held' && !lock.byRastro
-        ? `\n${binding.label} is open right now (pid ${String(lock.pid)}): close it completely before rastro open`
+        ? `\n${binding.label} is open right now (pid ${String(lock.pid)}): close it completely before rastro open, or use --copy`
         : '';
     console.log(
       `${session}: ${describeBinding(binding)} · ${describeAllowWrite(binding.allowWrite)} by default — ${binding.label} must be closed while this session runs${note}`,

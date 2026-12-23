@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 import type { SessionPaths } from '../core/paths.ts';
 import { assertProfileFree, backupSavedSession, loadBinding, restoreSavedSession, type ProfileBinding } from '../core/profiles.ts';
+import { copyNotes, createProfileCopy, currentProfileCopy, removeProfileCopy, sweepProfileCopies } from '../core/profile-copy.ts';
 import { hostAllowed } from '../core/target.ts';
 import { RastroError } from '../core/types.ts';
 import { sanitize } from '../format/text.ts';
@@ -224,7 +225,8 @@ export class Session {
   }
 
   static async launch(paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks): Promise<Session> {
-    const context = await Session.createContext(paths, opts);
+    sweepProfileCopies();
+    const context = await Session.createContext(paths, opts, true);
     const session = new Session(context, paths, opts, hooks);
     session.wireContext();
 
@@ -284,9 +286,9 @@ export class Session {
     }
   }
 
-  private static async createContext(paths: SessionPaths, opts: SessionOptions): Promise<BrowserContext> {
+  private static async createContext(paths: SessionPaths, opts: SessionOptions, first = false): Promise<BrowserContext> {
     if (opts.attach !== undefined) return (await connectAttached(opts.attach, paths.downloads)).contexts()[0]!;
-    const borrowed = loadBinding(paths);
+    let borrowed = loadBinding(paths);
     if (borrowed === null) {
       Session.seedSearchEngine(paths.profile);
     } else {
@@ -295,8 +297,13 @@ export class Session {
       }
       // Checked on every launch, relaunches included: the user may have
       // reopened their browser while this session sat dead.
-      assertProfileFree(borrowed);
-      backupSavedSession(borrowed, paths.profileSessionsBackup);
+      if (borrowed.copy) {
+        // A relaunch goes on with the copy it has: the session's own logins are in it.
+        borrowed = (first ? undefined : currentProfileCopy(borrowed, paths)) ?? (await createProfileCopy(borrowed, paths));
+      } else {
+        assertProfileFree(borrowed);
+        backupSavedSession(borrowed, paths.profileSessionsBackup);
+      }
     }
     const headed = opts.headed ?? false;
     const args = [
@@ -321,7 +328,8 @@ export class Session {
     try {
       return await Session.launchContext(paths, borrowed, headed, args, keyringArgs, opts.settings ?? {});
     } catch (err) {
-      if (borrowed !== null) restoreSavedSession(borrowed, paths.profileSessionsBackup);
+      if (borrowed?.copy) removeProfileCopy(paths);
+      else if (borrowed !== null) restoreSavedSession(borrowed, paths.profileSessionsBackup);
       if (err instanceof RastroError) throw err;
       const why = (err instanceof Error ? err.message : String(err)).split('\n');
       const line = why.find((l) => /sandbox|as root|error while loading|ProcessSingleton|ENOENT/i.test(l)) ?? why[0]!;
@@ -534,7 +542,20 @@ export class Session {
       await this.leave();
     } finally {
       this.restoreBorrowedProfile();
+      removeProfileCopy(this.paths);
     }
+  }
+
+  /** What to say of a copied profile, right after launching it. Its cookies are
+   * encrypted, so having them is not yet being able to read them. */
+  async describeCopy(): Promise<string> {
+    const notes = copyNotes(this.paths);
+    if (notes === undefined) return '';
+    const readable = Math.min((await this.context.cookies()).filter((c) => c.expires > 0).length, notes.cookies);
+    const logins = readable < notes.cookies ? `only ${String(readable)} of its ${String(notes.cookies)} saved cookies can be read here: some logins are missing` : `${String(readable)} saved cookies`;
+    const stores = notes.unsettled > 0 ? ` · ${String(notes.unsettled)} site stores kept changing while copied and may be incomplete` : '';
+    // The browser saves cookies every half minute, and only the disk is read.
+    return `${logins} (not those of the last half minute), no extensions${stores}`;
   }
 
   /** Closes the browser, or in the person's own: our tabs, and we hang up. */
@@ -576,7 +597,7 @@ export class Session {
   private restoreBorrowedProfile(): void {
     try {
       const borrowed = loadBinding(this.paths);
-      if (borrowed !== null) restoreSavedSession(borrowed, this.paths.profileSessionsBackup);
+      if (borrowed !== null && !borrowed.copy) restoreSavedSession(borrowed, this.paths.profileSessionsBackup);
     } catch {
       // Kept for the next launch; see backupSavedSession.
     }

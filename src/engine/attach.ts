@@ -46,9 +46,12 @@ export function resolveAttach(spec: string, env: NodeJS.ProcessEnv = process.env
     const near = closest(id, KNOWN_BROWSERS.map((b) => b.id));
     throw new RastroError(`unknown browser "${text}"${near !== undefined ? `, did you mean ${near}?` : ''}`, `a port, a ws:// endpoint, or one of ${KNOWN_BROWSERS.map((b) => b.id).join(', ')}`, 'usage');
   }
-  const dir = userDataDirOf(browser, env);
-  const file = dir === undefined ? undefined : join(dir, 'DevToolsActivePort');
-  if (file === undefined || !existsSync(file)) throw new RastroError(`${browser.label} is not accepting connections`, HOW_TO);
+  // `chrome` may be the Snap or Flatpak one.
+  const file = [browser, ...KNOWN_BROWSERS.filter((b) => b.confined !== undefined && b.id.startsWith(`${id}-`))]
+    .flatMap((b) => userDataDirOf(b, env) ?? [])
+    .map((dir) => join(dir, 'DevToolsActivePort'))
+    .find((path) => existsSync(path));
+  if (file === undefined) throw new RastroError(`${browser.label} is not accepting connections`, HOW_TO);
   const [port = '', path = ''] = readFileSync(file, 'utf8').split('\n').map((l) => l.trim());
   if (!/^\d+$/.test(port) || !/^\/devtools\/browser\/[\w-]+$/.test(path)) throw new RastroError(`${browser.label} left no usable address in ${file}`, HOW_TO);
   return { endpoint: `ws://127.0.0.1:${port}${path}`, label: browser.label };

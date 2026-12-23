@@ -82,7 +82,7 @@ export interface Dispatch {
 }
 
 export const USAGE: Record<string, string> = {
-  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--dialogs accept|dismiss] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile] [--locale es-CL] [--timezone Europe/Madrid] [--geolocation lat,lon] [--permissions a,b] [--color-scheme light|dark] [--user-agent ua] [--header "Name: value" ...] [--proxy http://host:port] [--http-auth user:secret:<name>] | rastro open [url] --attach <port|ws://…|chrome>',
+  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--copy] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--dialogs accept|dismiss] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile] [--locale es-CL] [--timezone Europe/Madrid] [--geolocation lat,lon] [--permissions a,b] [--color-scheme light|dark] [--user-agent ua] [--header "Name: value" ...] [--proxy http://host:port] [--http-auth user:secret:<name>] | rastro open [url] --attach <port|ws://…|chrome>',
   goto: 'rastro goto <url|host|file>',
   viewport: 'rastro viewport [WxH|mobile|tablet|desktop] [--mobile] [--scale n]',
   back: 'rastro back',
@@ -143,7 +143,7 @@ export const USAGE: Record<string, string> = {
   'flood stop': 'rastro flood stop <name>',
   'flood list': 'rastro flood list',
   profiles: 'rastro profiles',
-  profile: 'rastro profile [show] | rastro profile use <browser[:profile]> [--allow-write h1,h2] | rastro profile use rastro',
+  profile: 'rastro profile [show] | rastro profile use <browser[:profile]> [--allow-write h1,h2] [--copy] | rastro profile use rastro',
   status: 'rastro status',
   close: 'rastro close',
   mcp: 'rastro mcp [--routines tools|catalog|off] [--routines-only] [-s name] [--http [--host 127.0.0.1] [--port 7713]]',
