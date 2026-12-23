@@ -472,10 +472,13 @@ export class Recorder {
   }
 
   /** Records the sightings no page session has reported by now. Called when
-   * an action's window closes, by which time a page's own have been matched. */
-  recordUntraced(): void {
+   * an action's window closes, by which time a page's own have been matched;
+   * except those of a `stuckTab`, whose page is too busy to report anything:
+   * they are taken as its own, and completed if it ever does. */
+  recordUntraced(stuckTab?: string): void {
     for (const [cdpId, s] of this.sightings) {
       const id = this.store.nextRequestId();
+      const own = s.tabId === stuckTab;
       this.store.upsertRequest({
         id,
         cdpId,
@@ -484,15 +487,16 @@ export class Recorder {
         method: s.method,
         url: s.url,
         resourceType: s.resourceType,
-        initiator: { type: 'other', stackHasInterval: false },
+        initiator: { type: own ? 'script' : 'other', stackHasInterval: false },
         requestHeaders: {},
         timing: { startMs: s.t },
-        origin: 'worker',
+        origin: own ? 'page' : 'worker',
         isNavigation: false,
         actionId: null,
         bucket: null,
-        bodyMissing: 'sent by a worker, whose answers are not traced',
+        ...(own ? {} : { bodyMissing: 'sent by a worker, whose answers are not traced' }),
       });
+      this.cdpToPublic.set(cdpId, id);
       this.store.addEvent({ t: s.t, type: 'request', actionId: null, bucket: null, tabId: s.tabId, requestId: id, data: { method: s.method, url: s.url, source: 'guard' } });
     }
     this.sightings.clear();
@@ -654,7 +658,9 @@ export class Recorder {
       }
     }
 
-    const publicId = this.store.nextRequestId();
+    // Recorded already, from the guard's word, while the page was too busy to report it.
+    const known = e.redirectResponse ? null : this.store.getRequestByCdpId(e.requestId);
+    const publicId = known?.id ?? this.store.nextRequestId();
     const initiator: Initiator = {
       type: e.redirectResponse ? 'redirect' : mapInitiatorType(e.initiator.type),
       stackHasInterval: hasInterval,
@@ -684,9 +690,13 @@ export class Recorder {
       timing: { startMs: t },
       origin: 'page',
       isNavigation,
-      actionId: null,
-      bucket: null,
+      actionId: known?.actionId ?? null,
+      bucket: known?.bucket ?? null,
     };
+    const sighting = this.sightings.get(e.requestId);
+    // A busy page reports late what the guard saw on time.
+    rec.t = known?.t ?? sighting?.t ?? t;
+    rec.timing = { startMs: rec.t };
     if (e.request.postData !== undefined) rec.postData = e.request.postData;
     else if (e.request.hasPostData && !e.redirectResponse) {
       const body = this.takeRouteBody(e.request.method, e.request.url);
@@ -708,14 +718,13 @@ export class Recorder {
 
     this.store.upsertRequest(rec);
     this.cdpToPublic.set(e.requestId, publicId);
-    this.emit('request', tabId, publicId, { method: rec.method, url: rec.url });
+    if (!known) this.emit('request', tabId, publicId, { method: rec.method, url: rec.url });
 
     if (this.isPendingCandidate(resourceType, hasInterval, recurring)) {
       const path = URL.canParse(rec.url) ? new URL(rec.url).pathname : rec.url;
-      this.inFlight.set(e.requestId, { tabId, start: t, loaderId: e.loaderId, label: `${rec.method} ${path}` });
+      this.inFlight.set(e.requestId, { tabId, start: rec.t, loaderId: e.loaderId, label: `${rec.method} ${path}` });
       this.markActivity();
     }
-    const sighting = this.sightings.get(e.requestId);
     if (sighting) {
       this.sightings.delete(e.requestId);
       this.leaveToWorker(e.requestId, resourceType, sighting.resourceType);

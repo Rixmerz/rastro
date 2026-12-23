@@ -960,7 +960,7 @@ export class EngineCore implements Engine {
       this.store.addEvent({ t: t1, type: 'dom_delta', actionId: null, bucket: null, tabId, requestId: null, data: { ...domDelta } });
     }
 
-    this.recorder.recordUntraced();
+    this.recorder.recordUntraced(stillOpen && domAfter === undefined ? tabId : undefined);
 
     const openedTabIds = session.allTabs().map((t) => t.id).filter((tid) => !tabsBefore.has(tid));
     const window: ActionWindow = { id, t0, t1, tabId, navigated: urlAfter !== urlBefore, openedTabIds };
