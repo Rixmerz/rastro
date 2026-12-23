@@ -579,7 +579,11 @@ export class EngineCore implements Engine {
     this.notices.push(`recovered: ${what}${where}`);
   }
 
+  /** The browser was opened by `flow check`, which allows no write: nobody chose that for what comes next. */
+  openedToCheck = false;
+
   async open(rawParams: Record<string, unknown>): Promise<RpcResult> {
+    this.openedToCheck = false;
     const params = parse(OpenParamsSchema, rawParams);
     const launching = !this.session;
 

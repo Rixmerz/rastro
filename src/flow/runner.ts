@@ -19,7 +19,7 @@ import { resolveBundle } from '../perception/locators.ts';
 import { readText } from '../perception/read.ts';
 import { project, selectJson } from './json-path.ts';
 import { captureMorePages } from './pages.ts';
-import { quote } from '../format/text.ts';
+import { quote, sanitize } from '../format/text.ts';
 import type { Session } from '../engine/session.ts';
 import type { SecretRegistry } from '../security/redact.ts';
 import { parseSecretRef, secretGet } from '../security/vault.ts';
@@ -29,6 +29,8 @@ import type { RunActionInput } from '../engine/engine.ts';
  * structurally, so callers pass `{ core: engineCoreInstance }` directly. */
 export interface FlowRunnerCore {
   readonly session: Session | undefined;
+  /** See `EngineCore.openedToCheck`. */
+  readonly openedToCheck: boolean;
   readonly secrets: SecretRegistry;
   readonly store: { requests(q: { actionId?: number; since?: number }): RequestRecord[] };
   readonly timeoutMs: number;
@@ -465,7 +467,12 @@ async function runActionStep(ctx: RunCtx, step: FlowStep, kind: StepKind, label:
     }
 
     if (expect?.requests) reqRef.current = await withLateRequests(core, expect.requests, own, before);
-    if (expect) return checkExpect(core, expect, reqRef.current);
+    if (expect) {
+      const outcome = await checkExpect(core, expect, reqRef.current);
+      const held = [...new Set(summary?.blockedWrites ?? [])];
+      if (!outcome.ok && held.length > 0) outcome.message += `. Its write was blocked: rastro open --allow-write ${held.map((h) => sanitize(h, 80)).join(',')}`;
+      return outcome;
+    }
     return { ok: true };
   } catch (err) {
     const message = err instanceof RastroError ? err.message : err instanceof Error ? err.message : String(err);
@@ -672,7 +679,7 @@ async function runSteps(ctx: RunCtx, steps: FlowStep[], labelPrefix: string | un
     }
     if (!outcome.ok) {
       // Cut half-way: the step failed because its writes were, and the reason is the one that matters.
-      const message = ctx.core.stopReason !== undefined ? `${outcome.message} (${ctx.core.stopReason})` : outcome.message;
+      const message = ctx.core.stopReason !== undefined && !outcome.message.includes(ctx.core.stopReason) ? `${outcome.message} (${ctx.core.stopReason})` : outcome.message;
       return { ok: false, failLabel: label, message, ...(outcome.blocked !== undefined ? { blocked: outcome.blocked } : {}) };
     }
   }
@@ -709,7 +716,7 @@ export async function runFlow(
   }
   checkReferences(flow.steps, paramValues, startIndex);
 
-  if (!core.session) {
+  if (!core.session || core.openedToCheck) {
     // A flow is a script the caller chose to run, not an agent probing an
     // unfamiliar site: allow writes to the host it opens, the same way
     // `rastro open --allow-write` would for an interactive session.

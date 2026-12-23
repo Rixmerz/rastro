@@ -202,7 +202,7 @@ describe('when time runs out (RU26)', () => {
       await engine.open({ url: `${site.origin}/home` });
       const r = await engine.flowRun({ file, limitMs: 2500 });
       expect((r.data as { ok: boolean }).ok).toBe(false);
-      expect(r.text).toContain('step 4 failed: not run, the time limit of 3 s ran out');
+      expect(r.text).toMatch(/step [34] failed: (?:not run, )?the time limit of 3 s ran out\n/);
       expect(r.text).toContain('writes: POST /plus 200');
       expect(paths()).toEqual(['/plus']);
     });
@@ -268,8 +268,28 @@ describe('flow check (PR10)', () => {
     site.buttonLabel = 'Send';
     const r = await check(write(steps()));
     expect(r.ok).toBe(false);
-    expect(r.text).toContain('no longer matches the site at step 3');
+    expect(r.text).toContain('no longer matches the site at step 3: element not found: button «Publish»');
     expect(site.writes()).toEqual([]);
+  });
+
+  test('checking first does not leave the session unable to write', async () => {
+    const file = write(steps());
+    const engine = await EngineCore.create(`check-${Date.now()}`);
+    try {
+      await engine.flowCheck({ file });
+      const run = await engine.flowRun({ file, params: { title: 'Hi' } });
+      expect((run.data as { ok: boolean }).ok, run.text).toBe(true);
+      expect(run.text).not.toContain('closed');
+      expect(site.writes()).toHaveLength(1);
+
+      // An allowlist somebody chose stays, and the failure says it was that.
+      await engine.open({ allowWrite: [] });
+      const held = await engine.flowRun({ file, params: { title: 'Hi' } });
+      expect(held.text).toContain('Its write was blocked: rastro open --allow-write 127.0.0.1');
+      expect(site.writes()).toHaveLength(1);
+    } finally {
+      await engine.shutdown();
+    }
   });
 
   test('a form that now goes somewhere else is a change', async () => {

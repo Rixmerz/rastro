@@ -481,7 +481,10 @@ export class FlowController {
     }
     const steps = withoutMissingFiles(flow.steps, params.params ?? {}, flow.params ?? {});
 
-    if (!core.session) await core.open({ allowWrite: [] });
+    if (!core.session) {
+      await core.open({ allowWrite: [] });
+      core.openedToCheck = true;
+    }
     await core.ensureAlive();
     const session = core.session!;
     const previousTab = session.activeTabId;
@@ -508,7 +511,8 @@ export class FlowController {
             done.reason = 'the site asks to log in: log in with this session first';
           }
         }
-        // Closed before the lists come back.
+        // Closed before the lists come back, and left before that: a tab that closes under the session is news.
+        if (session.tab(previousTab)) session.activeTabId = previousTab;
         await page.close();
         return done;
       }));

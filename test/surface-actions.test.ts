@@ -324,6 +324,11 @@ const METHODS: Record<string, () => Promise<void>> = {
     const [out] = (await e.flowExport({ file, format: 'playwright' })).files!;
     expect(readFileSync(out!, 'utf8')).toContain('/form');
   },
+  flowCheck: async () => {
+    const file = join(home, 'check.yaml');
+    writeFileSync(file, `name: check\nsteps:\n  - open: ${server.origin}/form\n  - fill: { label: Name }\n    value: Ana\n`);
+    expect((await e.flowCheck({ file })).text).toContain('still matches the site · 2 of 2 steps checked · nothing was sent');
+  },
   flowImport: async () => {
     const file = join(home, 'chrome.json');
     writeFileSync(file, JSON.stringify({ title: 'rec', steps: [{ type: 'navigate', url: `${server.origin}/form` }] }));
@@ -366,6 +371,7 @@ const COMMANDS: Record<string, string> = {
   'flow run': 'flowRun',
   'flow export': 'flowExport',
   'flow link': 'flowLink',
+  'flow check': 'flowCheck',
   'flow import': 'flowImport',
   'flow emit': 'emit.test.ts',
   kill: 'daemon.test.ts',
@@ -379,6 +385,7 @@ const COMMANDS: Record<string, string> = {
   'flood show': 'surface-cli.test.ts',
   'flood resume': 'flood-engine.test.ts',
   'flood stop': 'surface-cli.test.ts',
+  'flood rm': 'flood-life.test.ts',
   'flood list': 'surface-cli.test.ts',
   profiles: 'profile-cli.test.ts',
   profile: 'profile-cli.test.ts',

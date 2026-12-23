@@ -67,7 +67,7 @@ export class CheckWalk {
       this.lines.push(`[${label}] not checked: it depends on what step ${this.cutAt} would have sent`);
       return 'stop';
     }
-    if (missing !== undefined && cut.length === 0) return { ok: false, message: `expected ${missing}, the page sent nothing` };
+    if (missing !== undefined && cut.length === 0 && outcome.message.startsWith('expected ')) return { ok: false, message: `expected ${missing}, the page sent nothing` };
     return outcome;
   };
 
