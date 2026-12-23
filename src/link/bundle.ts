@@ -27,10 +27,14 @@ function readModule(path: string): string {
 let cached: Bundle | undefined;
 
 export function runtimeBundle(): Bundle {
-  if (cached) return cached;
+  return (cached ??= assemble(readModule));
+}
+
+/** `read` returns a module's text: TypeScript from the repo, what tsc made of it from the package. */
+export function assemble(read: (path: string) => string): Bundle {
   const node = new Map<string, Set<string>>();
   const parts = MODULES.map((path) => {
-    const text = readModule(path).replace(/^import\s+(type\s+)?\{([^}]*)\}\s+from\s+'([^']+)';\n/gm, (_all, type: string | undefined, names: string, from: string) => {
+    const text = read(path).replace(/^import\s+(type\s+)?\{([^}]*)\}\s+from\s+["']([^"']+)["'];\n/gm, (_all, type: string | undefined, names: string, from: string) => {
       if (type || !from.startsWith('node:')) return '';
       const known = node.get(from) ?? new Set<string>();
       for (const name of names.split(',')) if (name.trim()) known.add(name.trim());
@@ -42,10 +46,9 @@ export function runtimeBundle(): Bundle {
   const code = parts.join('\n\n');
   const names = [...code.matchAll(/^(?:async )?(?:function|const|let|class|interface|type) ([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]!);
   const imported = [...node.values()].flatMap((n) => [...n]);
-  cached = {
+  return {
     imports: [...node].sort(([a], [b]) => a.localeCompare(b)).map(([from, set]) => `import { ${[...set].sort().join(', ')} } from '${from}';`).join('\n'),
     code,
     names: new Set([...names, ...imported]),
   };
-  return cached;
 }

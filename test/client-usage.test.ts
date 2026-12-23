@@ -6,8 +6,9 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import ts from 'typescript';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
-import { runtimeBundle } from '../src/link/bundle.ts';
+import { assemble, runtimeBundle } from '../src/link/bundle.ts';
 import { clientFileName, emitClient, envVars, type EmitInfo, type EmitLang } from '../src/link/emit.ts';
 import type { Recipe } from '../src/link/recipe.ts';
 import { paramProblem, type ClientParam } from '../src/link/runtime/client.ts';
@@ -178,6 +179,16 @@ test('keyring params never read a variable that means something else', () => {
 test('the bundled modules do not declare a name twice', () => {
   const names = [...runtimeBundle().code.matchAll(/^(?:async )?(?:function|const|let|class|interface|type) ([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]!);
   expect(names.filter((n, i) => names.indexOf(n) !== i)).toEqual([]);
+});
+
+test('the bundle is as good from the JavaScript the package ships', async () => {
+  const source = new URL('../src/link/', import.meta.url);
+  const { imports, code, names } = assemble((path) => ts.transpileModule(readFileSync(new URL(`${path}.ts`, source), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, verbatimModuleSyntax: true } }).outputText);
+  expect(code).not.toMatch(/^import /m);
+  for (const name of ['runClient', 'clientMain', 'isMain', 'ReplayError']) expect(names).toContain(name);
+  const file = join(dir, 'bundle.mjs');
+  writeFileSync(file, `${imports}\n${code}\nconsole.log(typeof runClient);\n`);
+  expect(await exec(process.execPath, [file])).toEqual({ code: 0, stdout: 'function\n', stderr: '' });
 });
 
 test('a client and Rastro accept the same values', () => {

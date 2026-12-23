@@ -11,7 +11,7 @@ import { ensurePrivateDir, routinesStateDir } from '../core/paths.ts';
 import { writePrivate } from './state.ts';
 
 interface Evidence {
-  /** Parameter values of each matching run, as short digests: enough to tell two apart. */
+  /** Parameter values of each matching run, as digests: long enough to tell two apart, too short to guess a value from. */
   runs: Record<string, string>[];
   mismatch?: string;
 }
@@ -49,7 +49,7 @@ function save(recipeHash: string, evidence: Evidence): void {
 export function recordLinkRun(recipeHash: string, params: Record<string, string>, mismatch?: string): void {
   const evidence = load(recipeHash);
   if (mismatch !== undefined) return save(recipeHash, { runs: [], mismatch });
-  const digest = (name: string, value: string): string => createHash('sha256').update(`${recipeHash} ${name} ${value}`).digest('hex').slice(0, 8);
+  const digest = (name: string, value: string): string => createHash('sha256').update(`${recipeHash} ${name} ${value}`).digest('hex').slice(0, 4);
   const run = Object.fromEntries(Object.entries(params).map(([name, value]) => [name, digest(name, value)]));
   save(recipeHash, { ...evidence, runs: [...evidence.runs, run].slice(-MAX_RUNS) });
 }
