@@ -13,6 +13,7 @@ import { call, listSessions } from '../daemon/client.ts';
 import { ensurePrivateDir, resolveFlowRef, sessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
 import { describeLink, findRoutine, loadRoutines, readLink } from '../routines/registry.ts';
+import { parseFlow } from '../flow/format.ts';
 import { clientFileName, emitClient, envVars, type EmitLang } from '../link/emit.ts';
 import { dispatchRoutine, type EngineChoice } from '../routines/dispatch.ts';
 import { contentHash, lastRun } from '../routines/state.ts';
@@ -478,8 +479,9 @@ function emitFlow(args: string[], json: boolean): void {
   if (link.state === 'invalid') throw new RastroError(`the recipe cannot be read: ${link.error ?? ''}`, `fix ${link.file} or link again`);
   if (link.state === 'stale') throw new RastroError('the recipe is stale: the flow changed since it was linked', 'run flow link again, then emit');
   const recipe = link.recipe!;
+  const { params } = parseFlow(readFileSync(flowFile, 'utf8'));
   const out = str(values.out) === undefined ? join(dirname(link.file), clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
-  writeFileSync(out, emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified }), { mode: 0o600 });
+  writeFileSync(out, emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified, ...(params ? { params } : {}) }), { mode: 0o600 });
 
   const env = Object.values(envVars(recipe));
   const paginated = recipe.requests.filter((r) => r.paginate).map((r) => r.id);
@@ -492,7 +494,7 @@ function emitFlow(args: string[], json: boolean): void {
   if (env.length > 0) lines.push(`from the environment (keyring params): ${env.join(', ')}`);
   if (paginated.length > 0) lines.push(`follows pages: ${paginated.join(', ')}`);
   lines.push('session: pass a Cookie header (--cookie / $COOKIE) or a Rastro cookies.json (--cookie-file / $RASTRO_COOKIES)');
-  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run: rastro routine run ${recipe.flow} --engine http`);
+  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run the routine in the browser with other values`);
   for (const w of recipe.warnings ?? []) lines.push(`link warning: ${w}`);
   console.log(lines.join('\n'));
 }

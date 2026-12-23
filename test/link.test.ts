@@ -262,7 +262,9 @@ describe('cookie jar', () => {
     jar.store('https://lms.example.edu/login', ['a=; Max-Age=0; Domain=example.edu; Path=/', 'c=3; Path=/']);
     expect(jar.header('https://lms.example.edu/')).toBe('c=3');
     jar.store('https://lms.example.edu/', ['evil=1; Domain=other.test']);
-    expect(jar.cookies.find((c) => c.name === 'evil')?.domain).toBe('lms.example.edu');
+    jar.store('https://lms.example.co.uk/', ['wide=1; Domain=co.uk', 'wider=1; Domain=uk']);
+    // A cookie for another site, or for every site under a suffix, is dropped as browsers do.
+    expect(jar.cookies.map((c) => c.name)).toEqual(['b', 'c']);
   });
 });
 

@@ -1,15 +1,17 @@
 // `flow emit`: a linked recipe as a standalone client, in TypeScript or
 // Python, for code that should call the site without Rastro or a browser.
 //
-// The recipe goes in as data and a small runtime replays it with the same
-// rules as src/link/run.ts: templates, extraction rules, redirects followed by
-// hand, the status class checked on each first hop, pagination and captures.
-// Nothing is inferred, so the client does exactly what the verified recipe
-// does. Like the recipe, the file holds no credential: the session comes from
-// the caller (a Cookie header, or the Rastro session's cookie file) and
-// keyring parameters from environment variables.
+// The recipe goes in as data next to the engine that runs it: the TypeScript
+// client carries the modules Rastro itself runs (bundle.ts), the Python one
+// their port (runtime/replay-py.ts). Like the recipe, the file holds no
+// credential: the session comes from the caller (a Cookie header, or the
+// Rastro session's cookie file) and keyring parameters from the environment.
 
+import { runtimeBundle } from './bundle.ts';
 import type { Recipe } from './recipe.ts';
+import type { ClientParam } from './runtime/client.ts';
+import { PYTHON_IMPORTS, PYTHON_RUNTIME } from './runtime/replay-py.ts';
+import { isWrite, templateNames } from './runtime/template.ts';
 
 export type EmitLang = 'ts' | 'py';
 
@@ -17,89 +19,128 @@ export interface EmitInfo {
   /** The recipe file the client was emitted from, for the header. */
   source: string;
   verified: boolean;
+  /** What the flow says of each parameter: type, allowed values, default. */
+  params?: Record<string, ClientParam>;
 }
 
-const VAR = /\{\{\s*(cookie:[^}\s]+|[A-Za-z_][A-Za-z0-9_]*)(\|number)?\s*\}\}/g;
+/** Variables a keyring parameter must not be read from: they mean something else already. */
+const TAKEN_VARIABLES = /^(PATH|HOME|USER|SHELL|PWD|LANG|TERM|TMPDIR|HOSTNAME|LOGNAME|EDITOR|COOKIE|RASTRO_.*|NODE_.*|PYTHON.*|(HTTPS?|NO|ALL)_PROXY)$/;
 
 /** Template variables no caller parameter, extraction rule or cookie fills:
  * keyring parameters, which the client reads from the environment. */
 export function envVars(recipe: Recipe): Record<string, string> {
-  const text = JSON.stringify(recipe.requests.map(({ extract: _e, ...rest }) => rest)) + JSON.stringify(recipe.outputs ?? []);
-  const extracted = new Set(recipe.requests.flatMap((r) => Object.keys(r.extract ?? {})));
+  const filled = new Set([...recipe.params, ...Object.keys(recipe.generate ?? {}), ...recipe.requests.flatMap((r) => Object.keys(r.extract ?? {}))]);
   const out: Record<string, string> = {};
-  for (const m of text.matchAll(VAR)) {
-    const name = m[1]!;
-    if (name.startsWith('cookie:') || recipe.params.includes(name) || extracted.has(name) || Object.hasOwn(recipe.generate ?? {}, name)) continue;
-    out[name] = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^A-Za-z0-9]/g, '_').toUpperCase();
+  for (const name of templateNames(JSON.stringify([recipe.requests, recipe.outputs ?? []]))) {
+    if (name.startsWith('cookie:') || filled.has(name) || Object.hasOwn(out, name)) continue;
+    const plain = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^A-Za-z0-9]/g, '_').toUpperCase();
+    const base = TAKEN_VARIABLES.test(plain) ? `PARAM_${plain}` : plain;
+    let variable = base;
+    for (let n = 2; Object.values(out).includes(variable); n++) variable = `${base}_${n}`;
+    out[name] = variable;
   }
   return out;
 }
 
-const TS_RESERVED = new Set('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await async arguments eval undefined NaN Infinity fetch params options process console JSON Math Date Number String Object Array Set Map URL URLSearchParams Headers Response FormData Blob AbortSignal Error RegExp Promise readFileSync writeFileSync renameSync realpathSync homedir basename pathToFileURL fill project replay withItems selectJson fillDeep isWrite decodeEntities inputValue applyRule decodeJs matchesPattern expandHome seedJar saveJar replayInner generated landingOf landsOn answerProblem pathSegment encodeURIComponent crypto'.split(' '));
-const PY_RESERVED = new Set('false none true and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case type params cookie cookie_file allow_file timeout html json os re sys time urllib uuid parsedate_to_datetime print str int float len dict list set range object open isinstance bool sorted repr tuple enumerate zip any all id input format hash map filter min max sum abs super property'.split(' '));
+const TS_WORDS = new Set('arguments as async await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null of package private protected public return static super switch this throw true try type typeof undefined var void while with yield params options'.split(' '));
+const PY_WORDS = new Set('false none true and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case type params cookie cookie_file allow_file timeout codecs email errno http json os re socket ssl sys time urllib uuid abs all any bool bytearray bytes chr classmethod dict enumerate filter float format getattr hash id input int isinstance len list map max min next object open ord print property range repr reversed set sorted staticmethod str sum super tuple zip'.split(' '));
 
 function camel(name: string): string {
   const parts = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
-  const joined = parts.map((p, i) => (i === 0 ? p.toLowerCase() : p[0]!.toUpperCase() + p.slice(1))).join('');
+  const joined = parts.map((p, i) => (i === 0 ? p[0]!.toLowerCase() + p.slice(1) : p[0]!.toUpperCase() + p.slice(1))).join('');
   const id = /^[A-Za-z_]/.test(joined) ? joined : `flow${joined ? `_${joined}` : ''}`;
-  return TS_RESERVED.has(id) ? `${id}Flow` : id;
+  return TS_WORDS.has(id) || id in globalThis || runtimeBundle().names.has(id) ? `${id}Flow` : id;
 }
 
 function snake(name: string): string {
   const s = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').toLowerCase();
-  const id = /^[a-z_]/.test(s) ? s : `flow_${s}`;
-  return PY_RESERVED.has(id) ? `${id}_flow` : id;
+  const id = /^[a-z]/.test(s) ? s : `flow_${s}`;
+  return PY_WORDS.has(id) ? `${id}_flow` : id;
 }
 
-/** Where `flow emit` writes a client by default, next to the recipe; the
- * Python name is an importable module name. */
+/** Where `flow emit` writes a client by default, next to the recipe. `.mts`
+ * is a module whatever the package around it says; the Python name is an
+ * importable module name. */
 export function clientFileName(flow: string, lang: EmitLang): string {
-  return lang === 'ts' ? `${flow}.client.ts` : `${snake(flow)}_client.py`;
+  return lang === 'ts' ? `${flow}.client.mts` : `${snake(flow)}_client.py`;
 }
 
-function header(recipe: Recipe, info: EmitInfo, comment: string): string {
-  const lines = [
-    `Generated by \`rastro flow emit\` from ${info.source}`,
-    `flow: ${recipe.flow} · flowHash: ${recipe.flowHash.slice(0, 12)} · ${info.verified ? 'verified by an HTTP run' : 'NOT verified yet: run `rastro routine run ' + recipe.flow + ' --engine http` first'}`,
-    'Replays the recipe over plain HTTP, no browser. It holds no credential:',
-    'the session comes from the caller (a Cookie header, or a Rastro cookie file).',
-    'Linking again changes the recipe: emit again, do not edit by hand.',
-  ];
-  for (const w of recipe.warnings ?? []) lines.push(`warning: ${w}`);
-  // A warning carries names the page chose. Anything that ends a line in either
-  // language would turn the rest of the comment into code.
+/** Comment lines. A warning carries names the page chose: anything that ends a
+ * line in either language would turn the rest of the comment into code. */
+function comments(mark: string, lines: string[]): string {
   // eslint-disable-next-line no-control-regex
-  return lines.map((l) => `${comment} ${l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')}`).join('\n');
+  return lines.map((l) => `${mark} ${l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')}`.trimEnd()).join('\n');
 }
+
+function header(recipe: Recipe, info: EmitInfo): string[] {
+  return [
+    `Generated by \`rastro flow emit\` from ${info.source}`,
+    `flow: ${recipe.flow} · flowHash: ${recipe.flowHash.slice(0, 12)} · ${info.verified ? 'verified against browser runs' : 'NOT verified yet: run the routine in the browser with other values, then emit again'}`,
+    'Replays the recipe over plain HTTP, no browser. The session comes from the',
+    'caller (a Cookie header, or a Rastro cookie file); no credential Rastro knows',
+    'of is in this file. Read it before sharing it: fixed texts of the flow are.',
+    'Linking again changes the recipe: emit again, do not edit by hand.',
+    ...(recipe.warnings ?? []).map((w) => `warning: ${w}`),
+  ];
+}
+
+/** Notes shared by both languages, after the examples. */
+function footer(recipe: Recipe): string[] {
+  const env = Object.values(envVars(recipe));
+  return [
+    ...(env.length > 0 ? ['', `Keyring parameters, read from the environment: ${env.join(', ')}`] : []),
+    ...(recipe.requests.some((r) => isWrite(r.method)) ? ['', 'WARNING: this client sends writes. Running it twice does the work twice.'] : []),
+  ];
+}
+
+function clientSpec(recipe: Recipe, info: EmitInfo): object {
+  const { requests, hosts, generate, outputs } = recipe;
+  const params = Object.fromEntries(recipe.params.map((name) => {
+    const { type, enum: allowed, default: fallback } = info.params?.[name] ?? {};
+    return [name, { type, enum: allowed, default: fallback }];
+  }));
+  return { params, env: envVars(recipe), recipe: { requests, hosts, generate, outputs } };
+}
+
+const cliExample = (recipe: Recipe): string => [...recipe.params.map((p) => (p === 'cookie' || p === 'cookie-file' ? `--param-${p} …` : `--${p} …`)), '--cookie-file <cookies.json>'].join(' ');
+const COOKIES = '~/.local/share/rastro/sessions/default/cookies.json';
 
 export function emitClient(recipe: Recipe, lang: EmitLang, info: EmitInfo): string {
-  const clash = recipe.params.filter((p) => p === 'cookie' || p === 'cookie-file' || p === 'cookie_file' || p === 'help');
-  if (clash.length > 0) throw new Error(`param ${clash.join(', ')} collides with the client's own options: rename it in the flow and link again`);
   return lang === 'ts' ? emitTs(recipe, info) : emitPy(recipe, info);
 }
 
 function emitTs(recipe: Recipe, info: EmitInfo): string {
   const fn = camel(recipe.flow);
-  const env = envVars(recipe);
-  const paramsType = recipe.params.length > 0 ? `{\n${recipe.params.map((p) => `  ${JSON.stringify(p)}: string | number;`).join('\n')}\n}` : 'Record<string, never>';
-  const writes = recipe.requests.some((r) => !['GET', 'HEAD', 'OPTIONS'].includes(r.method.toUpperCase()));
-  return `${header(recipe, info, '//')}
-//
-// Node >= 22.18 runs this file as is (type stripping); tsc or any bundler works too.
-//   import { ${fn} } from './${recipe.flow}.client.ts';
-//   const result = await ${fn}({ ${recipe.params.map((p) => `${JSON.stringify(p)}: '…'`).join(', ')} }, { cookieFile: '~/.local/share/rastro/sessions/default/cookies.json' });
-// or from a shell:
-//   node ${recipe.flow}.client.ts ${recipe.params.map((p) => `--${p} …`).join(' ')}${recipe.params.length > 0 ? ' ' : ''}--cookie-file <cookies.json>
-${Object.keys(env).length > 0 ? `//\n// Keyring parameters, read from the environment: ${Object.values(env).join(', ')}\n` : ''}${writes ? '//\n// WARNING: this client sends writes. Running it twice does the work twice.\n' : ''}
-import { readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename } from 'node:path';
-import { pathToFileURL } from 'node:url';
+  const file = clientFileName(recipe.flow, 'ts');
+  const bundle = runtimeBundle();
+  const typeOf = (p: string): string => {
+    const { enum: allowed, type } = info.params?.[p] ?? {};
+    if (allowed) return allowed.map((v) => JSON.stringify(v)).join(' | ');
+    return type === 'boolean' ? 'string | boolean' : 'string | number';
+  };
+  const fields = recipe.params.map((p) => `  ${JSON.stringify(p)}${info.params?.[p]?.default === undefined ? '' : '?'}: ${typeOf(p)};`);
+  const optional = recipe.params.every((p) => info.params?.[p]?.default !== undefined);
+  // `"__proto__": …` in a literal would set the prototype instead of a field.
+  const spec = JSON.stringify(clientSpec(recipe, info), null, 2).replace(/^(\s*)"__proto__":/gm, '$1["__proto__"]:');
+  return `${comments('//', [
+    ...header(recipe, info),
+    '',
+    'Node >= 22.18 runs this file as is (type stripping); tsc or any bundler works too.',
+    `  import { ${fn} } from './${file}';`,
+    `  const result = await ${fn}({ ${recipe.params.map((p) => `${JSON.stringify(p)}: '…'`).join(', ')} }, { cookieFile: '${COOKIES}' });`,
+    'or from a shell:',
+    `  node ${file} ${cliExample(recipe)}`,
+    'Behind a proxy, set NODE_USE_ENV_PROXY=1 (Node >= 24) so fetch uses HTTPS_PROXY.',
+    ...footer(recipe),
+  ])}
+// @ts-nocheck
 
-export type Params = ${paramsType};
+${bundle.imports}
+
+export ${fields.length > 0 ? `interface Params {\n${fields.join('\n')}\n}` : 'type Params = Record<string, never>;'}
 
 export interface Options {
-  /** A Cookie header (\`a=1; b=2\`) sent to the recipe's hosts. Default: $COOKIE. */
+  /** A Cookie header (\`a=1; b=2\`) for the host of the first request. Default: $COOKIE. */
   cookie?: string;
   /** A Rastro session cookie file (cookies.json). Default: $RASTRO_COOKIES. */
   cookieFile?: string;
@@ -109,1160 +150,72 @@ export interface Options {
   timeoutMs?: number;
 }
 
-export interface Write {
-  method: string;
-  url: string;
-  /** Missing when no answer came back: the server may have processed it. */
-  status?: number;
-}
-
 export interface Result {
   outputs: Record<string, unknown>;
   finalUrl: string;
   requestsSent: number;
-  writes: Write[];
+  /** \`status\` is missing when no answer came back: the server may have processed it. */
+  writes: { method: string; url: string; status?: number }[];
+  /** What to know about a result that is not wrong, such as a list cut short. */
+  notes: string[];
 }
 
-export class ReplayError extends Error {
-  /** The writes already sent when it failed: retrying could repeat them. */
-  writes: Write[];
-  constructor(message: string, writes: Write[]) {
-    super(message);
-    this.writes = writes;
-  }
+export async function ${fn}(params: Params${optional ? ' = {}' : ''}, options: Options = {}): Promise<Result> {
+  return runClient(SPEC, params, options);
 }
 
-const RECIPE: Recipe = ${JSON.stringify({ params: recipe.params, requests: recipe.requests, outputs: recipe.outputs ?? [], generate: recipe.generate ?? {} }, null, 2)};
+const SPEC = ${spec};
 
-const ENV: Record<string, string> = ${JSON.stringify(env)};
+// ---- runtime: the code Rastro itself runs ----------------------------------
 
-export async function ${fn}(params: Params, options: Options = {}): Promise<Result> {
-  const values: Record<string, string> = {};
-  for (const [name, value] of Object.entries(params as Record<string, string | number>)) values[name] = String(value);
-  for (const name of RECIPE.params) {
-    if (values[name] === undefined) throw new Error('missing parameter ' + name);
-  }
-  for (const [name, variable] of Object.entries(ENV)) {
-    const value = process.env[variable];
-    if (value === undefined) throw new Error('missing environment variable ' + variable + ' (keyring parameter ' + name + ')');
-    values[name] = value;
-  }
-  return replay(RECIPE, values, options);
-}
+${bundle.code}
 
-// ---- runtime: the same rules as Rastro's HTTP runner ----------------------
+export { ReplayError };
 
-type Rule = { json: string } | { input: string } | { regex: string; from: 'body' | 'url' | 'location'; decode?: 'js' | 'html' } | { query: string };
-interface Part { name: string; value?: string; file?: string; filename?: string; contentType?: string }
-interface Paginate { query?: string; next: { json: string } | { step: number } | { url: string }; items: string; maxPages: number }
-interface Req {
-  id: string;
-  method: string;
-  url: string;
-  query?: { name: string; value: string }[];
-  headers?: Record<string, string>;
-  form?: { name: string; value: string }[];
-  json?: unknown;
-  multipart?: Part[];
-  raw?: string;
-  expect?: string;
-  lands?: string;
-  answer?: Record<string, string | number | boolean | null>;
-  xhr?: boolean;
-  extract?: Record<string, Rule>;
-  paginate?: Paginate;
-}
-interface Output { as: string; request: string; json?: string; fields?: Record<string, string> }
-interface Recipe { params: string[]; requests: Req[]; outputs: Output[]; generate: Record<string, string> }
-interface Cookie { name: string; value: string; domain: string; hostOnly: boolean; path: string; secure: boolean; expires: number; fresh?: true }
-
-const VAR = /\\{\\{\\s*(cookie:[^}\\s]+|[A-Za-z_][A-Za-z0-9_]*)(\\|number)?\\s*\\}\\}/g;
-
-function fill(template: string, resolve: (name: string) => string | undefined, encode: (v: string) => string = (v) => v): string {
-  return template.replace(VAR, (_m, name: string) => {
-    const value = resolve(name);
-    if (value === undefined) throw new Error('no value for {{' + name + '}}');
-    return encode(value);
-  });
-}
-
-function fillDeep(value: unknown, resolve: (name: string) => string | undefined): unknown {
-  if (typeof value === 'string') {
-    const whole = /^\\{\\{\\s*([A-Za-z_][A-Za-z0-9_]*)\\|number\\s*\\}\\}$/.exec(value);
-    if (whole) {
-      const text = fill('{{' + whole[1] + '}}', resolve);
-      if (!/^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$/.test(text)) throw new Error(whole[1] + ' must be a number, got ' + JSON.stringify(text));
-      return Number(text);
-    }
-    return fill(value, resolve);
-  }
-  if (Array.isArray(value)) return value.map((v) => fillDeep(v, resolve));
-  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [fill(k, resolve), fillDeep(v, resolve)]));
-  return value;
-}
-
-function isWrite(method: string): boolean {
-  return !['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase());
-}
-
-function selectJson(node: unknown, path: string): unknown {
-  const tokens = path.trim() === '' ? [] : (path.match(/[^.[\\]]+|\\[\\d+\\]|\\[\\*\\]/g) ?? []);
-  const step = (n: unknown, rest: string[]): unknown => {
-    if (rest.length === 0) return n;
-    if (typeof n === 'string') {
-      try {
-        return step(JSON.parse(n), rest);
-      } catch {
-        return undefined;
-      }
-    }
-    const [head, ...tail] = rest as [string, ...string[]];
-    if (head === '[*]') return Array.isArray(n) ? n.map((el) => step(el, tail)).filter((v) => v !== undefined) : undefined;
-    if (n === null || typeof n !== 'object') return undefined;
-    if (head.startsWith('[')) return Array.isArray(n) ? step(n[Number(head.slice(1, -1))], tail) : undefined;
-    return step((n as Record<string, unknown>)[head], tail);
-  };
-  return step(node, tokens);
-}
-
-function project(value: unknown, fields: Record<string, string>): unknown {
-  const one = (el: unknown) => Object.fromEntries(Object.entries(fields).map(([name, path]) => [name, selectJson(el, path) ?? null]));
-  return Array.isArray(value) ? value.map(one) : one(value);
-}
-
-function withItems(root: unknown, path: string, items: unknown[]): unknown {
-  const tokens = path.match(/[^.[\\]]+|\\[\\d+\\]/g) ?? [];
-  const set = (node: unknown, i: number): unknown => {
-    if (i === tokens.length) return items;
-    const token = tokens[i]!;
-    if (token.startsWith('[')) {
-      const copy = Array.isArray(node) ? [...node] : [];
-      copy[Number(token.slice(1, -1))] = set(copy[Number(token.slice(1, -1))], i + 1);
-      return copy;
-    }
-    const copy: Record<string, unknown> = node !== null && typeof node === 'object' && !Array.isArray(node) ? { ...(node as Record<string, unknown>) } : {};
-    copy[token] = set(copy[token], i + 1);
-    return copy;
-  };
-  return set(root, 0);
-}
-
-function decodeEntities(text: string): string {
-  return text
-    .replace(/&quot;/g, '"')
-    .replace(/&#0*39;|&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&#(?:x([0-9a-f]{1,6})|(\\d{1,7}));/gi, (_m, h: string | undefined, d: string | undefined) => String.fromCodePoint(h ? parseInt(h, 16) : Number(d)))
-    .replace(/&amp;/g, '&');
-}
-
-function inputValue(html: string, name: string): string | undefined {
-  for (const tag of html.match(/<input\\b[^>]*>/gi) ?? []) {
-    const attrs: Record<string, string> = {};
-    for (const m of tag.matchAll(/([^\\s=/>]+)\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))/g)) {
-      attrs[m[1]!.toLowerCase()] = decodeEntities(m[2] ?? m[3] ?? m[4] ?? '');
-    }
-    if (attrs['name'] === name) return attrs['value'];
-  }
-  return undefined;
-}
-
-function applyRule(rule: Rule, res: { body: string; url: string; location?: string }): string | undefined {
-  if ('json' in rule) {
-    try {
-      const value = selectJson(JSON.parse(res.body), rule.json);
-      return typeof value === 'string' || typeof value === 'number' ? String(value) : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  if ('input' in rule) return inputValue(res.body, rule.input);
-  if ('query' in rule) return new URL(res.url).searchParams.get(rule.query) ?? undefined;
-  const text = rule.from === 'body' ? res.body : rule.from === 'url' ? res.url : (res.location ?? '');
-  const raw = new RegExp(rule.regex).exec(text)?.[1];
-  return raw === undefined || !rule.decode ? raw : rule.decode === 'html' ? decodeEntities(raw) : decodeJs(raw);
-}
-
-function decodeJs(text: string): string {
-  return text.replace(/\\\\(?:u([0-9a-f]{4})|x([0-9a-f]{2})|([^ux]))/gi, (_m, u?: string, x?: string, c?: string) => (c === undefined ? String.fromCharCode(parseInt((u ?? x)!, 16)) : ({ n: '\\n', r: '\\r', t: '\\t' } as Record<string, string>)[c] ?? c));
-}
-
-function matchesPattern(pattern: string, r: { method: string; url: string; status: number }): boolean {
-  const parts = pattern.trim().split(/\\s+/);
-  if (parts.length !== 3) return false;
-  const [method, path, status] = parts as [string, string, string];
-  if (method.toUpperCase() !== r.method.toUpperCase()) return false;
-  const u = new URL(r.url);
-  const target = path.includes('?') ? u.pathname + u.search : u.pathname;
-  const glob = new RegExp('^' + path.replace(/[.+?^\${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*') + '$');
-  if (path.includes('*') ? !glob.test(target) : target !== path) return false;
-  return /^\\d{3}$/.test(status) ? r.status === Number(status) : String(r.status)[0] === status[0];
-}
-
-class Jar {
-  cookies: Cookie[] = [];
-  changed = false;
-
-  private static matches(host: string, c: Cookie): boolean {
-    return c.hostOnly ? host === c.domain : host === c.domain || host.endsWith('.' + c.domain);
-  }
-
-  private static pathMatches(path: string, cookiePath: string): boolean {
-    if (path === cookiePath) return true;
-    return path.startsWith(cookiePath) && (cookiePath.endsWith('/') || path[cookiePath.length] === '/');
-  }
-
-  private live(): Cookie[] {
-    const now = Date.now() / 1000;
-    this.cookies = this.cookies.filter((c) => c.expires === -1 || c.expires > now);
-    return this.cookies;
-  }
-
-  header(url: string): string {
-    const u = new URL(url);
-    const secure = u.protocol === 'https:' || u.hostname === '127.0.0.1' || u.hostname === 'localhost';
-    return this.live()
-      .filter((c) => Jar.matches(u.hostname, c) && Jar.pathMatches(u.pathname, c.path) && (!c.secure || secure))
-      .sort((a, b) => b.path.length - a.path.length)
-      .map((c) => c.name + '=' + c.value)
-      .join('; ');
-  }
-
-  get(name: string, url: string): string | undefined {
-    const u = new URL(url);
-    return this.live().find((c) => c.name === name && Jar.matches(u.hostname, c) && Jar.pathMatches(u.pathname, c.path))?.value;
-  }
-
-  store(url: string, lines: string[]): void {
-    const u = new URL(url);
-    for (const line of lines) {
-      const [pair, ...attrs] = line.split(';');
-      const eq = pair?.indexOf('=') ?? -1;
-      if (!pair || eq <= 0) continue;
-      const slash = u.pathname.lastIndexOf('/');
-      const c: Cookie = { name: pair.slice(0, eq).trim(), value: pair.slice(eq + 1).trim(), domain: u.hostname, hostOnly: true, path: slash > 0 ? u.pathname.slice(0, slash) : '/', secure: false, expires: -1 };
-      for (const attr of attrs) {
-        const [rawKey, ...rest] = attr.split('=');
-        const key = rawKey?.trim().toLowerCase();
-        const value = rest.join('=').trim();
-        if (key === 'domain' && value) {
-          const domain = value.replace(/^\\./, '').toLowerCase();
-          if (u.hostname !== domain && !u.hostname.endsWith('.' + domain)) continue;
-          c.domain = domain;
-          c.hostOnly = false;
-        } else if (key === 'path' && value.startsWith('/')) c.path = value;
-        else if (key === 'secure') c.secure = true;
-        else if (key === 'max-age' && /^-?\\d+$/.test(value)) c.expires = Number(value) <= 0 ? 0 : Math.floor(Date.now() / 1000) + Number(value);
-        else if (key === 'expires' && !Number.isNaN(Date.parse(value))) c.expires = Math.floor(Date.parse(value) / 1000);
-      }
-      this.changed = true;
-      this.cookies = this.cookies.filter((o) => !(o.name === c.name && o.domain === c.domain && o.path === c.path));
-      if (c.expires === -1 || c.expires > Date.now() / 1000) this.cookies.push({ ...c, fresh: true });
-    }
-  }
-}
-
-function expandHome(path: string): string {
-  return path.startsWith('~/') ? homedir() + path.slice(1) : path;
-}
-
-function seedJar(recipe: Recipe, options: Options): Jar {
-  const jar = new Jar();
-  const file = options.cookieFile ?? process.env.RASTRO_COOKIES;
-  if (file) jar.cookies = JSON.parse(readFileSync(expandHome(file), 'utf8')) as Cookie[];
-  const header = options.cookie ?? process.env.COOKIE;
-  if (header) {
-    // One header is one site's session: the first request's, never every host's.
-    const hosts = [new URL(recipe.requests[0]!.url.replace(/\\{\\{[^}]*\\}\\}/g, 'x')).hostname];
-    for (const pair of header.split(';')) {
-      const eq = pair.indexOf('=');
-      if (eq <= 0) continue;
-      for (const host of hosts) jar.cookies.push({ name: pair.slice(0, eq).trim(), value: pair.slice(eq + 1).trim(), domain: host, hostOnly: true, path: '/', secure: false, expires: -1 });
-    }
-  }
-  return jar;
-}
-
-function generated(kind: string): string {
-  const now = Date.now();
-  return kind === 'uuid' ? crypto.randomUUID() : kind === 'iso' ? new Date(now).toISOString() : String(kind === 's' ? Math.floor(now / 1000) : now);
-}
-
-/** A path with its query names. A new name (error, pending) is how many sites say no with a redirect. */
-function landingOf(href: string): string {
-  const url = new URL(href);
-  const names = [...new Set(url.searchParams.keys())].map(encodeURIComponent).sort().join('&');
-  return url.pathname + (names ? '?' + names : '');
-}
-
-function landsOn(pattern: string, href: string): boolean {
-  const glob = pattern.split('*').map((p) => p.replace(/[.+?^\${}()|[\\]\\\\]/g, '\\\\$&')).join('[^/?]+');
-  return new RegExp('^' + glob + '$').test(landingOf(href));
-}
-
-/** Why a 200 is not a yes: an error field the recording did not have, or a flag that changed. */
-function answerProblem(answer: Record<string, string | number | boolean | null>, body: string): string | undefined {
-  let got: unknown;
-  try {
-    got = JSON.parse(body);
-  } catch {
-    return undefined;
-  }
-  if (got === null || typeof got !== 'object' || Array.isArray(got)) return undefined;
-  for (const [key, want] of Object.entries(answer)) {
-    const v = (got as Record<string, unknown>)[key];
-    const empty = v === undefined || v === null || v === false || v === '' || (Array.isArray(v) && v.length === 0);
-    if (want === null ? !empty : v !== want) return key + ': ' + (JSON.stringify(v) ?? 'missing').slice(0, 160);
-  }
-  return undefined;
-}
-
-function pathSegment(value: string): string {
-  if (value === '' || value === '.' || value === '..') throw new Error(JSON.stringify(value) + ' cannot be part of a path');
-  return encodeURIComponent(value);
-}
-
-function saveJar(jar: Jar, options: Options): void {
-  const file = options.cookieFile ?? process.env.RASTRO_COOKIES;
-  if (!file) return;
-  const path = expandHome(file);
-  writeFileSync(path + '.tmp', JSON.stringify(jar.cookies), { mode: 0o600 });
-  renameSync(path + '.tmp', path);
-}
-
-/** Whatever fails, the caller learns which writes went out, and a rotated session is kept. */
-async function replay(recipe: Recipe, params: Record<string, string>, options: Options): Promise<Result> {
-  const jar = seedJar(recipe, options);
-  const writes: Write[] = [];
-  try {
-    return await replayInner(recipe, params, options, jar, writes);
-  } catch (err) {
-    const code = (err as { cause?: { code?: string } }).cause?.code ?? '';
-    if (writes.length > 0 && writes.at(-1)!.status === undefined && /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|CERT_|DEPTH_|ERR_TLS|ERR_INVALID)/.test(code)) writes.pop();
-    if (err instanceof ReplayError) throw err;
-    throw new ReplayError(err instanceof Error ? err.message : String(err), writes);
-  } finally {
-    if (jar.changed) saveJar(jar, options);
-  }
-}
-
-async function replayInner(recipe: Recipe, params: Record<string, string>, options: Options, jar: Jar, writes: Write[]): Promise<Result> {
-  const doFetch = options.fetch ?? fetch;
-  const hosts = new Set(recipe.requests.map((r) => new URL(r.url.replace(/\\{\\{[^}]*\\}\\}/g, 'x')).hostname));
-  const vars: Record<string, string> = { ...params };
-  for (const [name, kind] of Object.entries(recipe.generate)) vars[name] = generated(kind);
-  const responses: { method: string; url: string; status: number; body: string }[] = [];
-  let currentUrl = '';
-  let landing: string | undefined;
-  let sent = 0;
-  const resolve = (name: string): string | undefined => (name.endsWith('|decode') ? decodeURIComponent(jar.get(name.slice(7, -7), currentUrl) ?? '') || undefined : name.startsWith('cookie:') ? jar.get(name.slice(7), currentUrl) : vars[name]);
-
-  const send = async (method: string, url: string, headers: Headers, body: BodyInit | undefined, onFirst: (res: Response) => void) => {
-    let first: Response | undefined;
-    for (let hop = 0; ; hop++) {
-      const cookie = jar.header(url);
-      if (cookie) headers.set('cookie', cookie);
-      else headers.delete('cookie');
-      const init: RequestInit = { method, headers, redirect: 'manual', signal: AbortSignal.timeout(options.timeoutMs ?? 30_000) };
-      if (body !== undefined) init.body = body;
-      const res = await doFetch(url, init);
-      jar.store(url, res.headers.getSetCookie());
-      if (!first) {
-        first = res;
-        onFirst(res);
-      }
-      const location = res.headers.get('location');
-      if (res.status >= 300 && res.status < 400 && location && hop < 10) {
-        await res.arrayBuffer().catch(() => undefined);
-        const next = new URL(location, url);
-        if (next.origin !== new URL(url).origin) for (const n of [...headers.keys()]) if (n === 'authorization' || n === 'origin' || n.startsWith('x-')) headers.delete(n);
-        if ((res.status === 307 || res.status === 308) && isWrite(method) && !hosts.has(next.hostname)) throw new ReplayError(method + ' redirected to ' + next.hostname + ', a host this recipe never writes to: not followed', writes);
-        url = next.href;
-        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method !== 'GET' && method !== 'HEAD')) {
-          method = 'GET';
-          body = undefined;
-          headers.delete('content-type');
-        }
-        continue;
-      }
-      return { first, res, url };
-    }
-  };
-
-  for (const req of recipe.requests) {
-    currentUrl = new URL(req.url.replace(/\\{\\{[^}]*\\}\\}/g, 'x')).href;
-    const url = new URL(fill(req.url, resolve, pathSegment));
-    for (const q of req.query ?? []) url.searchParams.append(fill(q.name, resolve), fill(q.value, resolve));
-    currentUrl = url.href;
-    const requestUrl = currentUrl;
-    const headers = new Headers();
-    for (const [name, value] of Object.entries(req.headers ?? {})) headers.set(name, fill(value, resolve));
-    let body: BodyInit | undefined;
-    if (req.form) body = new URLSearchParams(req.form.map((f) => [fill(f.name, resolve), fill(f.value, resolve)]));
-    else if (req.json !== undefined) body = JSON.stringify(fillDeep(req.json, resolve));
-    else if (req.raw !== undefined) body = fill(req.raw, resolve);
-    else if (req.multipart) {
-      const form = new FormData();
-      for (const part of req.multipart) {
-        if (part.file !== undefined) {
-          const path = expandHome(fill(part.file, resolve));
-          if (options.allowFile && !options.allowFile(path)) throw new ReplayError(req.id + ': file not allowed: ' + path, writes);
-          form.append(part.name, new Blob([readFileSync(path)], part.contentType ? { type: part.contentType } : {}), part.filename ?? basename(path));
-        } else form.append(fill(part.name, resolve), fill(part.value ?? '', resolve));
-      }
-      body = form;
-    }
-
-    const write: Write | undefined = isWrite(req.method) ? { method: req.method, url: requestUrl } : undefined;
-    if (write) writes.push(write);
-    const out = await send(req.method, currentUrl, headers, body, (res) => {
-      sent += 1;
-      if (write) write.status = res.status;
-    });
-    currentUrl = out.url;
-    let text = await out.res.text();
-    if (!req.xhr) landing = currentUrl;
-    const got = String(out.first.status)[0] + 'xx';
-    if (req.expect && got !== req.expect) {
-      throw new ReplayError(req.id + ' ' + req.method + ' ' + requestUrl + ' answered ' + out.first.status + ' where ' + req.expect + ' was recorded (expired session?)', writes);
-    }
-    if (!req.expect && write && out.first.status >= 400) throw new ReplayError(req.id + ' ' + req.method + ' ' + requestUrl + ' answered ' + out.first.status, writes);
-    if (out.res !== out.first && (out.res.status < 200 || out.res.status >= 300)) throw new ReplayError(req.id + ' ended at ' + currentUrl + ' with ' + out.res.status, writes);
-    if (req.lands && !landsOn(req.lands, currentUrl)) throw new ReplayError(req.id + ' landed on ' + landingOf(currentUrl) + ', recorded ' + req.lands, writes);
-    const problem = req.answer && answerProblem(req.answer, text);
-    if (problem) throw new ReplayError(req.id + ' ' + req.method + ' ' + requestUrl + ' answered ' + out.first.status + ' with ' + problem, writes);
-
-    if (req.paginate) {
-      const p = req.paginate;
-      const root = JSON.parse(text) as unknown;
-      const firstItems = selectJson(root, p.items);
-      if (!Array.isArray(firstItems)) throw new ReplayError(req.id + ': paginates but ' + (p.items || 'the response') + ' is not a list', writes);
-      const all = [...firstItems];
-      let page = root;
-      let pageUrl = currentUrl;
-      let lastLength = firstItems.length;
-      const seen = new Set([pageUrl]);
-      for (let n = 1; n < p.maxPages && lastLength > 0; n++) {
-        const u = new URL(pageUrl);
-        let next: string | undefined;
-        if ('url' in p.next) {
-          const v = selectJson(page, p.next.url);
-          if (typeof v === 'string' && v !== '' && new URL(v, u).origin === u.origin) next = new URL(v, u).href;
-        } else if ('json' in p.next) {
-          const v = selectJson(page, p.next.json);
-          if ((typeof v === 'string' || typeof v === 'number') && String(v) !== '' && u.searchParams.get(p.query!) !== String(v)) {
-            u.searchParams.set(p.query!, String(v));
-            next = u.href;
-          }
-        } else if (lastLength >= firstItems.length && Number.isFinite(Number(u.searchParams.get(p.query!) ?? NaN))) {
-          u.searchParams.set(p.query!, String(Number(u.searchParams.get(p.query!)) + p.next.step));
-          next = u.href;
-        }
-        if (next === undefined || seen.has(next)) break;
-        seen.add(next);
-        const res = await send('GET', next, headers, undefined, () => {
-          sent += 1;
-        });
-        if (res.first.status < 200 || res.first.status >= 300) throw new ReplayError(req.id + ': page ' + (n + 1) + ' answered ' + res.first.status, writes);
-        page = JSON.parse(await res.res.text()) as unknown;
-        const items = selectJson(page, p.items);
-        const list = Array.isArray(items) ? items : [];
-        all.push(...list);
-        lastLength = list.length;
-        pageUrl = next;
-      }
-      if (all.length > firstItems.length) text = JSON.stringify(withItems(root, p.items, all));
-    }
-    responses.push({ method: req.method, url: requestUrl, status: out.first.status, body: text });
-
-    const location = out.first.headers.get('location');
-    const response = location ? { body: text, url: currentUrl, location: new URL(location, requestUrl).href } : { body: text, url: currentUrl };
-    for (const [name, rule] of Object.entries(req.extract ?? {})) {
-      const value = applyRule(rule, response);
-      if (value === undefined) throw new ReplayError(req.id + ': could not extract ' + name + ' from the response', writes);
-      vars[name] = value;
-    }
-  }
-
-  const outputs: Record<string, unknown> = {};
-  for (const spec of recipe.outputs) {
-    const pattern = fill(spec.request, resolve);
-    const match = responses.filter((r) => matchesPattern(pattern, r)).at(-1);
-    let value: unknown;
-    try {
-      value = match ? JSON.parse(match.body) : undefined;
-    } catch {
-      value = undefined;
-    }
-    if (value !== undefined && spec.json !== undefined) value = selectJson(value, spec.json);
-    if (value === undefined) throw new ReplayError('capture ' + spec.as + ': no JSON from ' + pattern + ' in the replay', writes);
-    outputs[spec.as] = spec.fields ? project(value, spec.fields) : value;
-  }
-  return { outputs, finalUrl: landing ?? currentUrl, requestsSent: sent, writes };
-}
-
-// ---- command line ---------------------------------------------------------
-
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const params: Record<string, string> = {};
-  const options: Options = {};
-  const argv = process.argv.slice(2);
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    const value = argv[i + 1];
-    if (!arg.startsWith('--') || value === undefined) {
-      console.error('usage: node ' + basename(process.argv[1]) + ' ' + RECIPE.params.map((p) => '--' + p + ' <value>').join(' ') + ' [--cookie-file path] [--cookie header]');
-      process.exit(2);
-    }
-    i++;
-    if (arg === '--cookie-file') options.cookieFile = value;
-    else if (arg === '--cookie') options.cookie = value;
-    else params[arg.slice(2)] = value;
-  }
-  ${fn}(params as unknown as Params, options).then(
-    (result) => console.log(JSON.stringify(result, null, 2)),
-    (err: unknown) => {
-      console.error('error: ' + (err instanceof Error ? err.message : String(err)));
-      if (err instanceof ReplayError && err.writes.length > 0) console.error('writes already sent: ' + JSON.stringify(err.writes) + ' (do not retry blindly)');
-      process.exit(1);
-    },
-  );
-}
+if (isMain(import.meta.url)) process.exitCode = await clientMain(SPEC, process.argv.slice(2));
 `;
 }
 
+/** A JSON text inside a Python string: both languages read these escapes alike. */
 function pyLiteral(value: unknown): string {
-  // JSON is valid Python once its three keywords are swapped; strings are
-  // re-encoded with json.loads at import time to keep escapes exact.
-  return `json.loads(${JSON.stringify(JSON.stringify(value))})`;
+  // Astral characters as \\uD83D\\uDE00 are two characters to Python, but json.loads joins them.
+  const ascii = JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return `json.loads(${JSON.stringify(ascii)})`;
 }
 
 function emitPy(recipe: Recipe, info: EmitInfo): string {
   const fn = snake(recipe.flow);
-  const env = envVars(recipe);
-  const writes = recipe.requests.some((r) => !['GET', 'HEAD', 'OPTIONS'].includes(r.method.toUpperCase()));
-  const signature = recipe.params.map((p) => `${JSON.stringify(p)}: …`).join(', ');
+  const file = clientFileName(recipe.flow, 'py');
   return `#!/usr/bin/env python3
-${header(recipe, info, '#')}
-#
-# Python >= 3.9, standard library only.
-#   from ${fn}_client import ${fn}
-#   result = ${fn}({${signature}}, cookie_file="~/.local/share/rastro/sessions/default/cookies.json")
-# or from a shell:
-#   python3 ${fn}_client.py ${recipe.params.map((p) => `--${p} …`).join(' ')}${recipe.params.length > 0 ? ' ' : ''}--cookie-file <cookies.json>
-${Object.keys(env).length > 0 ? `#\n# Keyring parameters, read from the environment: ${Object.values(env).join(', ')}\n` : ''}${writes ? '#\n# WARNING: this client sends writes. Running it twice does the work twice.\n' : ''}
-import html
-import json
-import os
-import re
-import socket
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
-from email.utils import parsedate_to_datetime
+${comments('#', [
+    ...header(recipe, info),
+    '',
+    'Python >= 3.9, standard library only.',
+    `  from ${file.replace(/\.py$/, '')} import ${fn}`,
+    `  result = ${fn}({${recipe.params.map((p) => `${JSON.stringify(p)}: "…"`).join(', ')}}, cookie_file="${COOKIES}")`,
+    'or from a shell:',
+    `  python3 ${file} ${cliExample(recipe)}`,
+    ...footer(recipe),
+  ])}
 
-RECIPE = ${pyLiteral({ params: recipe.params, requests: recipe.requests, outputs: recipe.outputs ?? [], generate: recipe.generate ?? {} })}
+${PYTHON_IMPORTS}
 
-ENV = ${pyLiteral(env)}
 
+${PYTHON_RUNTIME}
 
-class ReplayError(Exception):
-    """A replay that stopped. \`writes\` lists the writes already sent: retrying could repeat them."""
 
-    def __init__(self, message, writes):
-        super().__init__(message)
-        self.writes = list(writes)
+# ---- this client ---------------------------------------------------------------
 
+_SPEC = ${pyLiteral(clientSpec(recipe, info))}
 
-def ${fn}(params, cookie=None, cookie_file=None, allow_file=None, timeout=30.0):
-    """Runs the recipe. \`cookie\` is a Cookie header (default $COOKIE), \`cookie_file\` a
-    Rastro session cookies.json (default $RASTRO_COOKIES)."""
-    values = {k: str(v) for k, v in params.items()}
-    for name in RECIPE["params"]:
-        if name not in values:
-            raise ValueError("missing parameter " + name)
-    for name, variable in ENV.items():
-        if variable not in os.environ:
-            raise ValueError("missing environment variable " + variable + " (keyring parameter " + name + ")")
-        values[name] = os.environ[variable]
-    return _replay(RECIPE, values, cookie, cookie_file, allow_file, timeout)
 
-
-# ---- runtime: the same rules as Rastro's HTTP runner ----------------------
-
-_VAR = re.compile(r"\\{\\{\\s*(cookie:[^}\\s]+|[A-Za-z_][A-Za-z0-9_]*)(\\|number)?\\s*\\}\\}")
-_WHOLE_NUMBER = re.compile(r"^\\{\\{\\s*([A-Za-z_][A-Za-z0-9_]*)\\|number\\s*\\}\\}$")
-
-
-def _fill(template, resolve, encode=lambda v: v):
-    def sub(m):
-        value = resolve(m.group(1))
-        if value is None:
-            raise ValueError("no value for {{" + m.group(1) + "}}")
-        return encode(value)
-
-    return _VAR.sub(sub, template)
-
-
-def _fill_deep(value, resolve):
-    if isinstance(value, str):
-        whole = _WHOLE_NUMBER.match(value)
-        if whole:
-            text = _fill("{{" + whole.group(1) + "}}", resolve)
-            if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", text):
-                raise ValueError(whole.group(1) + " must be a number, got " + json.dumps(text))
-            n = float(text)
-            return int(n) if n.is_integer() else n
-        return _fill(value, resolve)
-    if isinstance(value, list):
-        return [_fill_deep(v, resolve) for v in value]
-    if isinstance(value, dict):
-        return {_fill(k, resolve): _fill_deep(v, resolve) for k, v in value.items()}
-    return value
-
-
-def _is_write(method):
-    return method.upper() not in ("GET", "HEAD", "OPTIONS")
-
-
-_MISSING = object()
-
-
-def _select(node, path):
-    tokens = re.findall(r"[^.\\[\\]]+|\\[\\d+\\]|\\[\\*\\]", path) if path.strip() else []
-
-    def step(n, rest):
-        if not rest:
-            return n
-        if isinstance(n, str):
-            try:
-                return step(json.loads(n), rest)
-            except ValueError:
-                return _MISSING
-        head, tail = rest[0], rest[1:]
-        if head == "[*]":
-            if not isinstance(n, list):
-                return _MISSING
-            return [v for v in (step(el, tail) for el in n) if v is not _MISSING]
-        if head.startswith("["):
-            i = int(head[1:-1])
-            return step(n[i], tail) if isinstance(n, list) and i < len(n) else _MISSING
-        if isinstance(n, dict) and head in n:
-            return step(n[head], tail)
-        return _MISSING
-
-    return step(node, tokens)
-
-
-def _project(value, fields):
-    def one(el):
-        out = {}
-        for name, path in fields.items():
-            v = _select(el, path)
-            out[name] = None if v is _MISSING else v
-        return out
-
-    return [one(el) for el in value] if isinstance(value, list) else one(value)
-
-
-def _with_items(root, path, items):
-    tokens = re.findall(r"[^.\\[\\]]+|\\[\\d+\\]", path)
-
-    def put(node, i):
-        if i == len(tokens):
-            return items
-        token = tokens[i]
-        if token.startswith("["):
-            copy = list(node) if isinstance(node, list) else []
-            idx = int(token[1:-1])
-            while len(copy) <= idx:
-                copy.append(None)
-            copy[idx] = put(copy[idx], i + 1)
-            return copy
-        copy = dict(node) if isinstance(node, dict) else {}
-        copy[token] = put(copy.get(token), i + 1)
-        return copy
-
-    return put(root, 0)
-
-
-def _input_value(page, name):
-    for tag in re.findall(r"<input\\b[^>]*>", page, re.I):
-        attrs = {}
-        for m in re.finditer(r"([^\\s=/>]+)\\s*=\\s*(?:\\"([^\\"]*)\\"|'([^']*)'|([^\\s>]+))", tag):
-            attrs[m.group(1).lower()] = html.unescape(m.group(2) or m.group(3) or m.group(4) or "")
-        if attrs.get("name") == name:
-            return attrs.get("value")
-    return None
-
-
-def _scalar(v):
-    if isinstance(v, bool) or v is _MISSING or v is None:
-        return None
-    if isinstance(v, float) and v.is_integer():
-        return str(int(v))
-    return str(v) if isinstance(v, (str, int, float)) else None
-
-
-def _apply_rule(rule, res):
-    if "json" in rule:
-        try:
-            return _scalar(_select(json.loads(res["body"]), rule["json"]))
-        except ValueError:
-            return None
-    if "input" in rule:
-        return _input_value(res["body"], rule["input"])
-    if "query" in rule:
-        q = urllib.parse.parse_qs(urllib.parse.urlsplit(res["url"]).query, keep_blank_values=True)
-        return q[rule["query"]][0] if rule["query"] in q else None
-    text = res["body"] if rule["from"] == "body" else res["url"] if rule["from"] == "url" else res.get("location", "")
-    m = re.search(rule["regex"], text)
-    if not m:
-        return None
-    raw = m.group(1)
-    return html.unescape(raw) if rule.get("decode") == "html" else _decode_js(raw) if rule.get("decode") == "js" else raw
-
-
-def _decode_js(text):
-    def one(m):
-        if m.group(3) is None:
-            return chr(int(m.group(1) or m.group(2), 16))
-        return {"n": "\\n", "r": "\\r", "t": "\\t"}.get(m.group(3), m.group(3))
-    return re.sub(r"\\\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([^ux]))", one, text)
-
-
-def _matches(pattern, r):
-    parts = pattern.split()
-    if len(parts) != 3:
-        return False
-    method, target, status = parts
-    if method.upper() != r["method"].upper():
-        return False
-    u = urllib.parse.urlsplit(r["url"])
-    path = u.path + ("?" + u.query if "?" in target and u.query else "")
-    if "*" in target:
-        if not re.match("^" + ".*".join(re.escape(p) for p in target.split("*")) + "$", path):
-            return False
-    elif path != target:
-        return False
-    return r["status"] == int(status) if status.isdigit() else str(r["status"])[0] == status[0]
-
-
-def _set_query(url, name, value):
-    u = urllib.parse.urlsplit(url)
-    pairs = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True) if k != name]
-    pairs.append((name, value))
-    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(pairs), u.fragment))
-
-
-def _get_query(url, name):
-    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
-    return q[name][0] if name in q else None
-
-
-def _origin(url):
-    u = urllib.parse.urlsplit(url)
-    return u.scheme + "://" + u.netloc
-
-
-class _Jar:
-    def __init__(self):
-        self.cookies = []
-        self.changed = False
-
-    @staticmethod
-    def _domain_ok(host, c):
-        return host == c["domain"] if c["hostOnly"] else host == c["domain"] or host.endswith("." + c["domain"])
-
-    @staticmethod
-    def _path_ok(path, cp):
-        return path == cp or (path.startswith(cp) and (cp.endswith("/") or path[len(cp):len(cp) + 1] == "/"))
-
-    def _live(self):
-        now = time.time()
-        self.cookies = [c for c in self.cookies if c["expires"] == -1 or c["expires"] > now]
-        return self.cookies
-
-    def header(self, url):
-        u = urllib.parse.urlsplit(url)
-        host = u.hostname or ""
-        secure = u.scheme == "https" or host in ("127.0.0.1", "localhost")
-        hits = [c for c in self._live() if self._domain_ok(host, c) and self._path_ok(u.path or "/", c["path"]) and (not c["secure"] or secure)]
-        hits.sort(key=lambda c: -len(c["path"]))
-        return "; ".join(c["name"] + "=" + c["value"] for c in hits)
-
-    def get(self, name, url):
-        u = urllib.parse.urlsplit(url)
-        for c in self._live():
-            if c["name"] == name and self._domain_ok(u.hostname or "", c) and self._path_ok(u.path or "/", c["path"]):
-                return c["value"]
-        return None
-
-    def store(self, url, lines):
-        u = urllib.parse.urlsplit(url)
-        host = u.hostname or ""
-        for line in lines:
-            pair, *attrs = line.split(";")
-            if "=" not in pair or pair.index("=") == 0:
-                continue
-            name, value = pair.split("=", 1)
-            slash = (u.path or "/").rfind("/")
-            c = {"name": name.strip(), "value": value.strip(), "domain": host, "hostOnly": True,
-                 "path": u.path[:slash] if slash > 0 else "/", "secure": False, "expires": -1}
-            for attr in attrs:
-                key, _, val = attr.partition("=")
-                key, val = key.strip().lower(), val.strip()
-                if key == "domain" and val:
-                    domain = val.lstrip(".").lower()
-                    if host != domain and not host.endswith("." + domain):
-                        continue
-                    c["domain"], c["hostOnly"] = domain, False
-                elif key == "path" and val.startswith("/"):
-                    c["path"] = val
-                elif key == "secure":
-                    c["secure"] = True
-                elif key == "max-age" and re.match(r"^-?\\d+$", val):
-                    c["expires"] = 0 if int(val) <= 0 else int(time.time()) + int(val)
-                elif key == "expires":
-                    try:
-                        c["expires"] = int(parsedate_to_datetime(val).timestamp())
-                    except (TypeError, ValueError):
-                        pass
-            self.changed = True
-            self.cookies = [o for o in self.cookies if not (o["name"] == c["name"] and o["domain"] == c["domain"] and o["path"] == c["path"])]
-            if c["expires"] == -1 or c["expires"] > time.time():
-                self.cookies.append({**c, "fresh": True})
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
-
-
-def _http(method, url, headers, body, timeout):
-    request = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with _OPENER.open(request, timeout=timeout) as res:
-            return res.status, res.headers, res.read()
-    except urllib.error.HTTPError as err:
-        return err.code, err.headers, err.read()
-
-
-def _decode(data, headers):
-    charset = headers.get_content_charset() if headers is not None else None
-    return data.decode(charset or "utf-8", errors="replace")
-
-
-def _multipart(parts):
-    boundary = "----rastro" + uuid.uuid4().hex
-    out = b""
-    for name, filename, content_type, data in parts:
-        disposition = 'form-data; name="' + name + '"' + ('; filename="' + filename + '"' if filename is not None else "")
-        out += ("--" + boundary + "\\r\\nContent-Disposition: " + disposition + "\\r\\n").encode()
-        if content_type:
-            out += ("Content-Type: " + content_type + "\\r\\n").encode()
-        out += b"\\r\\n" + data + b"\\r\\n"
-    out += ("--" + boundary + "--\\r\\n").encode()
-    return out, "multipart/form-data; boundary=" + boundary
-
-
-def _seed_jar(recipe, cookie, cookie_file):
-    jar = _Jar()
-    path = cookie_file or os.environ.get("RASTRO_COOKIES")
-    if path:
-        with open(os.path.expanduser(path), encoding="utf-8") as f:
-            jar.cookies = json.load(f)
-    header = cookie if cookie is not None else os.environ.get("COOKIE")
-    if header:
-        # One header is one site's session: the first request's, never every host's.
-        hosts = [urllib.parse.urlsplit(_VAR.sub("x", recipe["requests"][0]["url"])).hostname]
-        for pair in header.split(";"):
-            if "=" not in pair or pair.index("=") == 0:
-                continue
-            name, value = pair.split("=", 1)
-            for host in hosts:
-                jar.cookies.append({"name": name.strip(), "value": value.strip(), "domain": host, "hostOnly": True,
-                                    "path": "/", "secure": False, "expires": -1})
-    return jar
-
-
-def _generated(kind):
-    now = time.time()
-    if kind == "uuid":
-        return str(uuid.uuid4())
-    if kind == "iso":
-        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % int(now * 1000 % 1000)
-    return str(int(now if kind == "s" else now * 1000))
-
-
-def _landing(href):
-    """A path with its query names. A new name (error, pending) is how many sites say no with a redirect."""
-    u = urllib.parse.urlsplit(href)
-    names = sorted({urllib.parse.quote(k, safe="!~*'()") for k, _ in urllib.parse.parse_qsl(u.query, keep_blank_values=True)})
-    return (u.path or "/") + ("?" + "&".join(names) if names else "")
-
-
-def _lands_on(pattern, href):
-    return re.fullmatch("[^/?]+".join(re.escape(p) for p in pattern.split("*")), _landing(href)) is not None
-
-
-def _answer_problem(answer, body):
-    """Why a 200 is not a yes: an error field the recording did not have, or a flag that changed."""
-    try:
-        got = json.loads(body)
-    except ValueError:
-        return None
-    if not isinstance(got, dict):
-        return None
-    for key, want in answer.items():
-        v = got.get(key)
-        empty = v is None or v is False or v == "" or v == []
-        if (not empty) if want is None else (isinstance(v, bool) != isinstance(want, bool) or v != want):
-            return key + ": " + json.dumps(v, ensure_ascii=False)[:160]
-    return None
-
-
-def _segment(value):
-    if value in ("", ".", ".."):
-        raise ValueError(json.dumps(value) + " cannot be part of a path")
-    return urllib.parse.quote(value, safe="")
-
-
-def _save_jar(jar, cookie_file):
-    path = cookie_file or os.environ.get("RASTRO_COOKIES")
-    if not path:
-        return
-    path = os.path.expanduser(path)
-    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
-        json.dump(jar.cookies, f)
-    os.replace(path + ".tmp", path)
-
-
-def _replay(recipe, params, cookie, cookie_file, allow_file, timeout):
-    """Whatever fails, the caller learns which writes went out, and a rotated session is kept."""
-    jar = _seed_jar(recipe, cookie, cookie_file)
-    writes = []
-    try:
-        return _replay_inner(recipe, params, jar, writes, allow_file, timeout)
-    except ReplayError:
-        raise
-    except Exception as err:
-        refused = isinstance(getattr(err, "reason", None), (ConnectionRefusedError, socket.gaierror))
-        if refused and writes and writes[-1]["status"] is None:
-            writes.pop()
-        raise ReplayError(type(err).__name__ + ": " + str(err), writes) from err
-    finally:
-        if jar.changed:
-            _save_jar(jar, cookie_file)
-
-
-def _replay_inner(recipe, params, jar, writes, allow_file, timeout):
-    hosts = {urllib.parse.urlsplit(_VAR.sub("x", r["url"])).hostname for r in recipe["requests"]}
-    variables = dict(params)
-    variables.update({name: _generated(kind) for name, kind in recipe["generate"].items()})
-    responses = []
-    state = {"url": "", "landing": None, "sent": 0}
-
-    def resolve(name):
-        if name.startswith("cookie:"):
-            if name.endswith("|decode"):
-                raw = jar.get(name[7:-7], state["url"])
-                return None if raw is None else urllib.parse.unquote(raw)
-            return jar.get(name[7:], state["url"])
-        return variables.get(name)
-
-    def send(method, url, headers, body, on_first):
-        headers = dict(headers)
-        first = None
-        for hop in range(11):
-            cookie_header = jar.header(url)
-            if cookie_header:
-                headers["Cookie"] = cookie_header
-            else:
-                headers.pop("Cookie", None)
-            status, res_headers, data = _http(method, url, headers, body, timeout)
-            jar.store(url, res_headers.get_all("Set-Cookie") or [] if res_headers is not None else [])
-            if first is None:
-                first = (status, res_headers)
-                on_first(status, res_headers)
-            location = res_headers.get("Location") if res_headers is not None else None
-            if 300 <= status < 400 and location and hop < 10:
-                nxt = urllib.parse.quote(urllib.parse.urljoin(url, location), safe="%/:=&?~#+!$,;'@()*[]")
-                if _origin(nxt) != _origin(url):
-                    headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "origin") and not k.lower().startswith("x-")}
-                if status in (307, 308) and _is_write(method) and urllib.parse.urlsplit(nxt).hostname not in hosts:
-                    raise ReplayError(method + " redirected to " + str(urllib.parse.urlsplit(nxt).hostname) + ", a host this recipe never writes to: not followed", writes)
-                url = nxt
-                if status == 303 or (status in (301, 302) and method not in ("GET", "HEAD")):
-                    method, body = "GET", None
-                    headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
-                continue
-            return first, _decode(data, res_headers), url, status
-        raise ReplayError("too many redirects", writes)
-
-    for req in recipe["requests"]:
-        state["url"] = _VAR.sub("x", req["url"])
-        url = _fill(req["url"], resolve, _segment)
-        query = [(_fill(q["name"], resolve), _fill(q["value"], resolve)) for q in req.get("query", [])]
-        if query:
-            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(query)
-        state["url"] = url
-        request_url = url
-        headers = {name: _fill(value, resolve) for name, value in req.get("headers", {}).items()}
-        body = None
-        if "form" in req:
-            body = urllib.parse.urlencode([(_fill(f["name"], resolve), _fill(f["value"], resolve)) for f in req["form"]]).encode()
-        elif "json" in req:
-            body = json.dumps(_fill_deep(req["json"], resolve)).encode()
-        elif "raw" in req:
-            body = _fill(req["raw"], resolve).encode()
-        elif "multipart" in req:
-            parts = []
-            for part in req["multipart"]:
-                if "file" in part:
-                    path = os.path.expanduser(_fill(part["file"], resolve))
-                    if allow_file is not None and not allow_file(path):
-                        raise ReplayError(req["id"] + ": file not allowed: " + path, writes)
-                    with open(path, "rb") as f:
-                        parts.append((part["name"], part.get("filename", os.path.basename(path)), part.get("contentType"), f.read()))
-                else:
-                    parts.append((_fill(part["name"], resolve), None, None, _fill(part.get("value", ""), resolve).encode()))
-            body, content_type = _multipart(parts)
-            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
-            headers["Content-Type"] = content_type
-
-        write = {"method": req["method"], "url": request_url, "status": None} if _is_write(req["method"]) else None
-        if write is not None:
-            writes.append(write)
-
-        def on_first(status, _headers, write=write):
-            state["sent"] += 1
-            if write is not None:
-                write["status"] = status
-
-        (status, first_headers), text, state["url"], final = send(req["method"], url, headers, body, on_first)
-        if not req.get("xhr"):
-            state["landing"] = state["url"]
-        if req.get("expect") and str(status)[0] + "xx" != req["expect"]:
-            raise ReplayError(req["id"] + " " + req["method"] + " " + request_url + " answered " + str(status)
-                              + " where " + req["expect"] + " was recorded (expired session?)", writes)
-        if not req.get("expect") and write is not None and status >= 400:
-            raise ReplayError(req["id"] + " " + req["method"] + " " + request_url + " answered " + str(status), writes)
-        if final != status and not 200 <= final < 300:
-            raise ReplayError(req["id"] + " ended at " + state["url"] + " with " + str(final), writes)
-        if req.get("lands") and not _lands_on(req["lands"], state["url"]):
-            raise ReplayError(req["id"] + " landed on " + _landing(state["url"]) + ", recorded " + req["lands"], writes)
-        problem = _answer_problem(req["answer"], text) if "answer" in req else None
-        if problem:
-            raise ReplayError(req["id"] + " " + req["method"] + " " + request_url + " answered " + str(status) + " with " + problem, writes)
-
-        p = req.get("paginate")
-        if p:
-            root = json.loads(text)
-            first_items = _select(root, p["items"])
-            if not isinstance(first_items, list):
-                raise ReplayError(req["id"] + ": paginates but " + (p["items"] or "the response") + " is not a list", writes)
-            items_all, page, page_url, last_len = list(first_items), root, state["url"], len(first_items)
-            seen = {page_url}
-            for n in range(1, p["maxPages"]):
-                if last_len == 0:
-                    break
-                nxt = None
-                if "url" in p["next"]:
-                    v = _select(page, p["next"]["url"])
-                    if isinstance(v, str) and v and _origin(urllib.parse.urljoin(page_url, v)) == _origin(page_url):
-                        nxt = urllib.parse.urljoin(page_url, v)
-                elif "json" in p["next"]:
-                    v = _scalar(_select(page, p["next"]["json"]))
-                    if v and _get_query(page_url, p["query"]) != v:
-                        nxt = _set_query(page_url, p["query"], v)
-                elif last_len >= len(first_items):
-                    current = _get_query(page_url, p["query"])
-                    if current is not None and re.match(r"^-?\\d+$", current):
-                        nxt = _set_query(page_url, p["query"], str(int(current) + p["next"]["step"]))
-                if nxt is None or nxt in seen:
-                    break
-                seen.add(nxt)
-
-                def count(_status, _headers):
-                    state["sent"] += 1
-
-                (page_status, _h), page_text, _u, _f = send("GET", nxt, headers, None, count)
-                if not 200 <= page_status < 300:
-                    raise ReplayError(req["id"] + ": page " + str(n + 1) + " answered " + str(page_status), writes)
-                page = json.loads(page_text)
-                items = _select(page, p["items"])
-                items = items if isinstance(items, list) else []
-                items_all.extend(items)
-                last_len, page_url = len(items), nxt
-            if len(items_all) > len(first_items):
-                text = json.dumps(_with_items(root, p["items"], items_all))
-        responses.append({"method": req["method"], "url": request_url, "status": status, "body": text})
-
-        response = {"body": text, "url": state["url"]}
-        location = first_headers.get("Location") if first_headers is not None else None
-        if location:
-            response["location"] = urllib.parse.urljoin(request_url, location)
-        for name, rule in req.get("extract", {}).items():
-            value = _apply_rule(rule, response)
-            if value is None:
-                raise ReplayError(req["id"] + ": could not extract " + name + " from the response", writes)
-            variables[name] = value
-
-    outputs = {}
-    for spec in recipe["outputs"]:
-        pattern = _fill(spec["request"], resolve)
-        hits = [r for r in responses if _matches(pattern, r)]
-        value = _MISSING
-        if hits:
-            try:
-                value = json.loads(hits[-1]["body"])
-            except ValueError:
-                value = _MISSING
-        if value is not _MISSING and "json" in spec:
-            value = _select(value, spec["json"])
-        if value is _MISSING:
-            raise ReplayError("capture " + spec["as"] + ": no JSON from " + pattern + " in the replay", writes)
-        outputs[spec["as"]] = _project(value, spec["fields"]) if "fields" in spec else value
-    return {"outputs": outputs, "finalUrl": state["landing"] or state["url"], "requestsSent": state["sent"], "writes": writes}
-
-
-# ---- command line ---------------------------------------------------------
-
-def _main(argv):
-    params, cookie, cookie_file = {}, None, None
-    i = 0
-    while i < len(argv):
-        if not argv[i].startswith("--") or i + 1 >= len(argv):
-            print("usage: " + os.path.basename(sys.argv[0]) + " " + " ".join("--" + p + " <value>" for p in RECIPE["params"])
-                  + " [--cookie-file path] [--cookie header]", file=sys.stderr)
-            return 2
-        key, value = argv[i][2:], argv[i + 1]
-        i += 2
-        if key == "cookie-file":
-            cookie_file = value
-        elif key == "cookie":
-            cookie = value
-        else:
-            params[key] = value
-    try:
-        print(json.dumps(${fn}(params, cookie=cookie, cookie_file=cookie_file), indent=2, ensure_ascii=False))
-    except (ReplayError, ValueError, OSError) as err:
-        print("error: " + str(err), file=sys.stderr)
-        if isinstance(err, ReplayError) and err.writes:
-            print("writes already sent: " + json.dumps(err.writes) + " (do not retry blindly)", file=sys.stderr)
-        return 1
-    return 0
+def ${fn}(params=None, cookie=None, cookie_file=None, allow_file=None, timeout=30.0):
+    """Runs the recipe. 'cookie' is a Cookie header for the host of the first request (default
+    $COOKIE), 'cookie_file' a Rastro session cookies.json (default $RASTRO_COOKIES)."""
+    return _run_client(_SPEC, params or {}, cookie, cookie_file, allow_file, timeout)
 
 
 if __name__ == "__main__":
-    sys.exit(_main(sys.argv[1:]))
+    sys.exit(_client_main(_SPEC, sys.argv[1:]))
 `;
 }
