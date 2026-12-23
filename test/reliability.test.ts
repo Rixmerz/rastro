@@ -267,9 +267,15 @@ describe('the session proxy (FI15)', () => {
     // One tunnel for the replay, one for the recipe.
     expect(proxied.filter((p) => p === 'CONNECT shop.test:80')).toHaveLength(2);
     expect(pages.hits.find((h) => h.path === '/api/ok/recipe')!.body).toBe('b');
-    await expect(core.open({ proxy: 'none' })).rejects.toThrow('already running with another proxy');
     expect(loadProxy(paths)!.server).toBe(`http://${address}`);
     if (process.platform !== 'win32') expect(statSync(join(paths.root, 'proxy.json')).mode & 0o777).toBe(0o600);
+
+    // Another proxy takes another browser, and it is said.
+    expect((await core.open({ settings: { proxy: 'none' } })).text).toMatch(/browser restarted with: .* could not go back to http:\/\/shop\.test\/price: no such host/);
+    expect(loadProxy(paths)).toBeUndefined();
+    const before = proxied.length;
+    await core.goto({ url: 'http://shop.test/price' }).catch(() => undefined);
+    expect(proxied).toHaveLength(before);
   });
 
   test('addresses, credentials and exceptions', () => {
