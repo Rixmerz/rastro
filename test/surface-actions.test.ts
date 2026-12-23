@@ -172,7 +172,7 @@ const ELSEWHERE: Record<string, string> = {
   routineRun: 'read-engine.test.ts',
   flowLink: 'read-engine.test.ts',
   close: 'surface-behaviour.test.ts',
-  allow: 'guard.test.ts',
+  allow: 'engine.test.ts',
   approve: 'guard.test.ts',
 };
 

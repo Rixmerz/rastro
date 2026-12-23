@@ -23,6 +23,8 @@ beforeAll(() => {
   process.env.RASTRO_HOME = home;
   process.env.XDG_RUNTIME_DIR = runtime;
   process.env.RASTRO_ENGINE_MODULE = FAKE_ENGINE;
+  // Node writes it as a daemon exits, into the folder being deleted.
+  process.env.NODE_DISABLE_COMPILE_CACHE = '1';
 });
 
 afterAll(async () => {
@@ -36,7 +38,8 @@ afterAll(async () => {
   delete process.env.RASTRO_HOME;
   delete process.env.XDG_RUNTIME_DIR;
   delete process.env.RASTRO_ENGINE_MODULE;
-  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  delete process.env.NODE_DISABLE_COMPILE_CACHE;
+  rmSync(home, { recursive: true, force: true });
   rmSync(runtime, { recursive: true, force: true });
 });
 

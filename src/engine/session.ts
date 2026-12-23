@@ -418,7 +418,9 @@ export class Session {
       // escape away from a profile holding live logins. Keep the sandbox,
       // unless the user said otherwise for this machine (root in a container).
       chromiumSandbox: !sandboxDisabled(),
-      ...(proxy ? { proxy } : {}),
+      // Without its login: Playwright would answer it by intercepting requests
+      // itself, and two interceptors stop each other. The guard answers.
+      ...(proxy ? { proxy: { server: proxy.server, ...(proxy.bypass === undefined ? {} : { bypass: proxy.bypass }) } } : {}),
       env: browserEnv(),
       acceptDownloads: true,
       downloadsPath: paths.downloads,
@@ -544,9 +546,8 @@ export class Session {
 
   /** User and password for a site that asks for them before showing any page.
    * Only that origin gets them: any other can answer 401 too. */
-  async setHttpAuth(httpAuth: { username: string; password: string; origin: string }): Promise<void> {
+  setHttpAuth(httpAuth: { username: string; password: string; origin: string }): void {
     this.httpAuth = httpAuth;
-    await this.applyAccess();
   }
 
   private async applyAccess(): Promise<void> {
@@ -554,8 +555,12 @@ export class Session {
       await this.context.grantPermissions(['geolocation']);
       await this.context.setGeolocation(this.geolocation);
     }
-    // Deprecated for tests, which can start another context; a session cannot.
-    if (this.httpAuth !== undefined) await this.context.setHTTPCredentials(this.httpAuth);
+  }
+
+  /** The login for `url` as a header, for a request sent outside any page. */
+  authHeader(url: string): Record<string, string> {
+    if (this.httpAuth === undefined || !URL.canParse(url) || new URL(url).origin !== this.httpAuth.origin) return {};
+    return { authorization: `Basic ${Buffer.from(`${this.httpAuth.username}:${this.httpAuth.password}`).toString('base64')}` };
   }
 
   /** Sets (or with null, clears) the screen-size emulation on every open tab. */
@@ -903,6 +908,20 @@ export class Session {
         // The request died with its page before we answered: nothing was sent.
       });
     });
+    const answered = new Set<string>();
+    client.on('Fetch.authRequired', (event) => {
+      const { requestId, authChallenge } = event as { requestId: string; authChallenge: { source?: string; origin: string } };
+      const proxy = loadProxy(this.paths);
+      const login =
+        authChallenge.source === 'Proxy' ? (proxy?.username === undefined ? undefined : { username: proxy.username, password: proxy.password ?? '' })
+        : this.httpAuth?.origin === authChallenge.origin ? { username: this.httpAuth.username, password: this.httpAuth.password }
+        : undefined;
+      // Once each: asked again for the same request, the login was wrong.
+      const go = login !== undefined && !answered.has(requestId);
+      answered.add(requestId);
+      const authChallengeResponse = go ? { response: 'ProvideCredentials' as const, ...login } : { response: login === undefined ? ('Default' as const) : ('CancelAuth' as const) };
+      void client.send('Fetch.continueWithAuth', { requestId, authChallengeResponse }).catch(() => undefined);
+    });
     const sockets: WebSocketGuard = {
       maySend: (url) => this.mayWrite('GET', url) || this.mayWrite('POST', url),
       mayConnect: (url) => this.mayReach(url),
@@ -917,7 +936,7 @@ export class Session {
     await guardWebSockets(this.context, sockets);
     this.workers = new WorkerGuard(await browser.newBrowserCDPSession(), sockets);
     await this.workers.watch();
-    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+    await client.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }], handleAuthRequests: true });
     // Workers already running (an extension's starts with the browser) keep the
     // unguarded loader they were born with: stop them, the next event starts
     // them again behind the guard.

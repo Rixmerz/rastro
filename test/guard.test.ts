@@ -3,6 +3,8 @@
 // leaving, redirects, WebSocket. Plus what must keep working under it: sign-ins
 // that end on another site, and the browser's cache.
 
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -170,7 +172,12 @@ describe('what the guard lets out is reported', () => {
       await click(engine, 'websocket in a worker');
       await until(() => evil.messages.length === 1);
       expect(evil.messages).toEqual(['from-worker']);
-      expect(await click(engine, 'websocket')).toContain(`1 websocket message sent (${evil.host})`);
+      // The message goes once the socket opens, which on a busy machine is after
+      // the action's own window: its effects have it either way.
+      await click(engine, 'websocket');
+      const action = engine.store.lastAction()!.id;
+      await until(() => evil.messages.length === 2);
+      expect((await engine.effects({ action })).text).toContain(evil.host);
       expect(engine.store.events({ types: ['ws_sent'] })).toHaveLength(2);
       expect(engine.store.events({ types: ['write_sent'] })).toHaveLength(1);
     });
@@ -290,3 +297,31 @@ describe('changing permissions on a running session', () => {
     }, parsePolicy('allowWrite: [shop.test]\neval: false\n', 'p'));
   }, 60_000);
 });
+
+test('a proxy with a login works, and a site cannot get it by asking', async () => {
+  const seen: (string | undefined)[] = [];
+  const toSite: (string | undefined)[] = [];
+  const proxy = createServer((req, res) => {
+    const auth = req.headers['proxy-authorization'];
+    seen.push(auth);
+    if (auth === undefined) res.writeHead(407, { 'proxy-authenticate': 'Basic realm="p"' }).end();
+    // A site behind it that asks for a login of its own.
+    else if (req.url === 'http://asks.test/') {
+      toSite.push(req.headers.authorization);
+      res.writeHead(401, { 'www-authenticate': 'Basic realm="s"' }).end();
+    } else res.writeHead(200, { 'content-type': 'text/html' }).end('<p>through the proxy</p>');
+  });
+  await new Promise<void>((done) => proxy.listen(0, '127.0.0.1', done));
+  const { port } = proxy.address() as AddressInfo;
+  try {
+    await withEngine({ url: 'http://shop.test/', proxy: `http://ann:let-me-out@127.0.0.1:${String(port)}` }, async (engine) => {
+      expect((await engine.read({})).text).toContain('through the proxy');
+      expect(seen).toContain(`Basic ${Buffer.from('ann:let-me-out').toString('base64')}`);
+      await expect(engine.goto({ url: 'http://asks.test/' })).rejects.toThrow('ERR_INVALID_AUTH_CREDENTIALS');
+      expect(toSite).toEqual([undefined]);
+    });
+  } finally {
+    proxy.closeAllConnections();
+    await new Promise((done) => proxy.close(done));
+  }
+}, 60_000);

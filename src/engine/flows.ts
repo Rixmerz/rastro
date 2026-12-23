@@ -104,7 +104,8 @@ export function uploadDirsOf(dirs: string[] | undefined): string[] {
  * back whatever happens. `by` is who asked, for the trace.
  */
 export async function withPermissions<T>(core: EngineCore, next: Partial<Permissions>, by: string, fn: () => Promise<T>): Promise<T> {
-  if (!core.session || core.openedToCheck) await core.open({});
+  // Also on a live session: it takes the cookies an HTTP run renewed meanwhile.
+  await core.open({});
   const previous = core.requireSession().permissions();
   setPermissions(core, next, by);
   try {
