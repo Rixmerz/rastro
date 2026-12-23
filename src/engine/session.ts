@@ -538,7 +538,8 @@ export class Session {
     const crashed = this.tabs.get(this.activeTabId)?.page;
     this.crashedTabs.delete(this.activeTabId);
     const tab = await this.openTab(this.activeTabId || undefined);
-    await crashed?.close().catch(() => undefined);
+    // A renderer that is gone may never confirm that it closed.
+    if (crashed) await within(2000, crashed.close(), () => new Error('not closed')).catch(() => undefined);
     return tab.page;
   }
 

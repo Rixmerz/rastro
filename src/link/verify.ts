@@ -13,6 +13,7 @@ import { replay } from './runtime/replay.ts';
 import type { GeneratedKind } from './runtime/types.ts';
 import { pathPattern } from './submission.ts';
 import { escapeRe } from './trace.ts';
+import { decodeIn } from './runtime/text.ts';
 import { headerOf, parseBody, type Exchange, type SentBody, type Traffic } from './traffic.ts';
 
 export interface BrowserRun {
@@ -100,7 +101,7 @@ function bodyOf(sent: Sent, theirs: Exchange): SentBody {
     const length = Number(headerOf(theirs.head.requestHeaders, 'content-length') ?? bytes.length);
     return { kind: length === bytes.length ? 'binary' : 'none' };
   }
-  const postData = bytes ? new TextDecoder(theirs.charset).decode(bytes) : (sent.body as string);
+  const postData = bytes ? decodeIn(bytes, theirs.charset) : (sent.body as string);
   const contentType = sent.headers.get('content-type') ?? '';
   return parseBody(theirs.id, { postData, requestHeaders: { 'content-type': contentType }, resourceType: theirs.head.resourceType }, contentType, theirs.charset);
 }

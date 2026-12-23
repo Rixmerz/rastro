@@ -56,9 +56,18 @@ export function charsetOf(contentType: string, head: string): string {
   }
 }
 
+// Some versions of Node 22 read windows-1252 as Latin-1, which leaves these 32 as control characters.
+const WINDOWS_1252 = '€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ';
+
+/** `bytes` as a browser reads them in `charset`, whatever the version of Node. */
+export function decodeIn(bytes: Uint8Array, charset: string): string {
+  const text = new TextDecoder(charset).decode(bytes);
+  return charset === 'windows-1252' ? text.replace(/[\x80-\x9f]/g, (c) => WINDOWS_1252[c.charCodeAt(0) - 0x80]!) : text;
+}
+
 export function decodeBytes(bytes: Uint8Array, contentType: string): { text: string; charset: string } {
   const charset = charsetOf(contentType, String.fromCharCode(...bytes.subarray(0, 1024)));
-  return { text: new TextDecoder(charset).decode(bytes), charset };
+  return { text: decodeIn(bytes, charset), charset };
 }
 
 const encoders = new Map<string, Map<string, number>>();
@@ -74,8 +83,7 @@ export function encodeBytes(text: string, charset: string | undefined): Uint8Arr
   if (!isSingleByte(charset)) throw new Error(`cannot write text in ${charset}`);
   let table = encoders.get(charset);
   if (!table) {
-    const decoder = new TextDecoder(charset);
-    table = new Map(Array.from({ length: 256 }, (_v, b): [string, number] => [decoder.decode(Uint8Array.of(b)), b]));
+    table = new Map(Array.from({ length: 256 }, (_v, b): [string, number] => [decodeIn(Uint8Array.of(b), charset), b]));
     encoders.set(charset, table);
   }
   const out: number[] = [];
