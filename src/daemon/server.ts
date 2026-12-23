@@ -6,12 +6,14 @@ import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 import { appendFileSync, chmodSync, rmSync, writeFileSync } from 'node:fs';
 import type { Engine, RpcRequest, RpcResponse, RpcResult } from '../core/types.ts';
-import { RastroError } from '../core/types.ts';
-import { assertSocketPathFits, ensurePrivateDir, runtimeDir, sessionPaths } from '../core/paths.ts';
+import { errorKind, RastroError } from '../core/types.ts';
+import { assertSocketPathFits, ensurePrivateDir, removeSocket, runtimeDir, sessionPaths } from '../core/paths.ts';
 import { maskUrlSecrets, type SecretRegistry } from '../security/redact.ts';
 
 export interface RunDaemonOptions {
   idleMs?: number;
+  /** The same for a session on the person's own profile or browser. */
+  borrowedIdleMs?: number;
   /** Called once the socket is listening, before any request is handled. */
   onListening?: () => void;
 }
@@ -20,6 +22,10 @@ function defaultIdleMs(): number {
   return Number(process.env.RASTRO_IDLE_MS) || 3_600_000;
 }
 
+/** Their browser cannot start while a session holds its profile. */
+function defaultBorrowedIdleMs(): number {
+  return Number(process.env.RASTRO_BORROWED_IDLE_MS) || 900_000;
+}
 
 function logLine(logPath: string, line: string): void {
   try {
@@ -51,10 +57,10 @@ function scrub<T>(engine: Engine, value: T): T {
 
 function errorResponse(id: number, err: unknown): RpcResponse {
   if (err instanceof RastroError) {
-    return { id, ok: false, error: { message: err.message, hint: err.hint } };
+    return { id, ok: false, error: { message: err.message, hint: err.hint, kind: errorKind(err) } };
   }
   const message = err instanceof Error ? err.message : String(err);
-  return { id, ok: false, error: { message } };
+  return { id, ok: false, error: { message, kind: errorKind(err) } };
 }
 
 /**
@@ -69,11 +75,12 @@ export async function runDaemon(
   const paths = sessionPaths(session);
   assertSocketPathFits(paths.socket);
   const idleMs = opts.idleMs ?? defaultIdleMs();
+  const borrowedIdleMs = Math.min(idleMs, opts.borrowedIdleMs ?? defaultBorrowedIdleMs());
   const logPath = `${paths.root}/daemon.log`;
 
   ensurePrivateDir(paths.root);
   ensurePrivateDir(runtimeDir());
-  rmSync(paths.socket, { force: true });
+  removeSocket(paths.socket);
 
   // The pid is what makes a wedged daemon manageable: a socket that nobody
   // answers says nothing about whether a process is still holding a browser.
@@ -84,6 +91,8 @@ export async function runDaemon(
   let idleTimer: ReturnType<typeof setTimeout>;
   let queue = Promise.resolve();
   let shuttingDown = false;
+  let pending = 0;
+  let lastUsed = Date.now();
 
   await new Promise<void>((resolveListen, rejectListen) => {
     const server: Server = createServer((socket: Socket) => {
@@ -105,64 +114,76 @@ export async function runDaemon(
     });
 
     function handleLine(line: string, socket: Socket): void {
-      resetIdle();
-      queue = queue.then(async () => {
-        let request: RpcRequest;
-        try {
-          request = JSON.parse(line) as RpcRequest;
-        } catch (err) {
-          logLine(logPath, `bad request: ${String(err)}`);
-          return;
-        }
-        let response: RpcResponse;
-        try {
-          if (request.method === 'close') {
-            const result = await engine.close(request.params);
-            response = toResponse(request.id, result);
-            socket.write(`${JSON.stringify(response)}\n`);
-            // engine.close() already shut the engine itself down (R17) — the
-            // daemon only has its own socket/timers left to tear down.
-            await shutdown({ engineAlreadyShutDown: true });
-            return;
-          }
-          const fn = engine[request.method as keyof Engine] as
-            | ((params: Record<string, unknown>) => Promise<RpcResult>)
-            | undefined;
-          if (typeof fn !== 'function') {
-            response = { id: request.id, ok: false, error: { message: `unknown method ${request.method}` } };
-          } else {
-            const result = await fn.call(engine, request.params);
-            response = toResponse(request.id, request.params?.['reveal'] === true ? result : scrub(engine, result));
-          }
-        } catch (err) {
-          response = scrub(engine, errorResponse(request.id, err));
-          logLine(logPath, scrub(engine, `error handling ${request.method}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`));
-        }
-        socket.write(`${JSON.stringify(response)}\n`);
+      pending += 1;
+      queue = queue.then(() => handle(line, socket)).finally(() => {
+        pending -= 1;
+        lastUsed = Date.now();
+        resetIdle();
       });
     }
 
-    function resetIdle(): void {
-      clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        void onIdle();
-      }, idleMs);
+    async function handle(line: string, socket: Socket): Promise<void> {
+      let request: RpcRequest;
+      try {
+        request = JSON.parse(line) as RpcRequest;
+      } catch (err) {
+        logLine(logPath, `bad request: ${String(err)}`);
+        return;
+      }
+      let response: RpcResponse;
+      try {
+        if (request.method === 'close') {
+          const result = await engine.close(request.params);
+          response = toResponse(request.id, result);
+          socket.write(`${JSON.stringify(response)}\n`);
+          // engine.close() already shut the engine itself down (R17) — the
+          // daemon only has its own socket/timers left to tear down.
+          await shutdown({ engineAlreadyShutDown: true });
+          return;
+        }
+        const fn = engine[request.method as keyof Engine] as
+          | ((params: Record<string, unknown>) => Promise<RpcResult>)
+          | undefined;
+        if (typeof fn !== 'function') {
+          response = { id: request.id, ok: false, error: { message: `unknown method ${request.method}` } };
+        } else {
+          const result = await fn.call(engine, request.params);
+          response = toResponse(request.id, request.params?.['reveal'] === true ? result : scrub(engine, result));
+        }
+      } catch (err) {
+        response = scrub(engine, errorResponse(request.id, err));
+        logLine(logPath, scrub(engine, `error handling ${request.method}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`));
+      }
+      socket.write(`${JSON.stringify(response)}\n`);
     }
 
-    // R14: a human `record start` can sit quiet for the whole idle window —
-    // check the engine for an open session before exiting, and reschedule
-    // instead of tearing the daemon down under it.
+    function resetIdle(ms = borrowedIdleMs): void {
+      clearTimeout(idleTimer);
+      if (shuttingDown) return;
+      idleTimer = setTimeout(() => {
+        void onIdle();
+      }, ms);
+    }
+
+    // An open browser expires like everything else: nobody comes back to say
+    // "close" for an agent that finished, and a borrowed profile keeps its
+    // owner out of their own browser meanwhile. R14: except when somebody may
+    // be sitting in front of it, recording or reading, however quiet it is.
     async function onIdle(): Promise<void> {
+      if (pending > 0) return; // its answer starts the clock again
+      const quiet = Date.now() - lastUsed;
       try {
-        const result = await engine.status({});
-        const data = result.data as { open?: boolean } | null | undefined;
-        if (data?.open) {
-          resetIdle();
+        const data = (await engine.status({})).data as { attended?: boolean; borrowed?: boolean } | null | undefined;
+        const limit = data?.borrowed ? borrowedIdleMs : idleMs;
+        if (pending > 0) return;
+        if (data?.attended || quiet < limit) {
+          resetIdle(data?.attended ? borrowedIdleMs : limit - quiet);
           return;
         }
       } catch (err) {
         logLine(logPath, `idle status check failed: ${String(err)}`);
       }
+      logLine(logPath, `closing after ${String(Math.round(quiet / 1000))} s without a command`);
       await shutdown();
     }
 
@@ -173,7 +194,7 @@ export async function runDaemon(
       process.off('SIGTERM', onSignal);
       process.off('SIGINT', onSignal);
       server.close();
-      rmSync(paths.socket, { force: true });
+      removeSocket(paths.socket);
       rmSync(paths.pid, { force: true });
       // R17: engine.close() (the RPC method) already shut the engine down;
       // calling engine.shutdown() again here hit an already-closed database.
@@ -196,7 +217,7 @@ export async function runDaemon(
 
     server.on('error', rejectListen);
     server.listen(paths.socket, () => {
-      chmodSync(paths.socket, 0o600);
+      if (process.platform !== 'win32') chmodSync(paths.socket, 0o600);
       resetIdle();
       opts.onListening?.();
     });
