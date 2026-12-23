@@ -32,6 +32,7 @@ function options(name: string, overrides: Partial<FloodOptions> = {}): FloodOpti
     ignoreRobots: false,
     skip: [],
     include: [],
+    hosts: [],
     fill: true,
     mdBudget: 4000,
     quietMs: 250,

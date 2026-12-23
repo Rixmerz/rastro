@@ -72,13 +72,23 @@ export function parseKeyValues(pairs: string[] | undefined, flag: string): Recor
   return out;
 }
 
+/** Takes `--timeout-ms n` out of the arguments of a command that acts. */
+export function takeTimeout(args: string[]): { args: string[]; timeoutMs?: number } {
+  const at = args.findIndex((a) => a === '--timeout-ms' || a.startsWith('--timeout-ms='));
+  if (at === -1) return { args };
+  const inline = args[at]!.includes('=');
+  const timeoutMs = Number(inline ? args[at]!.split('=')[1] : args[at + 1]);
+  if (!(timeoutMs > 0)) throw new UsageError('--timeout-ms expects a number of milliseconds');
+  return { args: args.filter((_, i) => i !== at && (inline || i !== at + 1)), timeoutMs };
+}
+
 export interface Dispatch {
   method: RpcMethod;
   params: Record<string, unknown>;
 }
 
 export const USAGE: Record<string, string> = {
-  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--allow-file dir,dir] [--allow-hosts h1,h2] [--approve-writes] [--dialogs accept|dismiss] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile]',
+  open: 'rastro open [url|host|file] [--profile browser[:profile]|rastro] [--headed] [--allow-write h1,h2] [--allow-upload dir,dir] [--allow-file dir,dir] [--allow-hosts h1,h2] [--approve-writes] [--dialogs accept|dismiss] [--proxy url|none] [--pw-trace] [--quiet-ms n] [--max-window-ms n] [--timeout-ms n] [--viewport WxH|mobile|tablet] [--mobile]',
   goto: 'rastro goto <url|host|file>',
   viewport: 'rastro viewport [WxH|mobile|tablet|desktop] [--mobile] [--scale n]',
   back: 'rastro back',
@@ -101,7 +111,7 @@ export const USAGE: Record<string, string> = {
   detail: 'rastro detail <ref>',
   history: 'rastro history [--limit n] [--from id] [--to id]',
   effects: 'rastro effects <id> [--all]',
-  trace: 'rastro trace [--action id] [--since ms] [--type a,b] [--bg] [--limit n]',
+  trace: 'rastro trace [--action id] [--since ms] [--type a,b] [--bg] [--limit n] | rastro trace [--find text] [--url part] [--method M] [--status 404|5xx|failed|pending] [--action id] [--limit n]',
   request: 'rastro request <id> [--body] [--full] [--curl] [--reveal]',
   snapshot: 'rastro snapshot <id> [--before|--after]',
   screenshot: 'rastro screenshot [path] [--full] [--force]',
@@ -131,14 +141,17 @@ export const USAGE: Record<string, string> = {
   'routine trust': 'rastro routine trust <name> [--revoke]',
   'routine run': 'rastro routine run <name> [--param k=v ...] [--engine auto|browser|http]',
   flood:
-    'rastro flood <url> [--name n] [--workers 2] [--depth 3] [--budget 300] [--time 10m] [--rate 2] [--concurrency 2] [--skip a,b] [--include a,b] [--ignore-robots] [--no-fill] [--md-budget 4000] [--quiet-ms n] [--timeout-ms n] [--detach] | rastro flood status|show|resume|stop|list',
+    'rastro flood <url> [--name n] [--workers 2] [--depth 3] [--budget 300] [--time 10m] [--rate 2] [--concurrency 2] [--hosts a,b] [--skip a,b] [--include a,b] [--ignore-robots] [--no-fill] [--md-budget 4000] [--quiet-ms n] [--timeout-ms n] [--force] [--detach] | rastro flood status|show|resume|stop|rm|list',
   'flood status': 'rastro flood status [name]',
   'flood show': 'rastro flood show <name> [S#|E#] [--md-budget n]',
   'flood resume': 'rastro flood resume <name> [--from S#] [--depth n|+n] [--budget n] [--time 10m] [--workers n] [--detach]',
   'flood stop': 'rastro flood stop <name>',
+  'flood rm': 'rastro flood rm <name>',
   'flood list': 'rastro flood list',
   profiles: 'rastro profiles',
   profile: 'rastro profile [show] | rastro profile use <browser[:profile]> [--allow-write h1,h2] | rastro profile use rastro',
+  gc: 'rastro gc [--older-than 30d] [--max-size mb] [--dry-run]',
+  purge: 'rastro purge <session> --yes',
   status: 'rastro status',
   close: 'rastro close',
   mcp: 'rastro mcp [--routines tools|catalog|off] [--routines-only] [--allow-write h1,h2] [--allow-hosts h1,h2] [--allow-upload dir,dir] [--allow-file dir,dir] [--allow-profile browser[:profile],...] [--http [--host 127.0.0.1] [--port 7713]]',
@@ -156,13 +169,14 @@ commands:
   allow, approve, deny
   record start|stop, flow save|run|link|emit|export|import
   routine list|show|trust|run
-  flood <url>, flood status|show|resume|stop|list
+  flood <url>, flood status|show|resume|stop|rm|list
   secret set|list|rm
   profiles, profile [show|use]
-  status, close, kill, mcp
+  status, close, kill, gc, purge, mcp
 
 global flags:
   -s, --session <name>   session to use (default: $RASTRO_SESSION or "default")
+  --timeout-ms <n>       give up on this command's action after n ms (default: 5000 for an action, 30000 for a navigation)
   --json                 print one JSON line: {schemaVersion, ok, data} or {schemaVersion, ok: false, error}
   -h, --help             show this help, or "rastro <command> --help"
   --version              print the version

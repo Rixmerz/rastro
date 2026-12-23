@@ -35,7 +35,7 @@
 ## 5. Integrations
 
 - [x] 5.1 `src/mcp/server.ts` with resource links
-- [x] 5.2 `plugin/` skill (<= 1500 tokens) + references, `navegador` agent, `.mcp.json`, plugin.json
+- [x] 5.2 `plugin/` skill (<= 1500 tokens) + references, `browser` agent, `.mcp.json`, plugin.json
 - [x] 5.3 README
 
 ## 6. Validation

@@ -1,32 +1,18 @@
 schema: spec-driven
 
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+context: |
+  Rastro is a browser CLI and MCP server for AI agents (TypeScript ESM, Node 22,
+  playwright-core and CDP, node:sqlite, vitest). A daemon per session owns the
+  browser and a SQLite trace; the CLI and the MCP server are thin clients.
+  Everything in the repository is written in English.
+  AGENTS.md holds the map of the source and the rules for changes.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
-
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+rules:
+  proposal:
+    - Say what goes wrong today and how it was seen, before the solution
+  specs:
+    - A requirement describes what the user, the agent or the server observes, not the code
+    - Output samples are copied from a real run
+  tasks:
+    - Every task names the test that proves it; check it only when that test passes
+    - Tests look at what the server received or run the generated file, not only at the text produced

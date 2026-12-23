@@ -3,19 +3,23 @@
 // flow. Runs in the daemon, the only place that holds the raw trace and the
 // secret registry the credential check needs.
 
-import { rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import type { RequestRecord, RpcResult } from '../core/types.ts';
+import type { ActionRecord, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import { parseFlow, stepKind, type CaptureSpec, type FlowStep } from '../flow/format.ts';
+import { parseFlow, stepKind, substitute, type CaptureSpec, type Condition, type Expect, type Flow, type FlowStep } from '../flow/format.ts';
 import { runFlow } from '../flow/runner.ts';
 import { compileRecipe, NotLinkable } from '../link/compile.ts';
-import { recipeHosts, recipePathFor, stringifyRecipe, type RecipeOutput } from '../link/recipe.ts';
-import { resolveRunValues } from '../routines/params.ts';
+import { recipeHosts, recipePathFor, stringifyRecipe, type Recipe, type RecipeOutput } from '../link/recipe.ts';
+import { readTraffic } from '../link/traffic.ts';
+import { recipeDifference } from '../link/verify.ts';
+import { linkStatus, recordLinkRun } from '../routines/link-state.ts';
+import { isCallerParam, resolveRunValues } from '../routines/params.ts';
 import { contentHash } from '../routines/state.ts';
 import { isWriteMethod } from '../security/rules.ts';
 import type { EngineCore } from './engine.ts';
 import { keepPrevious } from './flows.ts';
+import { bodyReader, runTraffic, sessionCookies, type RunRange } from './link-run.ts';
 import { runRoutineInBrowser } from './routine-run.ts';
 
 export interface FlowLinkInput {
@@ -25,29 +29,12 @@ export interface FlowLinkInput {
   to?: number | undefined;
 }
 
+/** Upload parameter by the name of the file it attached. */
 function uploadParams(steps: FlowStep[], values: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const step of steps) {
-    const raw = step as unknown as Record<string, unknown>;
-    const kind = stepKind(step);
-    if (kind === 'upload') {
-      const param = /^\{\{\s*([A-Za-z0-9_]+)\s*\}\}$/.exec(raw['value'] as string)?.[1];
-      if (param && values[param]) out[basename(values[param])] = param;
-    } else if (kind === 'if') {
-      Object.assign(out, uploadParams(raw['then'] as FlowStep[], values), uploadParams((raw['else'] as FlowStep[] | undefined) ?? [], values));
-    }
-  }
-  return out;
-}
-
-function expectedRequests(steps: FlowStep[]): string[] {
-  const out: string[] = [];
-  for (const step of steps) {
-    const raw = step as unknown as Record<string, unknown>;
-    out.push(...(((raw['expect'] as { requests?: string[] } | undefined)?.requests) ?? []));
-    if (stepKind(step) === 'if') {
-      out.push(...expectedRequests(raw['then'] as FlowStep[]), ...expectedRequests((raw['else'] as FlowStep[] | undefined) ?? []));
-    }
+    const param = stepKind(step) === 'upload' ? /^\{\{\s*([A-Za-z0-9_]+)\s*\}\}$/.exec((step as unknown as { value: string }).value)?.[1] : undefined;
+    if (param && values[param]) out[basename(values[param])] = param;
   }
   return out;
 }
@@ -59,25 +46,62 @@ function allSteps(steps: FlowStep[]): FlowStep[] {
   });
 }
 
-function hasStep(steps: FlowStep[], kind: 'read'): boolean {
-  return allSteps(steps).some((s) => stepKind(s) === kind);
-}
-
 /** What the flow's text already rules out, so nobody has to publish something to find out. */
 function notLinkableByDesign(steps: FlowStep[], values: Record<string, string>): string | undefined {
   const all = allSteps(steps);
   if (all.some((s) => stepKind(s) === 'if')) return 'the flow has an if, and a replay would always take the branch of the recording';
   if (all.some((s) => stepKind(s) === 'read')) return 'the flow reads page text (a read step), which needs a page';
-  if (all.some((s) => (s as unknown as { wait?: { ms?: number } }).wait?.ms !== undefined)) return 'the flow waits a fixed time between steps, which a replay would skip';
   const files = all.filter((s) => stepKind(s) === 'upload').map((s) => /^\{\{\s*([A-Za-z0-9_]+)\s*\}\}$/.exec((s as unknown as { value: string }).value)?.[1]).filter((p): p is string => p !== undefined);
   if (new Set(files.map((p) => basename(values[p] ?? p))).size < new Set(files).size) return 'two uploads use files with the same name, which the browser reports alike';
   return undefined;
 }
 
-function captureSteps(steps: FlowStep[]): RecipeOutput[] {
-  return allSteps(steps)
-    .filter((s) => stepKind(s) === 'capture')
-    .map((s) => ({ as: s.as!, ...(s as unknown as { capture: CaptureSpec }).capture }));
+/** Parts of a target that are words of the page; the others are the locator's own. */
+const TARGET_TEXTS = ['name', 'text', 'label', 'placeholder'];
+
+/** What the author wrote, parameters left out: a constant that is meant, and the texts that can name a row. */
+function writtenTexts(steps: FlowStep[]): string[] {
+  return steps.flatMap((step) => {
+    const kind = stepKind(step);
+    const raw = step as unknown as Record<string, unknown>;
+    if (kind === 'open' || kind === 'goto') {
+      const url = raw[kind] as string;
+      return url.includes('{{') ? url.split(/[/?&=#]/) : [url];
+    }
+    const target = (kind === 'press' ? raw['target'] : raw[kind]) as Record<string, unknown> | undefined;
+    return [raw['value'], ...(target !== null && typeof target === 'object' ? TARGET_TEXTS.map((k) => target[k]) : [])];
+  }).filter((t): t is string => typeof t === 'string' && t !== '' && !t.includes('{{'));
+}
+
+interface FlowFacts {
+  /** Texts the flow asserts or waits for. */
+  says: string[];
+  expected: string[];
+  captures: (RecipeOutput & { pages?: number })[];
+  visited: string[];
+  waits: { t: number; ms: number }[];
+}
+
+const ACTION_KINDS = new Set(['open', 'goto', 'back', 'forward', 'reload', 'click', 'dblclick', 'hover', 'check', 'uncheck', 'fill', 'type', 'select', 'upload', 'press']);
+
+/** What the steps say about the run, besides what they do. The flow has no
+ * `if`, so its action steps and the run's actions go one to one. */
+function factsOf(steps: FlowStep[], values: Record<string, string>, actions: ActionRecord[]): FlowFacts {
+  const facts: FlowFacts = { says: [], expected: [], captures: [], visited: [], waits: [] };
+  let done = 0;
+  for (const step of steps) {
+    const kind = stepKind(step);
+    const raw = step as unknown as { open?: string; goto?: string; wait?: { text?: string; ms?: number }; assert?: Condition; capture?: CaptureSpec; expect?: Expect };
+    if (ACTION_KINDS.has(kind)) done++;
+    const address = raw.open ?? raw.goto;
+    if (address !== undefined) facts.visited.push(substitute(address, values));
+    for (const text of [raw.wait?.text, raw.assert?.text]) if (text !== undefined) facts.says.push(substitute(text, values));
+    facts.expected.push(...(raw.expect?.requests ?? []), ...(raw.assert?.request === undefined ? [] : [raw.assert.request]));
+    if (raw.capture) facts.captures.push({ as: step.as!, ...raw.capture });
+    const before = actions[done - 1];
+    if (raw.wait?.ms !== undefined && before) facts.waits.push({ t: before.t1 ?? before.t0, ms: raw.wait.ms });
+  }
+  return facts;
 }
 
 export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<RpcResult> {
@@ -86,85 +110,92 @@ export async function linkFlow(core: EngineCore, input: FlowLinkInput): Promise<
   const provided = input.params ?? {};
   const { values, secret } = resolveRunValues(flow, provided);
   const why = notLinkableByDesign(flow.steps, values);
-  if (why) throw new RastroError(`not linkable: ${why}; nothing was run`, 'the flow keeps running in the browser');
+  if (why) throw notLinkable(`${why}; nothing was run`);
 
-  let first: number;
-  let last: number;
-  let finished: number | undefined;
-  if (input.from !== undefined) {
-    first = input.from;
-    last = input.to ?? core.store.lastAction()?.id ?? input.from;
-  } else if (flow.tool) {
-    const result = await runRoutineInBrowser(core, { file: input.file, params: provided });
-    if (!result.ok || !result.actions) {
-      throw new RastroError(`the run failed, nothing was linked: ${result.reason ?? 'unknown error'}`, 'fix the flow, or link an earlier good run with --from/--to');
-    }
-    ({ first, last } = result.attemptActions ?? result.actions);
-    finished = core.now();
-  } else {
-    first = (core.store.lastAction()?.id ?? 0) + 1;
-    const result = await runFlow({ core }, flow, { params: Object.fromEntries(Object.entries(provided).map(([k, v]) => [k, String(v)])) });
-    if (!result.ok) throw new RastroError(`the run failed, nothing was linked: ${result.reason ?? 'unknown error'}`);
-    last = core.store.lastAction()?.id ?? first;
-  }
-
-  // By time window, not attribution: on a real site the one request that
-  // matters can land unattributed (Moodle's file upload did, inside the very
-  // click that sent it), and a recipe without it replays a form with no file.
-  // Only traffic already classified as background stays out.
-  const actions = core.store.actions({ from: first, to: last });
-  const start = actions[0]?.t0;
-  if (start === undefined) throw new RastroError(`no actions #${first}-#${last} in this session`, 'check rastro history for the run to link');
-  // A run that just happened ends when it returned, not when its last action went quiet: an autosave comes in between.
-  const end = finished ?? actions.at(-1)!.t1 ?? Number.MAX_SAFE_INTEGER;
-  // Only the tabs the run used, plus any it opened: another tab saving a draft meanwhile is not part of it.
-  const tabs = new Set([...actions.map((a) => a.tabId), ...core.store.events({ since: start, until: end, types: ['tab_open'] }).map((e) => e.tabId)]);
-  const requests: RequestRecord[] = core.store.requests({ since: start, until: end }).filter((r) => r.bucket !== 'background' && tabs.has(r.tabId));
+  const range = await runToLink(core, input, flow, provided);
+  const { first, last } = range;
+  const run = runTraffic(core, range);
+  if (!run) throw new RastroError(`no actions #${first}-#${last} in this session`, 'check rastro history for the run to link');
   for (const name of secret) core.secrets.add(values[name]!);
 
-  const cookies = core.session ? (await core.session.context.cookies()).map((c) => ({ name: c.name, value: c.value })) : [];
-  const callerParams = Object.entries(flow.params ?? {})
-    .filter(([, def]) => def.from === undefined)
-    .map(([name]) => name);
+  const callerParams = Object.entries(flow.params ?? {}).filter(([, def]) => isCallerParam(def)).map(([name]) => name);
+  const cookies = await sessionCookies(core);
+  const body = bodyReader(core);
+  const { says, expected, captures, visited, waits } = factsOf(flow.steps, values, core.store.actions({ from: first, to: last }));
 
-  let recipe;
+  let recipe: Recipe;
   try {
     recipe = compileRecipe({
       flow: basename(input.file).replace(/\.ya?ml$/i, ''),
       flowHash: contentHash(text),
-      requests,
-      body: (r) => (r.bodyHash ? (core.readBody(r.bodyHash)?.toString('utf8') ?? null) : null),
+      requests: run.requests,
+      otherWrites: run.otherWrites,
+      body,
       params: values,
       callerParams,
       secretParams: secret,
       uploads: uploadParams(flow.steps, values),
+      uploadContent: (param) => (values[param] !== undefined && existsSync(values[param]) ? readFileSync(values[param]) : undefined),
       cookies,
-      literals: allSteps(flow.steps).flatMap((s) => Object.values(s as unknown as Record<string, unknown>)).filter((v): v is string => typeof v === 'string' && !v.includes('{{')),
+      literals: writtenTexts(flow.steps),
+      visited,
       containsSecret: (t) => core.secrets.mask(t) !== t,
-      expected: expectedRequests(flow.steps),
-      captures: captureSteps(flow.steps),
-      readsPage: hasStep(flow.steps, 'read'),
+      expected,
+      captures,
+      says,
+      waits,
     });
+    if (flow.tool && flow.tool.effect !== 'read' && !recipe.requests.some((r) => isWriteMethod(r.method))) throw new NotLinkable('the routine writes but its recipe would send no write');
+    // A recipe that does not even give back the run it was made from is wrong already.
+    const traffic = readTraffic(run.requests, body);
+    traffic.unsupported.push(...run.otherWrites);
+    const difference = await recipeDifference(recipe, { traffic, params: values }, cookies);
+    if (difference !== undefined) throw new NotLinkable(`the recipe would not send what the browser sent: ${core.secrets.mask(difference)}`);
   } catch (err) {
-    if (err instanceof NotLinkable) throw new RastroError(`not linkable: ${err.message}`, 'the flow keeps running in the browser');
+    if (err instanceof NotLinkable) throw notLinkable(core.secrets.mask(err.message));
     throw err;
   }
 
   const out = recipePathFor(input.file);
-  const kept = keepPrevious(out, stringifyRecipe(recipe));
-  writeFileSync(out, stringifyRecipe(recipe), { mode: 0o600 });
+  const written = stringifyRecipe(recipe);
+  const kept = keepPrevious(out, written);
+  writeFileSync(out, written, { mode: 0o600 });
+  const hash = contentHash(written);
+  recordLinkRun(hash, Object.fromEntries(callerParams.map((name) => [name, values[name] ?? ''])));
   await core.exportCookieJar(recipeHosts(recipe));
 
-  if (flow.tool && flow.tool.effect !== 'read' && !recipe.requests.some((r) => isWriteMethod(r.method))) { rmSync(out, { force: true }); throw new RastroError('not linkable: the routine writes but its recipe would send no write', 'the flow keeps running in the browser'); }
+  const { verified, missing } = linkStatus(hash, callerParams);
   const writes = recipe.requests.filter((r) => isWriteMethod(r.method)).length;
   const extracted = recipe.requests.flatMap((r) => Object.keys(r.extract ?? {}));
+  const forms = recipe.requests.filter((r) => r.submit).map((r) => `${r.id} from ${r.submit!.page}`);
   const lines = [
     `linked ${recipe.requests.length} requests (${writes} writes) from actions #${first}-#${last}`,
-    extracted.length > 0 ? `extracted per run: ${extracted.join(', ')}` : 'nothing extracted per run',
+    ...(forms.length > 0 ? [`forms filled in from the page of each run: ${forms.join(', ')}`] : []),
+    ...(extracted.length > 0 ? [`extracted per run: ${extracted.join(', ')}`] : []),
     ...(recipe.warnings ?? []).map((w) => `warning: ${w}`),
     `saved to ${out}`,
     ...(kept ? [kept] : []),
-    `unverified until one http run succeeds: rastro routine run ${recipe.flow} --engine http`,
+    verified ? 'verified: auto runs it over http' : `not verified yet: ${missing!}`,
   ];
-  return { text: lines.join('\n'), data: { file: out, requests: recipe.requests.length, writes, extracted, warnings: recipe.warnings ?? [] }, files: [out] };
+  return { text: lines.join('\n'), data: { file: out, requests: recipe.requests.length, writes, extracted, verified, warnings: recipe.warnings ?? [] }, files: [out] };
+}
+
+function notLinkable(why: string): RastroError {
+  return new RastroError(`not linkable: ${why}`, 'the flow keeps running in the browser');
+}
+
+/** Runs the flow now, or takes the earlier run the caller points at. */
+async function runToLink(core: EngineCore, input: FlowLinkInput, flow: Flow, provided: Record<string, unknown>): Promise<RunRange> {
+  if (input.from !== undefined) return { first: input.from, last: input.to ?? core.store.lastAction()?.id ?? input.from };
+  if (flow.tool) {
+    const result = await runRoutineInBrowser(core, { file: input.file, params: provided });
+    if (!result.ok || !result.actions) {
+      throw new RastroError(`the run failed, nothing was linked: ${result.reason ?? 'unknown error'}`, 'fix the flow, or link an earlier good run with --from/--to');
+    }
+    return { ...(result.attemptActions ?? result.actions), finished: core.now() };
+  }
+  const first = (core.store.lastAction()?.id ?? 0) + 1;
+  const result = await runFlow({ core }, flow, { params: Object.fromEntries(Object.entries(provided).map(([k, v]) => [k, String(v)])) });
+  if (!result.ok) throw new RastroError(`the run failed, nothing was linked: ${result.reason ?? 'unknown error'}`);
+  return { first, last: core.store.lastAction()?.id ?? first, finished: core.now() };
 }

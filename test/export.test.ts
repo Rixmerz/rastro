@@ -185,6 +185,27 @@ describe('toHar', () => {
     expect(content['encoding']).toBe('base64');
   });
 
+  test('versions, cookies, cited pages, clocks and missing bodies follow the format (EF11)', () => {
+    const { log } = toHar({
+      startedAt: STARTED_AT,
+      creatorVersion: '0.1.0',
+      reveal: true,
+      requests: [
+        makeRequest({ protocol: 'h2', timing: { startMs: 100, responseMs: 90, endMs: 80 }, requestHeaders: { Cookie: 'a=1; b=x=y' }, responseHeaders: { 'set-cookie': 'sid=1; Path=/; HttpOnly\nlang=en; Secure' } }),
+        makeRequest({ id: 'r2', bodyMissing: 'the page closed' }),
+      ],
+      actions: [makeAction({ kind: 'click', urlAfter: 'https://example.com/' })],
+    }) as { log: { pages: { id: string }[]; entries: { pageref?: string; timings: unknown; request: { httpVersion: string; cookies: unknown }; response: { cookies: unknown; content: { comment?: string } } }[] } };
+    const [first, second] = log.entries;
+    expect(first!.request.httpVersion).toBe('HTTP/2');
+    expect(second!.request.httpVersion).toBe('unknown');
+    expect(first!.request.cookies).toEqual([{ name: 'a', value: '1' }, { name: 'b', value: 'x=y' }]);
+    expect(first!.response.cookies).toEqual([{ name: 'sid', value: '1', path: '/', httpOnly: true }, { name: 'lang', value: 'en', secure: true }]);
+    expect(first!.timings).toEqual({ send: 0, wait: 0, receive: 0 });
+    expect(log.pages.map((p) => p.id)).toEqual([first!.pageref]);
+    expect(second!.response.content.comment).toBe('body not stored: the page closed');
+  });
+
   test('output is valid JSON serializable', () => {
     const har = toHar({
       startedAt: STARTED_AT,

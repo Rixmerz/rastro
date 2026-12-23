@@ -9,17 +9,13 @@ import { basename, dirname, join } from 'node:path';
 import { RastroError } from '../core/types.ts';
 import { toNavigableUrl } from '../core/target.ts';
 import type { RpcMethod } from '../core/types.ts';
-import { call, listSessions } from '../daemon/client.ts';
+import { call, listSessions, type CallOptions } from '../daemon/client.ts';
 import { ensurePrivateDir, resolveFlowRef, sessionPaths } from '../core/paths.ts';
 import { describeAllowWrite, describeBinding, discoverProfiles, formatProfiles, inspectLock, loadBinding, OWN_PROFILE, resolveProfileRef, saveBinding } from '../core/profiles.ts';
-import { describeLink, findRoutine, loadRoutines, readLink } from '../routines/registry.ts';
-import { clientFileName, emitClient, envVars, type EmitLang } from '../link/emit.ts';
-import { dispatchRoutine, type EngineChoice } from '../routines/dispatch.ts';
-import { reviewRoutine, revokeTrust } from '../routines/trust.ts';
+import type { EmitLang } from '../link/emit.ts';
+import type { EngineChoice } from '../routines/dispatch.ts';
 import type { McpLimits } from '../mcp/limits.ts';
-import { contentHash, lastRun } from '../routines/state.ts';
 import { secretGet, secretList, secretRemove, secretSet } from '../security/vault.ts';
-import { assertMethodAllowed, loadPolicy } from '../security/policy.ts';
 import { readSecretInteractively, requirePerson } from './prompt.ts';
 import {
   UsageError,
@@ -29,13 +25,30 @@ import {
   parseKeyValues,
   resolvePath,
   splitList,
+  takeTimeout,
   toNumber,
 } from './args.ts';
 import type { Dispatch } from './args.ts';
 import { VERSION } from '../version.ts';
-import { runFloodCommand } from './flood.ts';
 
 const MAX_INLINE_BYTES = 4096;
+
+/** What only `flow` and `routine` commands need. They bring the YAML and
+ * schema libraries, half of the start-up time of a plain `click`. */
+async function loadRoutineModules() {
+  const [registry, emit, dispatcher, state, trust, format] = await Promise.all([
+    import('../routines/registry.ts'),
+    import('../link/emit.ts'),
+    import('../routines/dispatch.ts'),
+    import('../routines/state.ts'),
+    import('../routines/trust.ts'),
+    import('../flow/format.ts'),
+  ]);
+  return { ...registry, ...emit, ...dispatcher, ...state, ...trust, ...format };
+}
+let routines: Awaited<ReturnType<typeof loadRoutineModules>>;
+/** Loaded only by the commands that ask it here: the daemon applies it to the rest. */
+let policy: typeof import('../security/policy.ts');
 
 /** Version of the `--json` envelope. Bumped when its shape, or the shape of a
  * command's `data`, changes in a way a parser would notice. */
@@ -90,6 +103,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
         'approve-writes': { type: 'boolean' },
         dialogs: { type: 'string' },
         'pw-trace': { type: 'boolean' },
+        proxy: { type: 'string' },
         'quiet-ms': { type: 'string' },
         'max-window-ms': { type: 'string' },
         'timeout-ms': { type: 'string' },
@@ -109,6 +123,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
           approveWrites: bool(values['approve-writes']),
           dialogs: str(values.dialogs),
           pwTrace: bool(values['pw-trace']),
+          proxy: str(values.proxy),
           quietMs: toNumber(str(values['quiet-ms']), '--quiet-ms'),
           maxWindowMs: toNumber(str(values['max-window-ms']), '--max-window-ms'),
           timeoutMs: toNumber(str(values['timeout-ms']), '--timeout-ms'),
@@ -233,6 +248,10 @@ function dispatch(command: string, argv: string[]): Dispatch {
         type: { type: 'string' },
         bg: { type: 'boolean' },
         limit: { type: 'string' },
+        find: { type: 'string' },
+        url: { type: 'string' },
+        method: { type: 'string' },
+        status: { type: 'string' },
       });
       return {
         method: 'trace',
@@ -242,6 +261,10 @@ function dispatch(command: string, argv: string[]): Dispatch {
           type: splitList(str(values.type)),
           bg: bool(values.bg),
           limit: toNumber(str(values.limit), '--limit'),
+          find: str(values.find),
+          url: str(values.url),
+          method: str(values.method),
+          status: str(values.status),
         },
       };
     }
@@ -315,7 +338,7 @@ function dispatch(command: string, argv: string[]): Dispatch {
     case 'deny': {
       const { positionals } = sub(argv, {});
       const id = command === 'deny' ? requirePositional(positionals, 0, 'id', USAGE.deny ?? '') : positionals[0];
-      if (id !== undefined && loadPolicy().approveWrites) requirePerson(`${command} ${id}`);
+      if (id !== undefined && policy.loadPolicy().approveWrites) requirePerson(`${command} ${id}`);
       return { method: 'approve', params: { id, deny: command === 'deny' } };
     }
     case 'export': {
@@ -434,8 +457,8 @@ function sessionIsExplicit(argv: string[]): boolean {
 }
 
 function showRoutine(name: string, json: boolean): void {
-  const routine = findRoutine(name);
-  const run = lastRun(routine.name);
+  const routine = routines.findRoutine(name);
+  const run = routines.lastRun(routine.name);
   if (json) {
     printJson({ ...routine, lastRun: run ?? null });
     return;
@@ -449,7 +472,7 @@ function showRoutine(name: string, json: boolean): void {
   if (routine.tool.allowWrite) lines.push(`allow write: ${routine.tool.allowWrite.join(', ')}`);
   if (routine.tool.allowUpload) lines.push(`allow upload: ${routine.tool.allowUpload.join(', ')}`);
   if (routine.tool.login) lines.push(`login: ${routine.tool.login}`);
-  const link = describeLink(routine.link);
+  const link = routines.describeLink(routine.link);
   if (link) lines.push(`${link} (${routine.link!.file})`);
   for (const w of routine.link?.recipe?.warnings ?? []) lines.push(`link warning: ${w}`);
   for (const [param, def] of Object.entries(routine.flow.params ?? {})) {
@@ -466,27 +489,27 @@ function showRoutine(name: string, json: boolean): void {
 /** Shows what a routine can do and records that a person accepted it. */
 function trustRoutine(argv: string[]): void {
   const { values, positionals } = sub(argv, { revoke: { type: 'boolean' } });
-  const routine = findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine trust'] ?? ''));
+  const routine = routines.findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine trust'] ?? ''));
   if (bool(values.revoke)) {
-    revokeTrust(routine);
+    routines.revokeTrust(routine);
     console.log(`${routine.name}: no longer trusted`);
     return;
   }
-  const review = reviewRoutine(routine);
+  const review = routines.reviewRoutine(routine);
   requirePerson(`trust ${routine.name}`, review.lines);
   review.grant();
   console.log(`${routine.name}: trusted. Any edit to it asks again`);
 }
 
 function listRoutines(json: boolean): void {
-  const catalog = loadRoutines();
+  const catalog = routines.loadRoutines();
   if (json) {
     printJson(catalog);
     return;
   }
   const lines: string[] = [];
   for (const r of catalog.routines) {
-    const link = describeLink(r.link);
+    const link = routines.describeLink(r.link);
     lines.push(`${r.name}  ${r.tool.effect}  ${r.verified ? 'verified' : 'unverified'}${r.trusted ? '  trusted' : ''}${link ? `  ${link}` : ''}  ${r.tool.description}`);
     for (const w of r.warnings) lines.push(`  warning: ${w}`);
   }
@@ -499,7 +522,7 @@ function listRoutines(json: boolean): void {
 /** A bare name means the routine `routine run` would run, else a flow file. */
 function flowFileFor(ref: string): string {
   try {
-    return ref.includes('/') || /\.ya?ml$/i.test(ref) ? resolveFlowRef(ref) : findRoutine(ref).file;
+    return ref.includes('/') || /\.ya?ml$/i.test(ref) ? resolveFlowRef(ref) : routines.findRoutine(ref).file;
   } catch {
     return resolveFlowRef(ref);
   }
@@ -517,15 +540,16 @@ function emitFlow(args: string[], json: boolean): void {
   if (lang !== 'ts' && lang !== 'py') throw new UsageError(`--lang expects ts or py, got "${lang}"`);
   const flowFile = resolvePath(flowFileFor(requirePositional(positionals, 0, 'name', USAGE['flow emit'] ?? '')));
   if (!existsSync(flowFile)) throw new RastroError(`no flow ${flowFile}`);
-  const link = readLink(flowFile, contentHash(readFileSync(flowFile, 'utf8')));
+  const link = routines.readLink(flowFile, routines.contentHash(readFileSync(flowFile, 'utf8')));
   if (!link) throw new RastroError(`${basename(flowFile)} is not linked`, `run: rastro flow link ${basename(flowFile).replace(/\.ya?ml$/i, '')} --param ...`);
   if (link.state === 'invalid') throw new RastroError(`the recipe cannot be read: ${link.error ?? ''}`, `fix ${link.file} or link again`);
   if (link.state === 'stale') throw new RastroError('the recipe is stale: the flow changed since it was linked', 'run flow link again, then emit');
   const recipe = link.recipe!;
-  const out = str(values.out) === undefined ? join(dirname(link.file), clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
-  writeFileSync(out, emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified }), { mode: 0o600 });
+  const { params } = routines.parseFlow(readFileSync(flowFile, 'utf8'));
+  const out = str(values.out) === undefined ? join(dirname(link.file), routines.clientFileName(recipe.flow, lang)) : resolvePath(str(values.out)!);
+  writeFileSync(out, routines.emitClient(recipe, lang as EmitLang, { source: basename(link.file), verified: link.verified, ...(params ? { params } : {}) }), { mode: 0o600 });
 
-  const env = Object.values(envVars(recipe));
+  const env = Object.values(routines.envVars(recipe));
   const paginated = recipe.requests.filter((r) => r.paginate).map((r) => r.id);
   const data = { file: out, lang, flow: recipe.flow, verified: link.verified, params: recipe.params, env, paginated, warnings: recipe.warnings ?? [] };
   if (json) {
@@ -536,7 +560,7 @@ function emitFlow(args: string[], json: boolean): void {
   if (env.length > 0) lines.push(`from the environment (keyring params): ${env.join(', ')}`);
   if (paginated.length > 0) lines.push(`follows pages: ${paginated.join(', ')}`);
   lines.push('session: pass a Cookie header (--cookie / $COOKIE) or a Rastro cookies.json (--cookie-file / $RASTRO_COOKIES)');
-  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run: rastro routine run ${recipe.flow} --engine http`);
+  if (!link.verified) lines.push(`warning: the recipe is not verified yet; run the routine in the browser with other values`);
   for (const w of recipe.warnings ?? []) lines.push(`link warning: ${w}`);
   console.log(lines.join('\n'));
 }
@@ -720,7 +744,7 @@ function runSecret(args: string[], json: boolean): void {
 
   if (sub === 'get') {
     if (!reveal) throw new RastroError('refusing to print a secret', 'add --reveal if you really mean it (human use only)');
-    assertMethodAllowed(loadPolicy(), 'secret', { reveal });
+    policy.assertMethodAllowed(policy.loadPolicy(), 'secret', { reveal });
     const value = secretGet(name);
     if (value === null) throw new RastroError(`no secret ${name}`);
     if (json) printJson({ name, value });
@@ -741,7 +765,8 @@ async function main(): Promise<void> {
     return;
   }
 
-  const [command, ...args] = rest;
+  const [command, ...allArgs] = rest;
+  const args = allArgs;
 
   if (help || command === undefined) {
     if (command !== undefined && USAGE[command] !== undefined) {
@@ -769,6 +794,8 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'secret' || command === 'approve' || command === 'deny') policy = await import('../security/policy.ts');
+
   if (command === 'secret') {
     try {
       runSecret(args, json);
@@ -780,7 +807,26 @@ async function main(): Promise<void> {
 
   if (command === 'flood') {
     try {
+      const { runFloodCommand } = await import('./flood.ts');
       await runFloodCommand(session, args, json, argv);
+    } catch (err) {
+      process.exitCode = printError(err, json);
+    }
+    return;
+  }
+
+  if (command === 'gc' || command === 'purge') {
+    try {
+      // Loaded here only: it brings SQLite, which no other command needs, and
+      // with it a warning about Node that is not for whoever runs the command.
+      process.removeAllListeners('warning');
+      process.on('warning', (w) => {
+        if (w.name !== 'ExperimentalWarning') console.error(`${w.name}: ${w.message}`);
+      });
+      const { runGc, runPurge } = await import('./clean.ts');
+      const { text, data } = command === 'gc' ? await runGc(args) : await runPurge(args);
+      if (json) printJson(data);
+      else console.log(text);
     } catch (err) {
       process.exitCode = printError(err, json);
     }
@@ -828,6 +874,8 @@ async function main(): Promise<void> {
     }
     return;
   }
+
+  if (command === 'flow' || command === 'routine') routines = await loadRoutineModules();
 
   if (command === 'flow' && args[0] === 'emit') {
     try {
@@ -919,6 +967,8 @@ async function main(): Promise<void> {
 
   try {
     let target: Dispatch;
+    // `open` keeps its own: there it is the session's default.
+    const { args, timeoutMs: actionTimeoutMs } = command === 'open' ? { args: allArgs, timeoutMs: undefined } : takeTimeout(allArgs);
     if (command === 'record') {
       const [sub_, ...subArgs] = args;
       target = dispatchRecord(sub_ ?? '', subArgs);
@@ -933,9 +983,9 @@ async function main(): Promise<void> {
       if (engine !== 'auto' && engine !== 'browser' && engine !== 'http') {
         throw new UsageError(`--engine expects auto, browser or http, got "${engine}"`);
       }
-      const routine = findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine run'] ?? ''));
+      const routine = routines.findRoutine(requirePositional(positionals, 0, 'name', USAGE['routine run'] ?? ''));
       const runSession = sessionIsExplicit(argv) ? session : (routine.tool.session ?? session);
-      const result = await dispatchRoutine(routine, parseKeyValues(list(values.param), '--param') ?? {}, runSession, {
+      const result = await routines.dispatchRoutine(routine, parseKeyValues(list(values.param), '--param') ?? {}, runSession, {
         engine: engine as EngineChoice,
         callFn: call,
         timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000,
@@ -949,7 +999,9 @@ async function main(): Promise<void> {
     const method: RpcMethod = target.method;
     // A whole flow is given the time a routine is: the daemon would go on writing after the caller gave up.
     const wholeFlow = method === 'flowRun' || method === 'flowLink';
-    const result = await call(session, method, target.params, wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {});
+    const callOptions: CallOptions = wholeFlow && !process.env.RASTRO_CALL_TIMEOUT_MS ? { timeoutMs: Number(process.env.RASTRO_ROUTINE_TIMEOUT_MS) || 15 * 60_000 } : {};
+    if (actionTimeoutMs !== undefined) callOptions.actionTimeoutMs = actionTimeoutMs;
+    const result = await call(session, method, target.params, callOptions);
     printResult(session, command, json, result);
     if ((result.data as { ok?: boolean } | null)?.ok === false) process.exitCode = 1;
   } catch (err) {

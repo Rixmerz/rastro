@@ -235,7 +235,7 @@ describe('Session robustness against a throwing hook / a self-closing popup (R1)
     await page.goto(`${origin}/popup`);
 
     const [popup] = await Promise.all([session.context.waitForEvent('page'), page.click('#b')]);
-    await popup.waitForEvent('close').catch(() => undefined);
+    if (!popup.isClosed()) await popup.waitForEvent('close').catch(() => undefined);
     await expectEventually(() => session.allTabs().length === 1, 'the self-closed popup tab to be reaped');
 
     // The session is still fully usable afterwards.

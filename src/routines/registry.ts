@@ -8,6 +8,7 @@ import { routineDirs } from '../core/paths.ts';
 import { RastroError } from '../core/types.ts';
 import { parseFlow, stepKind, type Flow, type FlowStep, type ToolManifest } from '../flow/format.ts';
 import { parseRecipe, recipePathFor, type Recipe } from '../link/recipe.ts';
+import { linkStatus } from './link-state.ts';
 import { contentHash, isVerified } from './state.ts';
 import { isTrusted } from './trust.ts';
 
@@ -20,8 +21,12 @@ export interface RoutineLink {
   file: string;
   /** `fresh`: compiled from these exact flow bytes. `stale`: the flow changed since. */
   state: 'fresh' | 'stale' | 'invalid';
-  /** One HTTP run of these exact recipe bytes succeeded. */
+  /** These exact recipe bytes send what the browser sent, in runs with different values. */
   verified: boolean;
+  /** A browser run proved the recipe wrong. */
+  mismatch?: string;
+  /** What is still needed to verify it. */
+  missing?: string;
   hash?: string;
   recipe?: Recipe;
   error?: string;
@@ -50,7 +55,7 @@ export function readLink(flowFile: string, flowHash: string): RoutineLink | unde
     return {
       file,
       state: recipe.flowHash === flowHash ? 'fresh' : 'stale',
-      verified: isVerified(hash, 'verified-links'),
+      ...linkStatus(hash, recipe.params),
       hash,
       recipe,
     };
@@ -63,7 +68,8 @@ export function describeLink(link: RoutineLink | undefined): string | undefined 
   if (!link) return undefined;
   if (link.state === 'invalid') return `link invalid: ${link.error ?? ''}`;
   if (link.state === 'stale') return 'link stale (the flow changed; run flow link again)';
-  return link.verified ? 'linked: runs over http' : 'linked, http unverified';
+  if (link.mismatch !== undefined) return `link wrong (${link.mismatch}; run flow link again)`;
+  return link.verified ? 'linked: runs over http' : `linked, http unverified: ${link.missing!}`;
 }
 
 export interface RoutineProblem {

@@ -18,7 +18,7 @@ export function fileHash(file: string): string {
   return contentHash(readFileSync(file));
 }
 
-type Marker = 'verified' | 'verified-links' | 'trusted';
+type Marker = 'verified' | 'trusted';
 
 function markerPath(kind: Marker, hash: string): string {
   if (!HASH_RE.test(hash)) throw new Error(`invalid content hash "${hash}"`);
@@ -26,7 +26,7 @@ function markerPath(kind: Marker, hash: string): string {
 }
 
 /** Atomic enough for markers written by concurrent daemons: write aside, rename. */
-function writePrivate(path: string, text: string): void {
+export function writePrivate(path: string, text: string): void {
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, text, { mode: 0o600 });
   renameSync(tmp, path);
@@ -41,7 +41,6 @@ export function markVerified(hash: string, file: string, kind: Marker = 'verifie
   writePrivate(markerPath(kind, hash), `${JSON.stringify({ file, at: new Date().toISOString() })}\n`);
 }
 
-/** The site no longer behaves as recorded: `auto` goes back to the browser until an http run succeeds again. */
 export function unmarkVerified(hash: string, kind: Marker): void {
   rmSync(markerPath(kind, hash), { force: true });
 }

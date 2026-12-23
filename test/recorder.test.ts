@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { Recorder } from '../src/engine/recorder.ts';
+import { resolveExecutablePath } from '../src/engine/session.ts';
 import { TraceStore } from '../src/store/db.ts';
 import { BodyStore } from '../src/store/bodies.ts';
 
@@ -74,7 +75,7 @@ beforeAll(async () => {
   const port = typeof address === 'object' && address ? address.port : 0;
   origin = `http://127.0.0.1:${port}`;
 
-  browser = await chromium.launch({ executablePath: process.env.RASTRO_CHROMIUM ?? '/usr/bin/chromium', headless: true });
+  browser = await chromium.launch({ executablePath: resolveExecutablePath(), headless: true });
 }, 30000);
 
 afterAll(async () => {
@@ -120,7 +121,7 @@ describe('Recorder.detachTab (R3)', () => {
   });
 });
 
-describe('Recorder.noteEarlySight (R5)', () => {
+describe('Recorder.noteSighting (R5)', () => {
   test('a popup fetched-in-script request is recorded even though the CDP session attaches too late', async () => {
     const { recorder, store } = makeRecorder();
     const context = await freshContext();
@@ -138,8 +139,9 @@ describe('Recorder.noteEarlySight (R5)', () => {
 
       // Simulate Session's context-wide route seeing the popup's traffic
       // before recorder.attach() ever gets to it.
-      recorder.noteEarlySight('popup', 'GET', `${origin}/a`, 'document');
-      recorder.noteEarlySight('popup', 'GET', `${origin}/b`, 'xhr');
+      recorder.noteSighting('n1', 'popup', 'GET', `${origin}/a`, 'document');
+      recorder.noteSighting('n2', 'popup', 'GET', `${origin}/b`, 'xhr');
+      recorder.recordUntraced();
 
       await popup.waitForLoadState('load');
 
@@ -154,8 +156,10 @@ describe('Recorder.noteEarlySight (R5)', () => {
 
   test('the same sighting is not recorded twice', () => {
     const { recorder, store } = makeRecorder();
-    recorder.noteEarlySight('t1', 'GET', 'http://x/y', 'fetch');
-    recorder.noteEarlySight('t1', 'GET', 'http://x/y', 'fetch');
+    recorder.noteSighting('n1', 't1', 'GET', 'http://x/y', 'fetch');
+    recorder.noteSighting('n1', 't1', 'GET', 'http://x/y', 'fetch');
+    recorder.recordUntraced();
+    recorder.recordUntraced();
     const events = store.events({ types: ['request'] });
     expect(events).toHaveLength(1);
   });

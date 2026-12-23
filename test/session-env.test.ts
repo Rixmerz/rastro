@@ -1,12 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { browserEnv, Session } from '../src/engine/session.ts';
-
-const hasNvidiaVendor =
-  existsSync('/usr/share/glvnd/egl_vendor.d') &&
-  readdirSync('/usr/share/glvnd/egl_vendor.d').some((f) => f.includes('nvidia'));
 
 describe('browserEnv', () => {
   test('RASTRO_KEEP_GPU_ENV=1 leaves the environment untouched', () => {
@@ -21,11 +17,17 @@ describe('browserEnv', () => {
     expect(env.CUDA_VISIBLE_DEVICES).toBe('0');
   });
 
-  test.runIf(hasNvidiaVendor)('hides NVIDIA EGL and Vulkan vendors when they are installed', () => {
-    const env = browserEnv({ PATH: '/usr/bin' });
-    expect(env.__EGL_VENDOR_LIBRARY_FILENAMES).toBeDefined();
-    expect(env.__EGL_VENDOR_LIBRARY_FILENAMES).not.toContain('nvidia');
-    expect(env.VK_ICD_FILENAMES ?? '').not.toContain('nvidia');
+  test('hides NVIDIA EGL and Vulkan vendors when they are installed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'rastro-gpu-'));
+    const dirs = { egl: join(root, 'egl'), vulkan: join(root, 'vulkan') };
+    for (const dir of Object.values(dirs)) {
+      mkdirSync(dir);
+      for (const vendor of ['10_nvidia.json', '50_mesa.json']) writeFileSync(join(dir, vendor), '{}');
+    }
+    const env = browserEnv({ PATH: '/usr/bin' }, dirs);
+    expect(env.__EGL_VENDOR_LIBRARY_FILENAMES).toBe(join(dirs.egl, '50_mesa.json'));
+    expect(env.__GLX_VENDOR_LIBRARY_NAME).toBe('mesa');
+    expect(env.VK_ICD_FILENAMES).toBe(join(dirs.vulkan, '50_mesa.json'));
     expect(env.CUDA_VISIBLE_DEVICES).toBe('');
   });
 });

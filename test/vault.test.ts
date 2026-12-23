@@ -1,8 +1,7 @@
 // The vault and the flow home: the pure parts, the CLI's refusals (which are
-// the security-relevant behaviour), and one real keyring round trip that is
-// skipped where there is no keyring.
+// the security-relevant behaviour), and one keyring round trip.
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -101,14 +100,11 @@ describe('secret CLI refusals', () => {
   });
 });
 
-// The round trip against the real keyring. It writes and deletes one entry
-// under an obviously-ours name; skipped where there is no keyring, which is
-// most CI. This is the test that catches what unit tests could not: secret-tool
+// The round trip through secret-tool's own output format (a stand-in with the
+// real one's streams and exit codes, see test/bin). This is the test that catches what unit tests could not: secret-tool
 // prints entry attributes on stderr and values on stdout, so a lister that
 // reads only stdout finds nothing and reports an empty vault.
-const hasKeyring = spawnSync('sh', ['-c', 'command -v secret-tool'], { stdio: 'ignore' }).status === 0;
-
-describe.runIf(hasKeyring)('keyring round trip', () => {
+describe('keyring round trip', () => {
   const NAME = 'rastro.vault-test';
   afterEach(() => {
     secretRemove(NAME);
@@ -125,8 +121,9 @@ describe.runIf(hasKeyring)('keyring round trip', () => {
 });
 
 describe('no keyring', () => {
+  const TOOL = process.env.RASTRO_SECRET_TOOL;
   afterEach(() => {
-    delete process.env.RASTRO_SECRET_TOOL;
+    process.env.RASTRO_SECRET_TOOL = TOOL;
   });
 
   test('a missing secret-tool fails loudly and never falls back to a file', () => {

@@ -41,6 +41,10 @@ export interface RoutineResult {
   wroteNothing?: boolean;
   /** Hosts the write guard stopped during the run. */
   blockedHosts?: string[];
+  /** What a caller should know about a result that is not wrong, such as a list cut short. */
+  notes?: string[];
+  /** What this browser run said about the routine's HTTP recipe. */
+  recipe?: string;
   /** This exact file is now (or already was) verified. */
   verified: boolean;
 }
@@ -66,7 +70,7 @@ export function bareOf(url: string): string {
 }
 
 function formatWrite(w: WriteRecord): string {
-  const status = w.status === undefined ? '' : ` ${w.status}`;
+  const status = w.status === undefined ? ' (no answer: it may have been processed)' : ` ${w.status}`;
   const location = w.location ? ` → ${pathOf(w.location)}` : '';
   return `${w.method} ${w.path}${status}${location}`;
 }
@@ -107,6 +111,7 @@ export function formatRoutineResult(result: RoutineResult): string {
     if (result.finalUrl) lines.push(`page: ${result.finalUrl}`);
   }
 
+  lines.push(...(result.notes ?? []).map((n) => `note: ${n}`));
   if (result.loginRefreshed) lines.push('login refreshed and retried once');
   if (result.fellBack) lines.push(`http replay gave way to the browser before any write: ${result.fellBack}`);
 
@@ -135,6 +140,7 @@ export function formatRoutineResult(result: RoutineResult): string {
   } else if (ev) {
     lines.push(`evidence: ${ev}`);
   }
+  if (result.recipe) lines.push(`recipe: ${result.recipe}`);
   if (result.ok && !result.verified) lines.push('note: this version of the routine is not verified yet');
   return lines.join('\n');
 }

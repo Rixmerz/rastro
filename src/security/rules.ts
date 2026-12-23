@@ -4,12 +4,8 @@
 
 import { RastroError } from '../core/types.ts';
 
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-
-/** Anything but GET, HEAD and OPTIONS: conservative on purpose. */
-export function isWriteMethod(method: string): boolean {
-  return !READ_METHODS.has(method.toUpperCase());
-}
+// It lives with the replayer because `flow emit` copies that folder into clients.
+export { isWrite as isWriteMethod } from '../link/runtime/template.ts';
 
 /**
  * One entry of `--allow-write`:
