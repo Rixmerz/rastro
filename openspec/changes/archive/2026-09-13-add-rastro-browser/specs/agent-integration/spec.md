@@ -34,7 +34,7 @@ The first command for a session SHALL start a background daemon automatically an
 - **THEN** `rastro view` in a shell shows the same page
 
 ### Requirement: Claude Code plugin
-The repository SHALL ship a Claude Code plugin with a skill whose body is at most 1500 tokens covering the base commands and linking deeper references, a `navegador` subagent that receives a browsing goal and returns a short conclusion with evidence ids, and an MCP configuration for `rastro mcp`.
+The repository SHALL ship a Claude Code plugin with a skill whose body is at most 1500 tokens covering the base commands and linking deeper references, a `browser` subagent that receives a browsing goal and returns a short conclusion with evidence ids, and an MCP configuration for `rastro mcp`.
 
 #### Scenario: Skill size
 - **WHEN** the skill file is measured as characters divided by 4

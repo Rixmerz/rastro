@@ -72,9 +72,9 @@ To learn a site rather than do one task on it (every screen, button and the API 
 
 ## Delegating browsing
 
-For multi-step goals that take more than 3–4 interactions (login flows, multi-page forms, investigating site behavior), use the `navegador` agent instead of orchestrating rastro commands yourself. Give it a goal and optional constraints (session name, URL, write allowlist), and it keeps the page context out of the main thread. It returns the outcome, evidence ids (like `#4`, `r31`), and the session name so you can investigate further if needed.
+For multi-step goals that take more than 3–4 interactions (login flows, multi-page forms, investigating site behavior), use the `browser` agent instead of orchestrating rastro commands yourself. Give it a goal and optional constraints (session name, URL, write allowlist), and it keeps the page context out of the main thread. It returns the outcome, evidence ids (like `#4`, `r31`), and the session name so you can investigate further if needed.
 
-`/navegador Browse the site and find the login URL` or `/navegador Log in with user@example.com | password, then take a screenshot`.
+`/browser Browse the site and find the login URL` or `/browser Log in with user@example.com | password, then take a screenshot`.
 
 ## References
 

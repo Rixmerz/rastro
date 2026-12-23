@@ -62,7 +62,7 @@ With `--http` the same server SHALL be served over Streamable HTTP at `/mcp`, on
 - **THEN** it is answered 403
 
 ### Requirement: Claude Code plugin
-The repository SHALL ship a Claude Code plugin with a skill whose body is at most 1500 tokens covering the base commands and linking deeper references, a `navegador` subagent that receives a browsing goal and returns a short conclusion with evidence ids, and an MCP configuration for `rastro mcp`.
+The repository SHALL ship a Claude Code plugin with a skill whose body is at most 1500 tokens covering the base commands and linking deeper references, a `browser` subagent that receives a browsing goal and returns a short conclusion with evidence ids, and an MCP configuration for `rastro mcp`.
 
 #### Scenario: Skill size
 - **WHEN** the skill file is measured as characters divided by 4

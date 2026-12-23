@@ -6,7 +6,8 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import type { RpcMethod, RpcResult } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
-import { ensurePrivateDir } from '../core/paths.ts';
+import { ensurePrivateDir, sessionPaths } from '../core/paths.ts';
+import { loadProxy, proxyUrl, sessionFetch } from '../core/proxy.ts';
 import { Frontier, type FloodItem } from './frontier.ts';
 import { HostLimiter, parseRetryAfter, realClock, type Clock } from './rate.ts';
 import { denyReason, isIncluded } from './policy.ts';
@@ -113,9 +114,9 @@ export function readMap(dir: string): FloodMap {
   return map as FloodMap;
 }
 
-async function defaultFetchRobots(url: string): Promise<RobotsAnswer> {
+async function defaultFetchRobots(url: string, session: string): Promise<RobotsAnswer> {
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(5_000), redirect: 'follow', headers: { 'user-agent': `${ROBOTS_AGENT}/${VERSION}` } });
+    const res = await sessionFetch(sessionPaths(session))(url, { signal: AbortSignal.timeout(5_000), redirect: 'follow', headers: { 'user-agent': `${ROBOTS_AGENT}/${VERSION}` } });
     const chunks: Uint8Array[] = [];
     let size = 0;
     if (res.ok && res.body) {
@@ -264,7 +265,7 @@ class Flood {
     this.deps = deps;
     this.clock = deps.clock ?? realClock;
     this.log = deps.log ?? (() => {});
-    this.fetchRobots = deps.fetchRobots ?? defaultFetchRobots;
+    this.fetchRobots = deps.fetchRobots ?? ((url) => defaultFetchRobots(url, opts.session));
     this.site = siteHosts(opts.url, opts.hosts);
     this.learner = new PathLearner(resume?.map.learned?.distinct);
     for (const f of resume?.map.learned?.flat ?? []) this.flatExtras.add(f);
@@ -712,6 +713,9 @@ class Flood {
   private async openWorker(w: Worker): Promise<void> {
     const open: Record<string, unknown> = { allowWrite: [], dialogs: 'dismiss', timeoutMs: Math.max(this.opts.actionTimeoutMs, 15_000) };
     if (this.opts.quietMs !== undefined) open.quietMs = this.opts.quietMs;
+    // The workers reach the site the way the session they start from does.
+    const proxy = loadProxy(sessionPaths(this.opts.session));
+    if (proxy) open.proxy = proxyUrl(proxy);
     await this.deps.call(w.name, 'open', open, { timeoutMs: 60_000 });
     const rules = { hosts: this.site, robots: this.robotsRules, startUrl: this.opts.url };
     await this.deps.call(w.name, 'floodImport', { state: this.seedState, rules, leaseMs: LEASE_MS, worker: w.name }, { timeoutMs: 60_000 });
@@ -1294,9 +1298,11 @@ class Flood {
       const res = await this.orStop(this.deps.call(this.opts.session, 'floodExport', { url: this.opts.url, hosts: this.opts.hosts }, { spawn: false, timeoutMs: 15_000 }));
       this.seedState = res.data as SeedState;
       this.map.seed.seeded = this.seedState.cookies.length > 0 || this.seedState.origins.length > 0;
-    } catch {
+    } catch (err) {
       this.map.seed.seeded = false;
-      this.log(`session ${this.opts.session} is not open: workers start logged out`);
+      const code = (err as NodeJS.ErrnoException).code;
+      const why = code === 'ENOENT' || code === 'ECONNREFUSED' || /no browser open/.test(String(err)) ? 'is not running' : `could not hand over its login (${(err instanceof Error ? err.message : String(err)).split('\n')[0]!})`;
+      this.log(`session ${this.opts.session} ${why}: workers start logged out`);
     }
   }
 

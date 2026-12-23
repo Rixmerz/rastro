@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpServer, routineToolsOf } from '../src/mcp/server.ts';
+import { recordLinkRun } from '../src/routines/link-state.ts';
 import { contentHash, markVerified } from '../src/routines/state.ts';
 import { stringifyRecipe } from '../src/link/recipe.ts';
 import { createServer } from 'node:http';
@@ -172,6 +174,17 @@ test('truncates large text to a file and links it', async () => {
 // ---------------------------------------------------------------------------
 // Routine tools.
 // ---------------------------------------------------------------------------
+
+test('the server process ends when its client goes away (MC9)', async () => {
+  const child = spawn(process.execPath, [new URL('../bin/rastro.js', import.meta.url).pathname, 'mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env });
+  const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c', version: '0' } } })}\n`);
+  await new Promise((resolve) => child.stdout.once('data', resolve));
+  child.stdin.end();
+  const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+  expect(await exited).toBe(0);
+  clearTimeout(timer);
+});
 
 describe('routine tools', () => {
   const ROUTINE = `name: add-note
@@ -341,7 +354,8 @@ steps:
         requests: [{ id: 'q1', method: 'GET', url: `http://127.0.0.1:${port}/new`, query: [{ name: 't', value: '{{title}}' }], expect: '2xx' }],
       });
       writeFileSync(join(flowsDir(), 'add-note.link.yaml'), recipeText);
-      markVerified(contentHash(recipeText), join(flowsDir(), 'add-note.link.yaml'), 'verified-links');
+      recordLinkRun(contentHash(recipeText), { title: 'a', count: '1' });
+      recordLinkRun(contentHash(recipeText), { title: 'b', count: '2' });
 
       const result = await client.callTool({ name: 'add-note', arguments: { title: 'Hola' } });
       expect(result.isError).toBeFalsy();

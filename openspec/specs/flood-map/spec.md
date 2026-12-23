@@ -60,7 +60,7 @@ unless named in `--include`. Password fields SHALL never be filled.
 - **THEN** the request is aborted, and the map's endpoint index lists `POST /api/contact` as a blocked write with its masked field names
 
 #### Scenario: Logout skipped
-- **WHEN** a state contains a link named «Cerrar sesión»
+- **WHEN** a state contains a link named «Log out»
 - **THEN** it appears in the map as skipped and is never clicked
 
 ### Requirement: The flood does not repeat itself
@@ -93,5 +93,5 @@ reference the worker session and action ids that produced it, so `effects`,
 --from <state>` SHALL flood one branch deeper.
 
 #### Scenario: From map to curl
-- **WHEN** the agent reads `E7 GET /api/orders/{id} 200 ← S4 «Ver pedido»` in `map.md` and runs `rastro flood show shop E7`
+- **WHEN** the agent reads `E7 GET /api/orders/{id} 200 ← S4 «View order»` in `map.md` and runs `rastro flood show shop E7`
 - **THEN** it receives the request detail and the `rastro -s flood-shop-w2 request r88 --curl` command that reproduces it, secrets masked

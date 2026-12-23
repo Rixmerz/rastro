@@ -42,7 +42,7 @@ Research (2026-09-13) established: `playwright-core` 1.63.0 exposes `page.ariaSn
 | `src/cli/main.ts` | Argument parsing, output contract (4 KB → file), exit codes. |
 | `src/flow/format.ts`, `runner.ts`, `export-playwright.ts`, `import-chrome.ts`, `capture-script.ts` | Flow format, execution, codegen, import, human capture. |
 | `src/mcp/server.ts` | MCP stdio server over the daemon client. |
-| `plugin/` | `.claude-plugin/plugin.json`, `skills/rastro/SKILL.md` + `references/`, `agents/navegador.md`, `.mcp.json`. |
+| `plugin/` | `.claude-plugin/plugin.json`, `skills/rastro/SKILL.md` + `references/`, `agents/browser.md`, `.mcp.json`. |
 | `test/fixtures/server.ts` | Local HTTP fixture site: login, polling, tracking, dialogs, popup, captcha, large nav. |
 
 ## Contracts

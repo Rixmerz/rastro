@@ -1,0 +1,58 @@
+name: Release
+
+# Pushing a tag `vX.Y.Z` runs every check, creates the GitHub release with that
+# version's changelog section, and publishes the package with provenance.
+#
+# Publishing uses npm trusted publishing (no token stored here): register this
+# repository and `release.yml` once under the package's settings on npmjs.com.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  github-release:
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - run: node scripts/check-versions.mjs --tag "$GITHUB_REF_NAME" --notes notes.md
+      - name: Create the release unless it already exists
+        run: gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  npm:
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: npm install --global npm@latest
+      - run: pnpm install --frozen-lockfile
+      - name: Publish unless this version is already on npm
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$(npm view "@rixmerz/rastro@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "$version is already on npm"
+          else
+            npm publish --provenance
+          fi

@@ -27,7 +27,7 @@ type CallFn = (
   session: string,
   method: RpcMethod,
   params: Record<string, unknown>,
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<RpcResult>;
 
 /** `tools`: the two stable routine tools plus one per verified routine.
@@ -170,11 +170,11 @@ export function createMcpServer(
     shape: Record<string, z.ZodTypeAny>,
     toDispatch: (args: Record<string, unknown>) => { method: RpcMethod; params: Record<string, unknown> },
   ): void {
-    server.registerTool(name, { description, inputSchema: { ...shape, session: sessionField } }, async (args) => {
+    server.registerTool(name, { description, inputSchema: { ...shape, session: sessionField } }, async (args, extra) => {
       const session = resolveSession(args as { session?: string }, defaultSession);
       try {
         const { method, params } = toDispatch(args as Record<string, unknown>);
-        const result = await callFn(session, method, params);
+        const result = await callFn(session, method, params, { signal: extra.signal });
         return { content: buildContent(session, name, result) };
       } catch (err) {
         return errorResult(err);
@@ -743,10 +743,36 @@ export async function runMcpServer(opts?: { session?: string; http?: HttpOptions
     await runHttp(session, opts.http, opts);
     return;
   }
-  const server = createMcpServer(call, session, opts ?? {});
+  let running = 0;
+  let closed = false;
+  const stop = (): void => {
+    routineToolsOf(server)?.close();
+    void server.close().finally(() => process.exit(0));
+  };
+  const counted: CallFn = async (...args) => {
+    running++;
+    try {
+      return await call(...args);
+    } finally {
+      running--;
+      // After the answer has been written.
+      if (closed && running === 0) setTimeout(stop, 50);
+    }
+  };
+  const server = createMcpServer(counted, session, opts ?? {});
   await server.connect(new StdioServerTransport());
   routineToolsOf(server)?.watch();
+  // The end of the input is how a client says goodbye, on purpose or by
+  // dying. The folder watchers would keep the process alive for ever. A call
+  // under way gets a moment to answer; leaving cancels it in its session.
+  process.stdin.once('close', () => {
+    closed = true;
+    if (running === 0) stop();
+    else setTimeout(stop, LAST_ANSWER_MS);
+  });
 }
+
+const LAST_ANSWER_MS = 2000;
 
 async function runHttp(session: string, http: HttpOptions, opts: McpServerOptions): Promise<void> {
   const { token, source, path } = resolveToken();

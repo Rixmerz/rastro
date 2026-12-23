@@ -9,6 +9,9 @@ import type { SessionPaths } from '../core/paths.ts';
 import { assertProfileFree, backupSavedSession, loadBinding, restoreSavedSession, type ProfileBinding } from '../core/profiles.ts';
 import { hostAllowed } from '../core/target.ts';
 import { RastroError } from '../core/types.ts';
+import { loadProxy } from '../core/proxy.ts';
+import { within } from './deadline.ts';
+import { assertDisplay, explainLaunchError, sandboxDisabled } from './launch.ts';
 import { applyEmulation, type Emulation } from './viewport.ts';
 
 export interface TabRecord {
@@ -37,13 +40,11 @@ export interface SessionHooks {
   onBlockedWrite(tabId: string, method: string, url: string, host: string, body?: string, contentType?: string): void;
   onCrash(tabId: string): void;
   /**
-   * Best-effort sighting of every context-wide request as Playwright's own
-   * router sees it: synchronous and active from the moment the context
-   * exists, so (unlike a per-page CDP session, which attaches lazily and can
-   * miss a popup's opening requests, R5) it never misses a popup's earliest
-   * traffic. Optional: callers that don't need it aren't forced to wire it.
+   * Every request the guard lets out, reads included. Unlike a per-page CDP
+   * session it misses neither a popup's first requests (R5) nor a worker's.
+   * `networkId` is what CDP's Network domain calls the same request.
    */
-  onRequestSeen?(tabId: string, method: string, url: string, resourceType: string): void;
+  onRequestSeen?(tabId: string, method: string, url: string, resourceType: string, networkId?: string): void;
   /**
    * The body of an allowed write, as the router saw it. CDP's Network domain
    * leaves some bodies out — a multipart form posted into an iframe (how
@@ -57,7 +58,7 @@ export interface SessionHooks {
    * list of writes a session makes: "no write was sent" is only true if this
    * never fired.
    */
-  onWriteSent?(tabId: string, method: string, url: string, resourceType: string): void;
+  onWriteSent?(tabId: string, method: string, url: string, resourceType: string, networkId?: string): void;
 }
 
 /**
@@ -138,7 +139,7 @@ const VULKAN_ICD_DIR = '/usr/share/vulkan/icd.d';
  * non-NVIDIA ones instead. Explicit user values win; RASTRO_KEEP_GPU_ENV=1
  * disables the override.
  */
-export function browserEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function browserEnv(base: NodeJS.ProcessEnv = process.env, dirs = { egl: EGL_VENDOR_DIR, vulkan: VULKAN_ICD_DIR }): Record<string, string> {
   const env = Object.fromEntries(Object.entries(base).filter((e): e is [string, string] => e[1] !== undefined));
   if (base.RASTRO_KEEP_GPU_ENV === '1') return env;
   const list = (dir: string): string[] => {
@@ -148,20 +149,24 @@ export function browserEnv(base: NodeJS.ProcessEnv = process.env): Record<string
       return [];
     }
   };
-  const egl = list(EGL_VENDOR_DIR);
+  const egl = list(dirs.egl);
   if (egl.some((f) => f.includes('nvidia')) && env.__EGL_VENDOR_LIBRARY_FILENAMES === undefined) {
-    const others = egl.filter((f) => !f.includes('nvidia')).map((f) => join(EGL_VENDOR_DIR, f));
+    const others = egl.filter((f) => !f.includes('nvidia')).map((f) => join(dirs.egl, f));
     if (others.length) env.__EGL_VENDOR_LIBRARY_FILENAMES = others.join(':');
     env.__GLX_VENDOR_LIBRARY_NAME ??= 'mesa';
   }
-  const icds = list(VULKAN_ICD_DIR);
+  const icds = list(dirs.vulkan);
   if (icds.some((f) => f.includes('nvidia')) && env.VK_ICD_FILENAMES === undefined && env.VK_DRIVER_FILES === undefined) {
-    const others = icds.filter((f) => !f.includes('nvidia')).map((f) => join(VULKAN_ICD_DIR, f));
+    const others = icds.filter((f) => !f.includes('nvidia')).map((f) => join(dirs.vulkan, f));
     if (others.length) env.VK_ICD_FILENAMES = others.join(':');
   }
   env.CUDA_VISIBLE_DEVICES ??= '';
   return env;
 }
+
+/** How long a browser gets to close by itself. Flushing a profile takes well
+ * under a second. */
+const CLOSE_MS = 3000;
 
 export class Session {
   context: BrowserContext;
@@ -186,8 +191,9 @@ export class Session {
   private headed: boolean;
   private nextTabSeq = 0;
   private closedByUs = false;
-  private recoveredFromCrash = false;
   private isDead = false;
+  /** Set while `openTab` waits for its page: that one is ours, not a popup. */
+  private openingTab: { id?: string } | undefined;
 
   private constructor(context: BrowserContext, paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks) {
     this.hooks = hooks;
@@ -201,7 +207,7 @@ export class Session {
   }
 
   /** True after an unexpected context or browser close (not our own
-   * `close()`), or after a page crash. Call `relaunch()` to recover. */
+   * `close()`). Call `relaunch()` to recover. */
   get dead(): boolean {
     return this.isDead;
   }
@@ -271,6 +277,7 @@ export class Session {
       backupSavedSession(borrowed, paths.profileSessionsBackup);
     }
     const headed = opts.headed ?? false;
+    assertDisplay(headed);
     const args = [
       '--disable-gpu',
       ...(headed && process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
@@ -293,7 +300,7 @@ export class Session {
       return await Session.launchContext(paths, borrowed, headed, args, keyringArgs);
     } catch (err) {
       if (borrowed !== null) restoreSavedSession(borrowed, paths.profileSessionsBackup);
-      throw err;
+      throw explainLaunchError(err);
     }
   }
 
@@ -304,6 +311,8 @@ export class Session {
     args: string[],
     keyringArgs: string[],
   ): Promise<BrowserContext> {
+    // Only the session's own: the environment's reaches Chromium by itself.
+    const proxy = loadProxy(paths);
     return chromium.launchPersistentContext(borrowed?.userDataDir ?? paths.profile, {
       executablePath: borrowed?.executable ?? resolveExecutablePath(),
       headless: !headed,
@@ -325,8 +334,10 @@ export class Session {
        */
       ignoreDefaultArgs: ['--disable-extensions', '--disable-component-extensions-with-background-pages', ...keyringArgs],
       // Playwright defaults this off, which adds `--no-sandbox` — a renderer
-      // escape away from a profile holding live logins. Keep the sandbox.
-      chromiumSandbox: true,
+      // escape away from a profile holding live logins. Keep the sandbox,
+      // unless the user said otherwise for this machine (root in a container).
+      chromiumSandbox: !sandboxDisabled(),
+      ...(proxy ? { proxy } : {}),
       env: browserEnv(),
       acceptDownloads: true,
       downloadsPath: paths.downloads,
@@ -347,7 +358,7 @@ export class Session {
   private wireContext(): void {
     this.guardInstalled = this.installWriteGuard();
     this.guardInstalled.catch(() => undefined); // surfaced by whenWriteGuardReady
-    this.context.on('page', (page) => this.registerPage(page, true));
+    this.context.on('page', (page) => this.registerPage(page, this.openingTab === undefined, this.openingTab?.id));
     this.context.on('close', () => {
       if (this.closedByUs) return;
       this.isDead = true;
@@ -367,6 +378,8 @@ export class Session {
     // be set on the engine and never handed over, so `record start` on an
     // already-open headless session relaunched headless and the human watching
     // saw nothing while the CLI said "recording started".
+    assertDisplay(headed ?? this.headed); // before closing the browser that does work
+    const previous = this.headed;
     if (headed !== undefined) this.headed = headed;
     // The old context may still be alive (e.g. a caller proactively
     // relaunching after a single tab crash without a context close): close it
@@ -383,12 +396,24 @@ export class Session {
     this.isDead = false;
 
     const opts: SessionOptions = { headed: this.headed, allowWrite: this.allowWrite, dialogs: this.dialogs };
-    this.context = await Session.createContext(this.paths, opts);
+    let failure: unknown;
+    try {
+      this.context = await Session.createContext(this.paths, opts);
+    } catch (err) {
+      this.isDead = true;
+      if (this.headed === previous) throw err;
+      // The visible browser does not start: go back to the one that did.
+      this.headed = previous;
+      this.context = await Session.createContext(this.paths, { ...opts, headed: previous });
+      this.isDead = false;
+      failure = err;
+    }
     this.wireContext();
 
     const initial = this.context.pages()[0] ?? (await this.context.newPage());
     this.registerPage(initial, false);
     await this.whenWriteGuardReady(initial);
+    if (failure !== undefined) throw failure;
   }
 
   /** Mutates the live session's allowlist/dialog policy in place. */
@@ -444,30 +469,29 @@ export class Session {
     return this.crashedTabs.has(this.activeTabId) || !this.tabs.has(this.activeTabId);
   }
 
-  /** Replaces a crashed active page with a fresh one, recording that the
-   * next action summary should mention the recovery. Only valid while the
+  /** Replaces a crashed active page with a fresh one. Only valid while the
    * context itself is still alive — once the whole session is `dead`, the
    * context is closed and `context.newPage()` would throw; call `relaunch()`
    * instead. */
   async recover(): Promise<Page> {
     if (this.isDead) throw new Error('session is dead; call relaunch() instead of recover()');
+    const crashed = this.tabs.get(this.activeTabId)?.page;
     this.crashedTabs.delete(this.activeTabId);
-    const page = await this.context.newPage();
-    const id = this.activeTabId || this.allocateTabId();
-    this.activeTabId = id;
-    this.tabs.set(id, { id, page });
-    this.writeGuardReady.set(page, this.wirePage(page, id));
-    this.safeHook(() => this.hooks.onPageCreated({ id, page }));
-    await this.whenWriteGuardReady(page);
-    this.recoveredFromCrash = true;
-    return page;
+    const tab = await this.openTab(this.activeTabId || undefined);
+    await crashed?.close().catch(() => undefined);
+    return tab.page;
   }
 
-  /** Reads and clears the "recovered from a crash" flag. */
-  consumeRecovered(): boolean {
-    const value = this.recoveredFromCrash;
-    this.recoveredFromCrash = false;
-    return value;
+  /** Opens a blank tab and makes it the active one, under `id` when given. */
+  async openTab(id?: string): Promise<TabRecord> {
+    this.openingTab = { ...(id === undefined ? {} : { id }) };
+    try {
+      const page = await this.context.newPage(); // registered by the `page` listener
+      await this.whenWriteGuardReady(page);
+      return this.tabs.get(this.activeTabId)!;
+    } finally {
+      this.openingTab = undefined;
+    }
   }
 
   tabIdForPage(page: Page): string | undefined {
@@ -477,13 +501,25 @@ export class Session {
     return undefined;
   }
 
+  /** Ends the browser, by force when it does not go by itself: a page in a
+   * loop must not keep a closed session's browser alive. */
   async close(): Promise<void> {
     this.closedByUs = true;
     try {
-      await this.context.close();
+      const pid = await within(1000, this.browserPid(), () => new Error('no answer')).catch(() => undefined);
+      await within(CLOSE_MS, this.context.close(), () => new Error('no answer')).catch(() => {
+        if (pid !== undefined) process.kill(pid, 'SIGKILL');
+      });
     } finally {
       this.restoreBorrowedProfile();
     }
+  }
+
+  private async browserPid(): Promise<number | undefined> {
+    const client = await this.context.browser()?.newBrowserCDPSession();
+    if (!client) return undefined;
+    const { processInfo } = (await client.send('SystemInfo.getProcessInfo')) as { processInfo: { type: string; id: number }[] };
+    return processInfo.find((p) => p.type === 'browser')?.id;
   }
 
   /** Gives a borrowed profile its user's saved tabs back once the browser
@@ -515,8 +551,8 @@ export class Session {
     }
   }
 
-  private registerPage(page: Page, isPopup: boolean): TabRecord {
-    const id = this.allocateTabId();
+  private registerPage(page: Page, isPopup: boolean, reuse?: string): TabRecord {
+    const id = reuse ?? this.allocateTabId();
     const tab: TabRecord = { id, page };
     this.tabs.set(id, tab);
     if (!isPopup) this.activeTabId = id;
@@ -551,8 +587,9 @@ export class Session {
 
   private wirePage(page: Page, id: string): Promise<void> {
     page.on('crash', () => {
+      // Only this page is gone: the browser, its other tabs and the session
+      // cookies are still there, so `recover()` is enough.
       this.crashedTabs.add(id);
-      this.isDead = true;
       this.safeHook(() => this.hooks.onCrash(id));
     });
 
@@ -673,7 +710,7 @@ export class Session {
     const { requestId, request } = event;
     const resourceType = event.resourceType.toLowerCase();
     const tabId = (event.frameId === undefined ? undefined : this.tabByTarget.get(event.frameId)) ?? this.activeTabId;
-    this.safeHook(() => this.hooks.onRequestSeen?.(tabId, request.method, request.url, resourceType));
+    const seen = (): void => this.safeHook(() => this.hooks.onRequestSeen?.(tabId, request.method, request.url, resourceType, event.networkId));
 
     const host = URL.canParse(request.url) ? new URL(request.url).hostname : '';
     if (IDEMPOTENT_METHODS.has(request.method.toUpperCase())) {
@@ -684,6 +721,7 @@ export class Session {
         await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
         return;
       }
+      seen();
       await client.send('Fetch.continueRequest', { requestId });
       return;
     }
@@ -696,7 +734,8 @@ export class Session {
       return;
     }
     if (body !== undefined) this.safeHook(() => this.hooks.onWriteBody?.(request.method, request.url, body));
-    this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType));
+    seen();
+    this.safeHook(() => this.hooks.onWriteSent?.(tabId, request.method, request.url, resourceType, event.networkId));
     await client.send('Fetch.continueRequest', { requestId });
   }
 }
@@ -721,6 +760,8 @@ interface CdpFetchRequest {
 
 interface CdpFetchRequestPaused {
   requestId: string;
+  /** The Network domain's id for the same request. */
+  networkId?: string;
   frameId?: string;
   resourceType: string;
   request: CdpFetchRequest;

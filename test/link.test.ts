@@ -183,13 +183,22 @@ describe('compile', () => {
     expect(recipe.warnings).toEqual(['q1 nonce: sends a constant that looks like a token and was not found in any earlier response']);
   });
 
-  test('reads nobody consumes are dropped; background traffic never enters', () => {
+  test('reads nobody consumes are dropped; background reads never enter', () => {
     const page = req({ method: 'GET', url: 'https://app.test/panel' });
     const me = req({ method: 'GET', url: 'https://app.test/api/me', resourceType: 'xhr' });
-    const beacon = req({ method: 'POST', url: 'https://app.test/collect', resourceType: 'ping', bucket: 'background' });
+    const beacon = req({ method: 'GET', url: 'https://app.test/collect', resourceType: 'ping', bucket: 'background' });
     const save = req({ method: 'POST', url: 'https://app.test/save', postData: '' });
     const recipe = compileRecipe(input([page, me, beacon, save], {}));
     expect(recipe.requests.map((r) => `${r.method} ${r.url}`)).toEqual(['POST https://app.test/save']);
+  });
+
+  test('a write is never background: the recipe names it or is refused', () => {
+    const autosave = req({ method: 'POST', url: 'https://app.test/draft', resourceType: 'fetch', bucket: 'background', postData: '{}' });
+    const save = req({ method: 'POST', url: 'https://app.test/save', postData: '' });
+    expect(compileRecipe(input([autosave, save], {})).requests.map((r) => r.method)).toEqual(['POST', 'POST']);
+    expect(compileRecipe(input([autosave, save], {}, { expected: ['POST /save 2xx'] }))).toMatchObject({ ignored: ['POST /draft'], requests: [{ url: 'https://app.test/save' }] });
+    const beacon = req({ method: 'POST', url: 'https://app.test/collect', resourceType: 'ping', bucket: 'background' });
+    expect(() => compileRecipe(input([beacon, save], {}))).toThrow(/also sent POST \/collect \(ping\), which a recipe cannot send/);
   });
 
   test('page-script POSTs are dropped only when the flow names the write that matters', () => {
@@ -262,7 +271,9 @@ describe('cookie jar', () => {
     jar.store('https://lms.example.edu/login', ['a=; Max-Age=0; Domain=example.edu; Path=/', 'c=3; Path=/']);
     expect(jar.header('https://lms.example.edu/')).toBe('c=3');
     jar.store('https://lms.example.edu/', ['evil=1; Domain=other.test']);
-    expect(jar.cookies.find((c) => c.name === 'evil')?.domain).toBe('lms.example.edu');
+    jar.store('https://lms.example.co.uk/', ['wide=1; Domain=co.uk', 'wider=1; Domain=uk']);
+    // A cookie for another site, or for every site under a suffix, is dropped as browsers do.
+    expect(jar.cookies.map((c) => c.name)).toEqual(['b', 'c']);
   });
 });
 
