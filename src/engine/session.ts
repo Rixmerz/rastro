@@ -1,19 +1,38 @@
 // Browser/context/page lifecycle: tabs registry, dialog policy, downloads,
 // popups, crash detection with lazy relaunch, and the write guard.
 
-import { chmodSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 import type { SessionPaths } from '../core/paths.ts';
 import { assertProfileFree, backupSavedSession, loadBinding, restoreSavedSession, type ProfileBinding } from '../core/profiles.ts';
 import { hostAllowed } from '../core/target.ts';
 import { RastroError } from '../core/types.ts';
 import { applyEmulation, type Emulation } from './viewport.ts';
+import { reserveFile } from './downloads.ts';
 
 export interface TabRecord {
   id: string;
   page: Page;
+  /** The tab that opened this one: where to go back to when it closes itself. */
+  openerId?: string;
+}
+
+/** How to answer the questions (`confirm`, `prompt`, leave-page) one action opens. */
+export interface DialogAnswer {
+  action: 'accept' | 'dismiss';
+  /** Typed into a `prompt`; the page's own default text when absent. */
+  text?: string;
+}
+
+export interface SeenDialog {
+  kind: string;
+  message: string;
+  handled: 'accepted' | 'dismissed';
+  /** What a prompt was answered. */
+  text?: string;
+  defaultText?: string;
 }
 
 export interface SessionOptions {
@@ -30,8 +49,14 @@ export interface SessionHooks {
   onPageCreated(tab: TabRecord): void;
   onTabOpen(tabId: string, url: string): void;
   onTabClose(tabId: string): void;
-  onDialog(tabId: string, kind: string, message: string, handled: 'accepted' | 'dismissed'): void;
-  onDownload(tabId: string, filename: string, path: string, size: number | undefined): void;
+  onDialog(tabId: string, dialog: SeenDialog): void;
+  /** A download began. The page's navigation to it, if any, will be reported
+   * by the browser as cancelled: that is not a failure. */
+  onDownloadStart(tabId: string, key: number, filename: string, url: string): void;
+  /** It ended; `failure` says why when there is no file. */
+  onDownload(tabId: string, key: number, file: { filename: string; path: string; size?: number; failure?: string }): void;
+  /** The active tab closed itself and `backTo` is active now. */
+  onTabFallback(tabId: string, backTo: string): void;
   /** `body` and `contentType` are what the browser built for the aborted
    * request, when it exposes them; they never left the browser. */
   onBlockedWrite(tabId: string, method: string, url: string, host: string, body?: string, contentType?: string): void;
@@ -173,8 +198,18 @@ export class Session {
   activeTabId = '';
   /** No write leaves, whatever the allowlist says: the caller of the run in progress is gone. */
   writesHeld = false;
+  /** Overrides `dialogs` for the action in progress. */
+  dialogAnswer: DialogAnswer | undefined;
+  /** Every dialog and download of the session, oldest first: an action compares
+   * lengths to know whether it caused one. */
+  readonly seenDialogs: SeenDialog[] = [];
+  downloadsStarted = 0;
   /** Set by a flood: why a GET must not be sent, or undefined. */
   denyGet?: (url: string) => string | undefined;
+  /** A person is at the window (`record start`): they answer the dialogs. */
+  personAnswers = false;
+  private geolocation: { latitude: number; longitude: number } | undefined;
+  private httpAuth: { username: string; password: string; origin: string } | undefined;
   /** Screen-size emulation every tab gets, new ones and relaunches included. */
   emulation: Emulation | null = null;
 
@@ -187,7 +222,7 @@ export class Session {
   private headed: boolean;
   private nextTabSeq = 0;
   private closedByUs = false;
-  private recoveredFromCrash = false;
+  private recovery: string | undefined;
   private isDead = false;
 
   private constructor(context: BrowserContext, paths: SessionPaths, opts: SessionOptions, hooks: SessionHooks) {
@@ -197,7 +232,9 @@ export class Session {
     this.downloadsPath = paths.downloads;
     this.allowWrite = opts.allowWrite ?? [];
     this.uploadDirs = [paths.uploads, ...(opts.allowUpload ?? [])];
-    this.dialogs = opts.dialogs ?? 'accept';
+    // Nobody was asked, so the answer that changes nothing: «Delete the
+    // account?» accepted by default did delete it.
+    this.dialogs = opts.dialogs ?? 'dismiss';
     this.headed = opts.headed ?? false;
   }
 
@@ -386,6 +423,7 @@ export class Session {
     const opts: SessionOptions = { headed: this.headed, allowWrite: this.allowWrite, dialogs: this.dialogs };
     this.context = await Session.createContext(this.paths, opts);
     this.wireContext();
+    await this.applyAccess();
 
     const initial = this.context.pages()[0] ?? (await this.context.newPage());
     this.registerPage(initial, false);
@@ -397,6 +435,28 @@ export class Session {
     if (opts.allowWrite !== undefined) this.allowWrite = opts.allowWrite;
     if (opts.allowUpload !== undefined) this.uploadDirs = [this.paths.uploads, ...opts.allowUpload];
     if (opts.dialogs !== undefined) this.dialogs = opts.dialogs;
+  }
+
+  /** Where the browser says it is, for the pages that ask. */
+  async setGeolocation(geolocation: { latitude: number; longitude: number }): Promise<void> {
+    this.geolocation = geolocation;
+    await this.applyAccess();
+  }
+
+  /** User and password for a site that asks for them before showing any page.
+   * Only that origin gets them: any other can answer 401 too. */
+  async setHttpAuth(httpAuth: { username: string; password: string; origin: string }): Promise<void> {
+    this.httpAuth = httpAuth;
+    await this.applyAccess();
+  }
+
+  private async applyAccess(): Promise<void> {
+    if (this.geolocation !== undefined) {
+      await this.context.grantPermissions(['geolocation']);
+      await this.context.setGeolocation(this.geolocation);
+    }
+    // Deprecated for tests, which can start another context; a session cannot.
+    if (this.httpAuth !== undefined) await this.context.setHTTPCredentials(this.httpAuth);
   }
 
   /** Sets (or with null, clears) the screen-size emulation on every open tab. */
@@ -452,7 +512,7 @@ export class Session {
    * instead. */
   async recover(): Promise<Page> {
     if (this.isDead) throw new Error('session is dead; call relaunch() instead of recover()');
-    this.crashedTabs.delete(this.activeTabId);
+    const crashed = this.crashedTabs.delete(this.activeTabId);
     const page = await this.context.newPage();
     const id = this.activeTabId || this.allocateTabId();
     this.activeTabId = id;
@@ -460,14 +520,31 @@ export class Session {
     this.writeGuardReady.set(page, this.wirePage(page, id));
     this.safeHook(() => this.hooks.onPageCreated({ id, page }));
     await this.whenWriteGuardReady(page);
-    this.recoveredFromCrash = true;
+    this.recovery = crashed ? 'recovered: page crashed' : 'the last tab was closed: this is a new blank one';
     return page;
   }
 
-  /** Reads and clears the "recovered from a crash" flag. */
-  consumeRecovered(): boolean {
-    const value = this.recoveredFromCrash;
-    this.recoveredFromCrash = false;
+  /** Learns how a person answered a dialog that was left to them. */
+  private async watchAnswer(page: Page, tabId: string, seen: SeenDialog): Promise<void> {
+    try {
+      const client = await page.context().newCDPSession(page);
+      client.once('Page.javascriptDialogClosed', (e) => {
+        if (e.result) seen.handled = 'accepted';
+        if (seen.kind === 'prompt' && e.result) seen.text = e.userInput;
+        this.seenDialogs.push(seen);
+        this.safeHook(() => this.hooks.onDialog(tabId, seen));
+        void client.detach().catch(() => undefined);
+      });
+      await client.send('Page.enable');
+    } catch (err) {
+      console.error('rastro: could not follow a dialog', err);
+    }
+  }
+
+  /** Reads and clears why the active page had to be replaced, if it was. */
+  consumeRecovered(): string | undefined {
+    const value = this.recovery;
+    this.recovery = undefined;
     return value;
   }
 
@@ -528,7 +605,16 @@ export class Session {
     // Recorded immediately (not after the popup's own load settles) so it
     // lands inside the opening action's attribution window; the URL is
     // best-effort and may still be about:blank at this instant.
-    if (isPopup) this.safeHook(() => this.hooks.onTabOpen(id, page.url()));
+    if (isPopup) {
+      // The tab in use is almost always the opener; the browser's own answer
+      // corrects it, and is null for a `noopener` link.
+      tab.openerId = this.activeTabId;
+      void page.opener().then((opener) => {
+        const openerId = opener === null ? undefined : this.tabIdForPage(opener);
+        if (openerId !== undefined) tab.openerId = openerId;
+      }).catch(() => undefined);
+      this.safeHook(() => this.hooks.onTabOpen(id, page.url()));
+    }
 
     return tab;
   }
@@ -560,19 +646,37 @@ export class Session {
     page.on('close', () => {
       this.writeGuardReady.delete(page);
       this.emulationClients.delete(page);
-      if (this.tabs.get(id)?.page !== page) return;
+      const tab = this.tabs.get(id);
+      if (tab?.page !== page) return;
       this.tabs.delete(id);
-      if (!this.crashedTabs.has(id)) this.safeHook(() => this.hooks.onTabClose(id));
+      if (this.crashedTabs.has(id)) return;
+      this.safeHook(() => this.hooks.onTabClose(id));
+      if (this.activeTabId !== id || this.closedByUs || this.isDead) return;
+      // A login popup closes itself when it is done: go back to who opened it.
+      const next = (tab.openerId === undefined ? undefined : this.tabs.get(tab.openerId)) ?? this.allTabs().at(-1);
+      if (next === undefined) return;
+      this.activeTabId = next.id;
+      this.safeHook(() => this.hooks.onTabFallback(id, next.id));
     });
 
     page.on('dialog', (dialog) => {
-      const accept = this.dialogs !== 'dismiss';
-      const handled = accept ? 'accepted' : 'dismissed';
       const kind = dialog.type();
-      const message = dialog.message();
-      void (accept ? dialog.accept() : dialog.dismiss())
+      if (this.personAnswers) {
+        void this.watchAnswer(page, id, { kind, message: dialog.message(), handled: 'dismissed', ...(kind === 'prompt' ? { defaultText: dialog.defaultValue() } : {}) });
+        return;
+      }
+      // An alert asks nothing: closing it is all there is to do.
+      const answer: DialogAnswer = kind === 'alert' ? { action: 'accept' } : (this.dialogAnswer ?? { action: this.dialogs });
+      const accept = answer.action === 'accept';
+      const seen: SeenDialog = { kind, message: dialog.message(), handled: accept ? 'accepted' : 'dismissed' };
+      if (kind === 'prompt') {
+        seen.defaultText = dialog.defaultValue();
+        if (accept) seen.text = answer.text ?? seen.defaultText;
+      }
+      this.seenDialogs.push(seen);
+      void (accept ? dialog.accept(seen.text) : dialog.dismiss())
         .then(() => {
-          this.safeHook(() => this.hooks.onDialog(id, kind, message, handled));
+          this.safeHook(() => this.hooks.onDialog(id, seen));
         })
         .catch((err: unknown) => {
           // The page/context can close between the dialog firing and us
@@ -583,10 +687,21 @@ export class Session {
     });
 
     page.on('download', (download) => {
+      this.downloadsStarted += 1;
+      const key = this.downloadsStarted;
+      const suggested = download.suggestedFilename();
+      this.safeHook(() => this.hooks.onDownloadStart(id, key, suggested, download.url()));
       void (async () => {
-        const filename = download.suggestedFilename();
-        const dest = join(this.downloadsPath, filename);
-        await download.saveAs(dest);
+        const dest = reserveFile(this.downloadsPath, suggested);
+        const filename = basename(dest);
+        try {
+          await download.saveAs(dest);
+        } catch (err) {
+          rmSync(dest, { force: true });
+          const why = (await download.failure().catch(() => null)) ?? (err instanceof Error ? err.message.split('\n')[0]! : String(err));
+          this.safeHook(() => this.hooks.onDownload(id, key, { filename, path: dest, failure: why }));
+          return;
+        }
         try {
           chmodSync(dest, 0o600);
         } catch {
@@ -600,13 +715,13 @@ export class Session {
         } catch {
           // best effort only: the 0600 copy is already in place.
         }
-        let size: number | undefined;
+        const file: { filename: string; path: string; size?: number } = { filename, path: dest };
         try {
-          size = statSync(dest).size;
+          file.size = statSync(dest).size;
         } catch {
           // best effort only; the download event still fires without a size.
         }
-        this.safeHook(() => this.hooks.onDownload(id, filename, dest, size));
+        this.safeHook(() => this.hooks.onDownload(id, key, file));
       })().catch((err: unknown) => {
         console.error('rastro: download handling failed', err);
       });

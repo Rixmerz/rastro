@@ -211,6 +211,9 @@ export class FlowController {
     }
 
     await this.core.ensureAlive();
+    // Whoever is recording sees the question and answers it; without a window
+    // nobody can, and the session's own policy does.
+    this.core.session!.personAnswers = headed;
     recording.capture = new GestureCapture(this.core.session!.context, (event, page) => this.take(recording, event, page));
     await recording.capture.start();
     this.active = recording;
@@ -231,6 +234,7 @@ export class FlowController {
       await recording.capture?.stop();
       await this.queue;
       await this.answersOf(recording.ids);
+      if (this.core.session) this.core.session.personAnswers = false;
       this.active = undefined;
       this.unsaved = recording;
     }

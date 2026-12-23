@@ -2,8 +2,9 @@
 // outcome the "Actions with effect summary" requirement calls for.
 
 import type { ActionRecord, EffectSummary, RequestRecord, TraceEvent } from '../core/types.ts';
-import { plural, quote } from './text.ts';
+import { plural, quote, sanitize } from './text.ts';
 import { shortUrl } from './output.ts';
+import { formatSize } from '../engine/downloads.ts';
 
 export interface SummaryInput {
   action: ActionRecord;
@@ -14,6 +15,27 @@ export interface SummaryInput {
   newElements: number;
   blocked?: string;
 }
+
+/** `confirm «Delete it?» dismissed`: what kind of dialog it was decides
+ * whether anything was answered at all. */
+export function describeDialog(data: Record<string, unknown>): string {
+  const d = data as { kind?: string; message: string; handled: 'accepted' | 'dismissed'; text?: string };
+  const message = quote(d.message);
+  if (d.kind === 'alert') return `alert ${message}`;
+  if (d.kind === 'beforeunload') return `leave-page warning ${d.handled}${d.handled === 'dismissed' ? ': still on the page' : ''}`;
+  if (d.kind === 'prompt' && d.handled === 'accepted') return `prompt ${message} answered ${quote(d.text)}`;
+  return `${d.kind ?? 'dialog'} ${message} ${d.handled}`;
+}
+
+/** Where a download was saved, or why it was not. */
+export function describeDownload(data: Record<string, unknown>): string {
+  const d = data as { filename: string; path?: string; size?: number; failure?: string };
+  if (d.failure !== undefined) return `download ${quote(d.filename)} failed (${sanitize(d.failure, 80)})`;
+  return `download ${quote(d.path ?? d.filename, 400)}${d.size === undefined ? '' : ` ${formatSize(d.size)}`}`;
+}
+
+/** An image written into the page itself was never asked of anybody. */
+export const wentOut = (r: RequestRecord): boolean => !r.url.startsWith('data:');
 
 /** True when `a` and `b` differ by origin, pathname or search (hash ignored). */
 function differsBySignificantPart(a: string, b: string): boolean {
@@ -37,8 +59,8 @@ function failedSortKey(status: number | 'failed'): number {
 }
 
 export function buildSummary(input: SummaryInput): EffectSummary {
-  const { action, attributedRequests, attributedEvents, hiddenBackground, hiddenUnattributed, newElements, blocked } =
-    input;
+  const { action, attributedEvents, hiddenBackground, hiddenUnattributed, newElements, blocked } = input;
+  const attributedRequests = input.attributedRequests.filter(wentOut);
 
   const failedCounts = new Map<number | 'failed', number>();
   for (const req of attributedRequests) {
@@ -60,6 +82,8 @@ export function buildSummary(input: SummaryInput): EffectSummary {
   const dialogs: string[] = [];
   const tabsOpened: string[] = [];
   const downloads: string[] = [];
+  const downloadFiles: string[] = [];
+  const started = new Map<number, string>();
   const blockedWrites: string[] = [];
   const wsSent: string[] = [];
   const otherWrites: string[] = [];
@@ -86,8 +110,7 @@ export function buildSummary(input: SummaryInput): EffectSummary {
         consoleErrors++;
         break;
       case 'dialog': {
-        const d = event.data as { message: string; handled: 'accepted' | 'dismissed' };
-        dialogs.push(`${quote(d.message)} ${d.handled}`);
+        dialogs.push(describeDialog(event.data));
         break;
       }
       case 'tab_open': {
@@ -96,8 +119,15 @@ export function buildSummary(input: SummaryInput): EffectSummary {
         break;
       }
       case 'download': {
-        const d = event.data as { filename: string };
-        downloads.push(d.filename);
+        const d = event.data as { filename: string; key?: number; failure?: string };
+        if (d.failure === undefined) downloads.push(d.filename);
+        downloadFiles.push(describeDownload(event.data));
+        if (d.key !== undefined) started.delete(d.key);
+        break;
+      }
+      case 'download_start': {
+        const d = event.data as { key: number; filename: string };
+        started.set(d.key, d.filename);
         break;
       }
       case 'blocked_write': {
@@ -138,6 +168,8 @@ export function buildSummary(input: SummaryInput): EffectSummary {
     dialogs,
     tabsOpened,
     downloads,
+    ...(downloadFiles.length > 0 ? { downloadFiles } : {}),
+    ...(started.size > 0 ? { downloading: [...started.values()] } : {}),
     blockedWrites,
     wsSent,
     otherWrites,
@@ -182,11 +214,12 @@ function summaryParts(summary: EffectSummary, base?: string): string[] {
 
   if (summary.consoleErrors > 0) parts.push(`console: ${plural(summary.consoleErrors, 'error')}`);
 
-  for (const dialog of summary.dialogs) parts.push(`dialog ${dialog}`);
+  for (const dialog of summary.dialogs) parts.push(dialog);
 
-  for (const tabId of summary.tabsOpened) parts.push(`opened tab ${tabId}`);
+  for (const tabId of summary.tabsOpened) parts.push(`opened tab ${tabId} (rastro tabs --select ${tabId})`);
 
-  for (const filename of summary.downloads) parts.push(`download ${quote(filename)}`);
+  parts.push(...(summary.downloadFiles ?? summary.downloads.map((name) => `download ${quote(name)}`)));
+  for (const name of summary.downloading ?? []) parts.push(`downloading ${quote(name)} (rastro wait --download)`);
 
   if (summary.blockedWrites.length > 0) {
     const hosts = [...new Set(summary.blockedWrites)];

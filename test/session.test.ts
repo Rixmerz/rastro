@@ -167,7 +167,9 @@ function noopHooks(overrides: Partial<SessionHooks> = {}): SessionHooks {
     onTabOpen: () => {},
     onTabClose: () => {},
     onDialog: () => {},
+    onDownloadStart: () => {},
     onDownload: () => {},
+    onTabFallback: () => {},
     onBlockedWrite: () => {},
     onCrash: () => {},
     ...overrides,
@@ -234,8 +236,8 @@ describe('Session robustness against a throwing hook / a self-closing popup (R1)
     const page = session.activePage();
     await page.goto(`${origin}/popup`);
 
-    const [popup] = await Promise.all([session.context.waitForEvent('page'), page.click('#b')]);
-    await popup.waitForEvent('close').catch(() => undefined);
+    // Not waiting for its `close` event: it can have closed before anyone listens.
+    await Promise.all([session.context.waitForEvent('page'), page.click('#b')]);
     await expectEventually(() => session.allTabs().length === 1, 'the self-closed popup tab to be reaped');
 
     // The session is still fully usable afterwards.
@@ -257,7 +259,7 @@ describe('Session downloads (S12)', () => {
     const session = await Session.launch(
       paths,
       {},
-      noopHooks({ onDownload: (_id, _name, path) => resolveDownload({ path }) }),
+      noopHooks({ onDownload: (_id, _key, file) => resolveDownload(file) }),
     );
     const page = session.activePage();
     await page.goto(`${origin}/download`);

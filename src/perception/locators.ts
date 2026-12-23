@@ -8,6 +8,7 @@ import type { AriaNode, LocatorBundle } from '../core/types.ts';
 import { RastroError } from '../core/types.ts';
 import { quote } from '../format/text.ts';
 import { describeElement, frameAddress } from './describe-element.ts';
+import { MAX_NAME, nameOf } from './view.ts';
 
 type Locatable = Page | Frame;
 
@@ -16,8 +17,12 @@ type Locatable = Page | Frame;
  * a single in-page evaluation. */
 export async function captureBundle(locator: Locator, node?: AriaNode): Promise<LocatorBundle> {
   const bundle: LocatorBundle = await locator.evaluate(describeElement);
-  if (node?.role) bundle.role = node.role;
-  if (node?.name) bundle.name = node.name;
+  // `generic` is no role to look an element up by, and its name is only text.
+  const name = node === undefined ? '' : nameOf(node);
+  if (node?.role && node.role !== 'generic') {
+    bundle.role = node.role;
+    if (name !== '' && name.length < MAX_NAME) bundle.name = name;
+  }
 
   const handle = await locator.elementHandle();
   const frame = await handle?.ownerFrame();

@@ -44,7 +44,9 @@ export function promptSecret(label: string): string {
  * This is the "open a terminal to ask" path: the agent's own process has no
  * tty, and piping the value in would defeat the point of the prompt. */
 export function promptInTerminal(argv: string[]): never {
-  const term = TERMINALS.find((t) => spawnSync('sh', ['-c', `command -v ${t}`], { stdio: 'ignore' }).status === 0);
+  // Without a display every one of them fails, with an error of its own.
+  const display = process.platform === 'darwin' || process.env.DISPLAY || process.env.WAYLAND_DISPLAY;
+  const term = !display ? undefined : TERMINALS.find((t) => spawnSync('sh', ['-c', `command -v ${t}`], { stdio: 'ignore' }).status === 0);
   if (!term) {
     throw new RastroError('no terminal to ask in, and this process has no tty', `run it yourself: rastro ${argv.join(' ')}`);
   }

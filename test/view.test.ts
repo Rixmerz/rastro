@@ -127,9 +127,9 @@ describe('region collapsing', () => {
     const view = buildView({ url: 'https://example.test/', title: 'Home', tree: nav42() });
     expect(view.regions).toHaveLength(1);
     expect(view.regions[0]).toMatchObject({ name: 'nav', collapsed: true });
-    expect(view.regions[0]?.preview).toHaveLength(5);
+    expect(view.regions[0]?.preview).toHaveLength(8);
     const text = formatView(view);
-    expect(text).toMatch(/^nav: \[e\d+\] link «.+» · .* · \+37 more \(42 links; rastro view --region nav or --find <text>\)$/m);
+    expect(text).toMatch(/^nav: \[e\d+\] link «.+» · .* · \+34 more \(34 links; rastro view --region nav or --find <text>\)$/m);
   });
 
   test('collapsed preview lists form controls before links and singular counts', () => {
@@ -138,30 +138,31 @@ describe('region collapsing', () => {
         role: 'generic',
         ref: 'e1',
         children: [
-          ...Array.from({ length: 12 }, (_, i) => ({ role: 'link', name: `L${i}`, ref: `e${i + 2}` })),
+          ...Array.from({ length: 30 }, (_, i) => ({ role: 'link', name: `L${i}`, ref: `e${i + 2}` })),
           { role: 'textbox', name: 'Buscar', ref: 'e99' },
+          { role: 'button', name: 'Ir', ref: 'e98' },
         ],
       },
     ];
     const text = formatView(buildView({ url: 'https://example.test/', title: 'Home', tree }));
-    expect(text).toContain('page: [e99] textbox «Buscar» · [e2] link «L0»');
-    expect(text).toContain('(12 links · 1 textbox;');
+    expect(text).toContain('page: [e99] textbox «Buscar» · [e98] button «Ir» · [e2] link «L0»');
+    expect(text).toContain('+24 more (24 links;');
   });
 
-  test('--region nav expands all 42, one per line', () => {
+  test('--region nav lists 40 of its 42, and --from the rest', () => {
     const view = buildView({ url: 'https://example.test/', title: 'Home', tree: nav42() }, { region: 'nav' });
     expect(view.regions[0]?.collapsed).toBe(false);
-    expect(view.regions[0]?.items).toHaveLength(42);
-    const text = formatView(view, { expanded: true });
-    const lines = text.split('\n');
+    expect(view.regions[0]?.items).toHaveLength(40);
+    const lines = formatView(view).split('\n');
     expect(lines[1]).toBe('nav:');
-    expect(lines).toContain('  [e1] link «Link 0»');
-    // one item per line, indented by two spaces
-    expect(lines.filter((l) => l.startsWith('  [e')).length).toBe(42);
+    expect(lines[2]).toMatch(/^ {2}\[e1\] link «Link 0» · /);
+    expect(lines.at(-1)).toBe('  1-40 of 42 (next: --from 41, or --find <text>)');
+    const rest = buildView({ url: 'https://example.test/', title: 'Home', tree: nav42() }, { region: 'nav', from: 41 });
+    expect(rest.regions[0]?.items.map((i) => i.name)).toEqual(['Link 40', 'Link 41']);
   });
 
-  test('a region at exactly the threshold (8) is not collapsed', () => {
-    const links: AriaNode[] = Array.from({ length: 8 }, (_, i) => ({
+  test('a region at exactly the threshold (25) is not collapsed', () => {
+    const links: AriaNode[] = Array.from({ length: 25 }, (_, i) => ({
       role: 'link',
       name: `L${i}`,
       ref: `e${i + 1}`,

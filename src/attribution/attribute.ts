@@ -258,6 +258,7 @@ const ATTRIBUTED_IF_IN_SCOPE: ReadonlySet<EventType> = new Set([
   'exception',
   'dialog',
   'download',
+  'download_start',
   'navigation',
   'dom_delta',
   'cookie_diff',
