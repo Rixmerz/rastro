@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { call, listSessions } from '../src/daemon/client.ts';
 import { runDaemon } from '../src/daemon/server.ts';
 import { RastroError } from '../src/core/types.ts';
+import { createEngine as createFakeEngine } from './helpers/fake-engine.ts';
 import type { Engine } from '../src/core/types.ts';
 
 const FAKE_ENGINE = new URL('./helpers/fake-engine.ts', import.meta.url).pathname;
@@ -70,6 +71,15 @@ describe('daemon lifecycle', () => {
 
     const sockets = readdirSync(join(runtime, 'rastro')).filter((f) => f === `${session}.sock`);
     expect(sockets).toHaveLength(1);
+  });
+
+  test('two first commands at once share one daemon (FI1)', async () => {
+    const session = track('spawn-race');
+    const answers = await Promise.all([1, 2, 3, 4].map((a) => call(session, 'view', { a })));
+    expect(answers.map((r) => (r.data as { params: { a: number } }).params.a)).toEqual([1, 2, 3, 4]);
+    // Whoever lost the race did not take the socket from the winner.
+    await expect(runDaemon(session, await createFakeEngine(session))).rejects.toThrow('already served by another daemon');
+    expect((await call(session, 'view', { a: 5 }, { spawn: false })).data).toEqual({ method: 'view', params: { a: 5 } });
   });
 
   test('socket file is created with mode 0600', async () => {

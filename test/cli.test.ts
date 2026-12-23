@@ -123,6 +123,28 @@ describe('rastro CLI', () => {
     expect(data.params).toMatchObject({ type: ['request', 'console'] });
   });
 
+  test('trace search flags and a time limit per call', async () => {
+    const session = track('cli-search');
+    const { stdout } = await runCli(['-s', session, 'trace', '--find', '19,90', '--url', '/api', '--method', 'POST', '--status', '4xx', '--json']);
+    expect((dataOf(stdout) as { params: unknown }).params).toMatchObject({ find: '19,90', url: '/api', method: 'POST', status: '4xx' });
+    const clicked = await runCli(['-s', session, 'click', 'e1', '--timeout-ms', '900', '--json']);
+    expect((dataOf(clicked.stdout) as { params: unknown }).params).toEqual({ ref: 'e1', kind: 'click' });
+    expect((await runCli(['-s', session, 'click', 'e1', '--timeout-ms', 'soon'])).code).toBe(2);
+  });
+
+  test('gc and purge spare a running session, and purge asks first', async () => {
+    const session = track('cli-purge');
+    await runCli(['-s', session, 'view']);
+    expect((await runCli(['gc', '--dry-run'])).stdout).toBe('nothing to clean\n');
+    expect((await runCli(['purge', session, '--yes'])).stderr).toContain(`session ${session} is running`);
+    await runCli(['-s', session, 'close']);
+    const asked = await runCli(['purge', session]);
+    expect(asked.code).toBe(1);
+    expect(asked.stderr).toContain(`rastro purge ${session} --yes`);
+    expect((await runCli(['purge', session, '--yes'])).stdout).toContain(`purged ${session}`);
+    expect(existsSync(join(home, 'sessions', session))).toBe(false);
+  });
+
   test('flow run collects repeated --param into an object', async () => {
     const session = track('cli-flow-run');
     const flowFile = join(home, 'flow.yaml');
