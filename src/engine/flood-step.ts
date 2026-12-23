@@ -17,7 +17,7 @@ import { DANGER_IN_MESSAGE, dangerInMarkup, dangerInName, dangerInUrl, type Cont
 import { cookieForSite, cookieGoesTo, inSite, siteHosts } from '../flood/hosts.ts';
 import { robotsCheck } from '../flood/robots.ts';
 import type { SeedState, StateView, StepRequest, StepResult, WorkerRules } from '../flood/protocol.ts';
-import { setCut, takeHeld, wireScript } from './flood-wire.ts';
+import { setCut, takeHeld, timersDone, wireScript } from './flood-wire.ts';
 import type { EngineCore, RunActionInput } from './engine.ts';
 
 const StepParamsSchema = z.object({
@@ -292,6 +292,7 @@ function activation(key: string, role: string, fill: boolean, timeout: number, a
         ctx.value = value;
         await locator.fill(value, { timeout });
         await locator.press('Enter', { timeout });
+        await timersDone(page);
         return;
       }
       if (el.role === 'combobox') {
@@ -305,11 +306,13 @@ function activation(key: string, role: string, fill: boolean, timeout: number, a
         if (picked !== null) {
           ctx.value = picked;
           await locator.selectOption(picked, { timeout });
+          await timersDone(page);
           return;
         }
       }
       if (fill && el.role === 'button') await prefillForm(locator, timeout);
       await press(page, locator, el, timeout);
+      await timersDone(page);
     },
   };
 }
