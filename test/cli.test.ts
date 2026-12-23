@@ -135,7 +135,7 @@ describe('rastro CLI', () => {
   test('gc and purge spare a running session, and purge asks first', async () => {
     const session = track('cli-purge');
     await runCli(['-s', session, 'view']);
-    expect((await runCli(['gc', '--dry-run'])).stdout).toBe('nothing to clean\n');
+    expect(await runCli(['gc', '--dry-run'])).toEqual({ stdout: 'nothing to clean\n', stderr: '', code: 0 });
     expect((await runCli(['purge', session, '--yes'])).stderr).toContain(`session ${session} is running`);
     await runCli(['-s', session, 'close']);
     const asked = await runCli(['purge', session]);

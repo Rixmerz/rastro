@@ -740,6 +740,7 @@ export class EngineCore implements Engine {
     const page = await this.ensureAlive();
     const session = this.requireSession();
     const { url, title, tree } = await this.snapshotNow();
+    this.adoptLate();
     this.store.addSnapshot({ t: this.now(), tabId: session.activeTabId, url, title, tree: this.maskData(tree) });
 
     if (params.all) {
@@ -761,6 +762,7 @@ export class EngineCore implements Engine {
   async read(rawParams: Record<string, unknown>): Promise<RpcResult> {
     const params = parse(ReadParamsSchema, rawParams);
     const page = await this.ensureAlive();
+    this.adoptLate();
     const opts: ReadOptions = { region: params.region, find: params.find, max: params.max, timeoutMs: this.config.timeoutMs };
     if (params.ref !== undefined) {
       // The ref table lives in the snapshot that minted it; take one so a ref
@@ -1078,11 +1080,12 @@ export class EngineCore implements Engine {
   /**
    * Gives the last action what it caused after its window closed: an autosave,
    * a debounced search, the answer it was still waiting for. Asked before the
-   * next action starts and before the trace is read, so that neither sees them
+   * next action starts and before the page or the trace is read, so that neither sees them
    * as nobody's. The next answer says it: `late from #4: POST /draft 200`.
    */
   private adoptLate(): void {
     this.recorder.recordUntraced();
+    this.recorder.flushBodies();
     this.store.inheritAttribution(NETWORK_EVENT_TYPES);
     const last = this.store.lastAction();
     if (last?.t1 === undefined || !last.summary) return;

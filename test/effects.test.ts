@@ -106,8 +106,9 @@ describe('requests (EF3, EF4, FI2)', () => {
     await click('Edit');
     const edit = lastId();
     await until('the autosave', () => engine.store.requests({}).some((r) => r.url.endsWith('/draft') && r.status !== undefined));
-    const next = await engine.act({ ref: await ref('Edit'), kind: 'hover' });
-    expect(next.text).toMatch(new RegExp(`^late from #${String(edit)}: POST /api/ok/draft 200\\n#`));
+    const seen = await ref('Edit'); // looking at the page is enough to be told
+    expect(engine.takeNotice()).toBe(`late from #${String(edit)}: POST /api/ok/draft 200\n`);
+    await engine.act({ ref: seen, kind: 'hover' });
     expect((await engine.effects({ action: edit })).text).toContain('POST /api/ok/draft 200');
     expect(engine.store.getAction(edit)!.summary!.writes).toHaveLength(1);
   });

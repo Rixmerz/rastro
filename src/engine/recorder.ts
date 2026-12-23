@@ -430,6 +430,11 @@ export class Recorder {
     this.dropInFlight((r) => r.tabId === tabId);
   }
 
+  /** Stores the bodies still arriving, as far as they got. */
+  flushBodies(): void {
+    this.bodyStreams.flush();
+  }
+
   /** Stops the timers that keep half-read bodies. */
   close(): void {
     this.bodyStreams.close();

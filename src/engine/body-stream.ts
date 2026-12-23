@@ -61,6 +61,11 @@ export class BodyStreams {
     return stream && stream.size > 0 ? Buffer.concat([stream.head, ...stream.chunks]) : undefined;
   }
 
+  /** Stores now what the timers would store later: somebody is about to read. */
+  flush(): void {
+    for (const [cdpId, s] of this.streams) if (s.size > 0) this.onBody(cdpId, Buffer.concat([s.head, ...s.chunks]), false);
+  }
+
   drop(cdpId: string): void {
     clearTimeout(this.streams.get(cdpId)?.timer);
     this.streams.delete(cdpId);

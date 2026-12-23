@@ -767,7 +767,12 @@ async function main(): Promise<void> {
 
   if (command === 'gc' || command === 'purge') {
     try {
-      // Loaded here only: it brings SQLite, which no other command needs.
+      // Loaded here only: it brings SQLite, which no other command needs, and
+      // with it a warning about Node that is not for whoever runs the command.
+      process.removeAllListeners('warning');
+      process.on('warning', (w) => {
+        if (w.name !== 'ExperimentalWarning') console.error(`${w.name}: ${w.message}`);
+      });
       const { runGc, runPurge } = await import('./clean.ts');
       const { text, data } = command === 'gc' ? await runGc(args) : await runPurge(args);
       if (json) printJson(data);
