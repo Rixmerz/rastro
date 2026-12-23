@@ -325,6 +325,7 @@ export function createMcpServer(
       button: z.enum(['left', 'right', 'middle']).optional(),
       modifiers: z.array(z.enum(['Alt', 'Control', 'Meta', 'Shift'])).optional(),
       secret: optional.flag,
+      from: z.string().optional().describe('fill/type: secret:<name>, a stored value you do not see'),
       dialog: dialogField,
       dialogText: optional.string,
     },

@@ -3,7 +3,7 @@
 // agent). The value is read from the controlling terminal with echo disabled.
 
 import { spawnSync } from 'node:child_process';
-import { closeSync, openSync, readSync, writeSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, writeSync } from 'node:fs';
 import { RastroError } from '../core/types.ts';
 
 /** Terminals tried, in order, when the command was started without a tty. */
@@ -38,6 +38,15 @@ export function promptSecret(label: string): string {
     if (echoOff) spawnSync('stty', ['echo'], { stdio: [fd, 'ignore', 'ignore'] });
     closeSync(fd);
   }
+}
+
+/** A secret another program hands over (`pass show bank | rastro ... --stdin`).
+ * The line break that ends it is the pipe's, not the secret's. */
+export function readPiped(): string {
+  if (process.stdin.isTTY) return promptSecret('value');
+  const value = readFileSync(0, 'utf8').replace(/\r?\n$/, '');
+  if (value === '') throw new RastroError('--stdin: nothing came in', 'pipe the value in: pass show bank | rastro ... --stdin');
+  return value;
 }
 
 /** Runs `rastro secret set <name>` again inside a terminal emulator and waits.

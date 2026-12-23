@@ -52,8 +52,8 @@ export interface ReplayOptions {
   /** Parameter values, keyring ones already resolved. */
   params: Record<string, string>;
   jar: ReplayJar;
-  /** Whether a write may go to `host` (`name` or `name:port`). */
-  allowHost(host: string, method: string, url: string): boolean;
+  /** Whether `request` (its id) may write to `host` (`name` or `name:port`); it may throw with a reason of its own. */
+  allowHost(host: string, method: string, url: string, request: string): boolean;
   /** Reads an upload; throws for a path the caller does not allow. */
   readFile(path: string): { name: string; bytes: Uint8Array };
   fetch?: typeof fetch;
@@ -130,6 +130,7 @@ function multipartBody(parts: SentPart[], charset: string | undefined, opts: Rep
 }
 
 interface Outgoing {
+  id: string;
   method: string;
   url: string;
   headers: Headers;
@@ -146,7 +147,7 @@ function pairsText(parts: { name: string; value: string }[], charset: string | u
 function buildRequest(req: RecipeRequest, resolve: Resolve, page: { html: string; url: string } | undefined, opts: ReplayOptions): Outgoing {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers ?? {})) headers.set(name, fill(value, resolve));
-  const out: Outgoing = { method: req.method, url: '', headers };
+  const out: Outgoing = { id: req.id, method: req.method, url: '', headers };
 
   if (req.submit) {
     if (!page) throw new Error(`the page of ${req.submit.page} was not kept`);
@@ -238,7 +239,7 @@ async function send(out: Outgoing, opts: ReplayOptions, expect: string | undefin
     // A 307 or 308 repeats the write wherever the server points: that host
     // needs the same permission the first one did.
     if (isWrite(method)) {
-      if (!opts.allowHost(next.host, method, next.href)) throw new Error(`${method} ${pathOnly(url)} was redirected to ${next.hostname}, outside the allowed hosts; not followed`);
+      if (!opts.allowHost(next.host, method, next.href, out.id)) throw new Error(`${method} ${pathOnly(url)} was redirected to ${next.hostname}, outside the allowed hosts; not followed`);
       if (here.protocol === 'https:' && next.protocol !== 'https:') throw new Error(`${method} ${pathOnly(url)} was redirected out of https; not followed`);
     }
     if (next.origin !== here.origin) for (const [name] of [...headers]) if (!NEUTRAL_HEADERS.includes(name)) headers.delete(name);
@@ -275,7 +276,7 @@ export async function replay(recipe: Runnable, opts: ReplayOptions): Promise<Rep
       const requestUrl = out.url;
       const host = new URL(requestUrl).host;
       const known = fixed?.host === host || (recipe.hosts ?? []).includes(new URL(requestUrl).hostname);
-      if ((isWrite(req.method) || !known) && !opts.allowHost(host, req.method, requestUrl)) throw new Error(`${label()} would go to ${host}, outside the allowed hosts; not sent`);
+      if ((isWrite(req.method) || !known) && !opts.allowHost(host, req.method, requestUrl, req.id)) throw new Error(`${label()} would go to ${host}, outside the allowed hosts; not sent`);
       if (req.waitMs) await sleep(req.waitMs);
 
       if (isWrite(req.method)) {
@@ -338,7 +339,7 @@ export async function replay(recipe: Runnable, opts: ReplayOptions): Promise<Rep
         };
         const root = read(text, 'the first page');
         const list = await followPages(p, got.url, root, async (url, n) => {
-          const page = await send({ method: 'GET', url, headers: out.headers }, opts, undefined, () => {
+          const page = await send({ id: req.id, method: 'GET', url, headers: out.headers }, opts, undefined, () => {
             result.requestsSent += 1;
           });
           if (page.last.status < 200 || page.last.status >= 300) throw new Error(`${req.id}: page ${n} (${pathOnly(url)}) answered ${page.last.status}`);

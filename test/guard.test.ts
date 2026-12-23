@@ -314,7 +314,7 @@ test('a proxy with a login works, and a site cannot get it by asking', async () 
   await new Promise<void>((done) => proxy.listen(0, '127.0.0.1', done));
   const { port } = proxy.address() as AddressInfo;
   try {
-    await withEngine({ url: 'http://shop.test/', proxy: `http://ann:let-me-out@127.0.0.1:${String(port)}` }, async (engine) => {
+    await withEngine({ url: 'http://shop.test/', settings: { proxy: `http://ann:let-me-out@127.0.0.1:${String(port)}` } }, async (engine) => {
       expect((await engine.read({})).text).toContain('through the proxy');
       expect(seen).toContain(`Basic ${Buffer.from('ann:let-me-out').toString('base64')}`);
       await expect(engine.goto({ url: 'http://asks.test/' })).rejects.toThrow('ERR_INVALID_AUTH_CREDENTIALS');

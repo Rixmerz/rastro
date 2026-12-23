@@ -13,7 +13,7 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { expandHome } from '../core/files.ts';
 import { RastroError } from '../core/types.ts';
-import { beyond, parseRules } from './rules.ts';
+import { beyond, parseRules, parseSecretHosts } from './rules.ts';
 
 export interface Policy {
   /** The most `--allow-write` may name. Absent: no ceiling. */
@@ -34,6 +34,8 @@ export interface Policy {
   routines: 'any' | 'trusted';
   /** Hold each write outside the allowlist until a person approves that one. */
   approveWrites: boolean;
+  /** The only sites each stored secret may be typed into, by secret name. */
+  secrets?: Record<string, string[]>;
   /** Where the limits came from, to tell the person what to edit. */
   sources: string[];
 }
@@ -49,6 +51,7 @@ const PolicySchema = z.strictObject({
   replay: z.boolean().optional(),
   routines: z.enum(['any', 'trusted']).optional(),
   approveWrites: z.boolean().optional(),
+  secrets: z.record(z.string(), z.array(z.string())).optional(),
 });
 
 export const NO_POLICY: Policy = { eval: true, reveal: true, replay: true, routines: 'any', approveWrites: false, sources: [] };
@@ -85,6 +88,7 @@ export function parsePolicy(text: string, source: string): Policy {
   try {
     parseRules(p.allowWrite ?? [], 'allowWrite');
     parseRules(p.allowHosts ?? [], 'allowHosts');
+    for (const [name, hosts] of Object.entries(p.secrets ?? {})) parseSecretHosts(hosts, `secrets.${name}`);
   } catch (err) {
     return bad((err as Error).message);
   }
@@ -99,6 +103,7 @@ export function parsePolicy(text: string, source: string): Policy {
     replay: p.replay ?? true,
     routines: p.routines ?? 'any',
     approveWrites: p.approveWrites ?? false,
+    ...(p.secrets ? { secrets: p.secrets } : {}),
     sources: [source],
   };
 }
@@ -131,6 +136,9 @@ export function mergePolicies(a: Policy, b: Policy): Policy {
     profiles: common(a.profiles, b.profiles, (asked, limit) => asked.filter((ref) => !profileListed(ref, limit))),
   };
   for (const [key, value] of Object.entries(lists) as [keyof typeof lists, string[] | undefined][]) if (value !== undefined) merged[key] = value;
+  const names = new Set([...Object.keys(a.secrets ?? {}), ...Object.keys(b.secrets ?? {})]);
+  const hostsIn = (p: Policy, name: string): string[] | undefined => (p.secrets !== undefined && Object.hasOwn(p.secrets, name) ? p.secrets[name] : undefined);
+  if (names.size > 0) merged.secrets = Object.fromEntries([...names].map((name) => [name, common(hostsIn(a, name), hostsIn(b, name), beyond)!]));
   return merged;
 }
 

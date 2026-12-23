@@ -5,7 +5,7 @@
 // pre-resolved locator bundle from the in-page capture script instead of a
 // `ref`.
 
-import { copyFileSync, existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Page } from 'playwright-core';
@@ -79,7 +79,7 @@ function attributedByAction(core: FlowRunnerCore, actions: ActionRecord[]): Map<
 /** Overwriting someone's edits leaves them no way back: the previous text stays next to the new one. */
 export function keepPrevious(file: string, next: string): string | undefined {
   if (!existsSync(file) || readFileSync(file, 'utf8') === next) return undefined;
-  copyFileSync(file, `${file}.bak`);
+  writePrivateFile(`${file}.bak`, readFileSync(file), { replace: true });
   return `the previous version is in ${file}.bak`;
 }
 
@@ -446,6 +446,7 @@ export class FlowController {
     const start = core.now();
     const firstAction = (core.store.lastAction()?.id ?? 0) + 1;
     const run = async (): Promise<Awaited<ReturnType<typeof runFlow>>> => {
+      await core.importCookieJar();
       const result = await runFlow({ core }, flow, opts);
       // Its lists end with the run, so a save still to come has to come first.
       if (result.ok && tool && tool.effect !== 'read') await waitForPendingSave(core, firstAction);

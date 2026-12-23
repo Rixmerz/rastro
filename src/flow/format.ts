@@ -900,7 +900,11 @@ export function actionsToFlow(
         }
         let value = action.value ?? '';
         const typed = action.kind !== 'select';
-        if (action.secret || exposes(value) || (typed && value !== '' && isCredentialField(target))) value = names.claim(label, 'secret', owner, { secret: true });
+        if (action.secret || exposes(value) || (typed && value !== '' && isCredentialField(target))) {
+          // One the keyring typed is asked of the keyring again.
+          const { vault } = action;
+          value = names.claim(label, 'secret', vault === undefined ? owner : `${owner}:secret:${vault}`, vault === undefined ? { secret: true } : { secret: true, from: `secret:${vault}` });
+        }
         // Braces somebody typed are text, and only a param can carry them as text.
         else if (value.includes('{{')) value = names.claim(label, 'text', owner, { default: value });
         step = withValue(action.kind, target, value, expect);

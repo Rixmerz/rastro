@@ -2,7 +2,8 @@
 // own (`open --proxy`), else the environment's. The browser, `replay`, HTTP
 // recipes and flood workers all ask here; each used to have its own idea.
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { writePrivateFile } from './files.ts';
 import { join } from 'node:path';
 import { ensurePrivateDir, type SessionPaths } from './paths.ts';
 import { RastroError } from './types.ts';
@@ -59,7 +60,7 @@ export function saveProxy(paths: SessionPaths, proxy: ProxySettings | null): voi
     return;
   }
   ensurePrivateDir(paths.root);
-  writeFileSync(fileOf(paths), JSON.stringify(proxy), { mode: 0o600 });
+  writePrivateFile(fileOf(paths), JSON.stringify(proxy), { replace: true });
 }
 
 export function loadProxy(paths: SessionPaths): ProxySettings | undefined {
